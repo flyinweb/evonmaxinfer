@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Architecture & ADRs
+    url: https://github.com/flyinweb/evonmaxinfer/blob/main/ARCHITECTURE.md
+    about: Read system design, memory accounting, and invariants before opening a proposal.
+  - name: Coding Agent Playbook (AGENTS.md)
+    url: https://github.com/flyinweb/evonmaxinfer/blob/main/AGENTS.md
+    about: Single-command CI/test gates and crate boundaries.

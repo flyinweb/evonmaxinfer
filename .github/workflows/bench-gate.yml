@@ -1,0 +1,37 @@
+name: Benchmark Gate (Self-Hosted Apple Silicon)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Wave / PR benchmark tag"
+        required: true
+        default: "manual_gate"
+      ref_tag:
+        description: "Reference wave tag in evolution_log.jsonl"
+        required: true
+        default: "wave7c_thin_dense"
+
+jobs:
+  verify-manifest:
+    name: Validate experiment manifest & scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate JSON artifacts and Python syntax
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          manifest = json.loads(Path("experiments/manifest.json").read_text())
+          assert manifest["hard_gates"]["active_core_max_gib"] == 12.0
+          assert manifest["hard_gates"]["swap_delta_mb"] == 0.0
+          for entry in manifest["artifacts"]:
+              p = Path(entry["path"])
+              assert p.exists(), f"Missing artifact: {p}"
+          print(f"Manifest OK ({len(manifest['artifacts'])} artifacts verified) tag={ '${{ inputs.tag }}' } ref={ '${{ inputs.ref_tag }}' }")
+          PY
+          python -m py_compile experiments/scripts/*.py

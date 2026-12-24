@@ -1,0 +1,29 @@
+name: Experiment Proposal
+description: Log a hypothesis-driven A/B optimization or accuracy experiment.
+labels: ["kind/experiment"]
+body:
+  - type: textarea
+    id: hypothesis
+    attributes:
+      label: Hypothesis
+      description: Expected gain (prefill t/s, decode t/s, dirty RAM MiB, KLD, or pi-agent pass rate).
+    validations:
+      required: true
+  - type: input
+    id: baseline
+    attributes:
+      label: Baseline Reference Tag
+      placeholder: "wave7c_thin_dense"
+    validations:
+      required: true
+  - type: textarea
+    id: gate
+    attributes:
+      label: Verification Gate
+      description: Exact scripts, parity criteria, and keep/revert decision rule.
+      value: |
+        - `experiments/scripts/evolve_gate.py`: `parity=192/192 (100.0%)`, `dLP <= 0.002`
+        - `Active Core <= 12.0 GiB`, `Swap = 0.0 MB`
+        - Re-run 64K KLD if KV/attention/quantization changes
+    validations:
+      required: true

@@ -1,0 +1,25 @@
+# EvonMaxInfer
+
+> Production Rust + Metal local inference engine for 16 GB Apple Silicon running Qwen4-35B-A3B (`MemoryLake-Agent-IQ1`) under a hard 12.0 GiB physical-memory budget with 80K context (64K input + 16K output), HyperHadamard-256 Q4 KV rotation, QSA SelectionVector late materialization, built-in `blk.40` MTP speculative decoding, and anti-overthinking `pi-agent` guardrails.
+
+## Governance & Agent Guides
+- [AGENTS.md](AGENTS.md): Canonical coding-agent playbook, hard invariants, kernel checklist, and forbidden patterns.
+- [CLAUDE.md](CLAUDE.md): Quick-start pointer for Claude-family coding agents.
+- [ARCHITECTURE.md](ARCHITECTURE.md): Systems design, 12 GiB memory accounting, ADRs, and binary formats.
+- [CONTRIBUTING.md](CONTRIBUTING.md): Branch, PR, and experiment submission standards.
+- [docs/PROJECT_BOARD.md](docs/PROJECT_BOARD.md): Milestones M0–M4 and GitHub Projects v2 setup.
+
+## Crates
+- `crates/evon-core`: `Qwen4Config`, `MemoryBudget`, `DType`, `HyperHadamard256`, `evon_hc_lo_inject_ref`, `evon_deltanet_ba_ref`, `qsa_selvec_ref`.
+- `crates/evon-gguf`: Zero-copy `memmap2` GGUF v3 parser, multi-shard loader, bounded 64 MiB LRU `pread` `EngramPleCache`, Qwen4 n-gram hasher.
+- `crates/evon-metal`: Cross-platform Metal compute wrapper (`metal` crate on macOS, stub on Linux), `MTLBinaryArchive` disk cache, embedded shaders:
+  - `crates/evon-metal/shaders/hyper_hadamard_256.metal` (`kernel_evon_hadamard_256_fwd`, `inv`, `inv_gated`)
+  - `crates/evon-metal/shaders/evon_decode_fuse.metal` (`kernel_evon_hc_lo_inject`, `kernel_evon_deltanet_ba`)
+  - `crates/evon-metal/shaders/qsa_selvec.metal` (`kernel_evon_qsa_selvec`, `evon_sparse_mma_q4_0_nobias`)
+- `crates/evon-kv`: `Q4_0` block packer/unpacker with HyperHadamard-256 rotation, `PrefixSnapshot` (`EVONSNAP` binary format with CRC32 + atomic rename).
+- `crates/evon-sampler`: `ReasoningBudgetSampler` (in-`<think>` 8-gram loop early-exit, UTF-8 safe forcing, re-arm), `ToolCallCircuitBreaker`, `CodingAgentSamplingPreset` (`presence_penalty = 0.0`, verbatim `oldText` guard).
+- `crates/evon-server`: `evonmaxinfer-server` (`axum` + `tokio` + `clap`), endpoints `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/evon/snapshot/save`, `/v1/evon/snapshot/load`, `/metrics` (real macOS `proc_pid_rusage`).
+
+## Experiments
+- [experiments/manifest.json](experiments/manifest.json): Machine-readable index of verified datasets, hardware specs, and pass gates.
+- [experiments/REPORT.md](experiments/REPORT.md): Full Waves 0–9 evolution ledger, 64K KLD table, 16-case `pi-agent` accuracy scorecard, 80K qualification, and post-training LoRA recipe.

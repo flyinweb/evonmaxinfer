@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.gguf
+*.bin
+*.metallib
+*.metallib_archive
+*.air
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+.env

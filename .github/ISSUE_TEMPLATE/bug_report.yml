@@ -1,0 +1,34 @@
+name: Bug Report
+description: Report a correctness, parity, memory-budget, or crash issue.
+labels: ["kind/bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of the bug and impacted crate/module.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware & macOS / Rust Version
+      placeholder: "M1 Max 64GB, macOS 27.2, rustc 1.94.1"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Exact command (`make ...` or `evonmaxinfer-server ...`) and expected vs actual output.
+    validations:
+      required: true
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Violated Invariant(s)
+      options:
+        - label: Active Core > 12.0 GiB or Swap > 0 MB
+        - label: Greedy parity < 100% or dLP > 0.002
+        - label: 64K KLD > 0.04 or tool/agent regression
+        - label: Build / clippy / Metal shader failure

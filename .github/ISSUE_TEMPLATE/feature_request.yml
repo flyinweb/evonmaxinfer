@@ -1,0 +1,25 @@
+name: Feature Request
+description: Propose a production feature, kernel, or agent-safety guardrail.
+labels: ["kind/feature"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What bottleneck or agent failure mode does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Design & Crate Boundary
+      description: Which crate(s) are touched and how is parity/memory tested?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Measurable targets (tok/s, Active Core GiB, KLD, pass rate).
+    validations:
+      required: true
