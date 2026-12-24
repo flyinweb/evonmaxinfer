@@ -1,0 +1,145 @@
+{
+  "pipeline": "client -> Rust evonmaxinfer-server (queue + multi-key) -> llama-server (Qwen4-35B-A3B MemoryLake-Agent-IQ1)",
+  "max_concurrent": 1,
+  "max_queue_depth": 2,
+  "passed": 6,
+  "total": 6,
+  "pass_rate": 1.0,
+  "usage_snapshot": {
+    "scheduler": {
+      "active": 0,
+      "followup_fastlane_total": 0,
+      "max_concurrent": 1,
+      "max_queue_depth": 2,
+      "peak_outstanding": 3,
+      "queue_wait_ms_total": 916,
+      "queued": 0,
+      "rejected_queue_full": 1,
+      "timed_out": 0
+    },
+    "usage": {
+      "active_keys": 2,
+      "auth_enabled": true,
+      "denied_requests_total": 2,
+      "forbidden_requests_total": 2,
+      "key_rate_limited_total": 0,
+      "keys": [
+        {
+          "created_ms": 1798151050913,
+          "id": "df29075d5ca9b8b7",
+          "last_used_ms": 1798151051475,
+          "max_inflight": null,
+          "name": "bob-cli",
+          "role": "user",
+          "rpm_limit": null,
+          "usage": {
+            "active_requests": 0,
+            "completion_tokens": 3,
+            "errors_total": 0,
+            "last_used_ms": 1798151051475,
+            "prompt_tokens": 31,
+            "rate_limited_total": 0,
+            "requests_total": 1
+          },
+          "user_id": "bob"
+        },
+        {
+          "created_ms": 1798151050912,
+          "id": "c8a75604ecbb804e",
+          "last_used_ms": 1798151051666,
+          "max_inflight": null,
+          "name": "alice-ide",
+          "role": "user",
+          "rpm_limit": null,
+          "usage": {
+            "active_requests": 0,
+            "completion_tokens": 7,
+            "errors_total": 0,
+            "last_used_ms": 1798151051666,
+            "prompt_tokens": 61,
+            "rate_limited_total": 0,
+            "requests_total": 2
+          },
+          "user_id": "alice"
+        }
+      ],
+      "users": [
+        {
+          "active_requests": 0,
+          "completion_tokens": 7,
+          "errors_total": 0,
+          "key_count": 1,
+          "prompt_tokens": 61,
+          "rate_limited_total": 0,
+          "requests_total": 2,
+          "user_id": "alice"
+        },
+        {
+          "active_requests": 0,
+          "completion_tokens": 3,
+          "errors_total": 0,
+          "key_count": 1,
+          "prompt_tokens": 31,
+          "rate_limited_total": 0,
+          "requests_total": 1,
+          "user_id": "bob"
+        }
+      ]
+    }
+  },
+  "metrics_snapshot": {
+    "evon_requests_active": 0.0,
+    "evon_requests_queued": 0.0,
+    "evon_requests_peak_outstanding": 3.0,
+    "evon_requests_rejected_queue_full_total": 1.0,
+    "evon_queue_wait_ms_total": 916.0,
+    "evon_auth_denied_total": 2.0,
+    "evon_auth_forbidden_total": 2.0,
+    "evon_active_core_gib": 9.4379,
+    "evon_swap_delta_mb": 0.0
+  },
+  "cases": [
+    {
+      "id": "MK1",
+      "name": "unauthenticated_rejected_401",
+      "passed": true,
+      "elapsed_s": 0.059,
+      "detail": "models=401 chat=401"
+    },
+    {
+      "id": "MK2",
+      "name": "admin_issue_keys_digest_only_persistence",
+      "passed": true,
+      "elapsed_s": 0.002,
+      "detail": "status=201/201 prefix_ok=True plaintext_on_disk=False"
+    },
+    {
+      "id": "MK3",
+      "name": "user_key_forbidden_on_admin_403",
+      "passed": true,
+      "elapsed_s": 0.001,
+      "detail": "admin_keys=403 admin_usage=403"
+    },
+    {
+      "id": "MK4",
+      "name": "live_burst_3_fifo_ok_1_fast_429",
+      "passed": true,
+      "elapsed_s": 0.752,
+      "detail": "ok=3 rejected_429=1 queue_waits_ms=[0, 359, 557] rej_code=queue_full"
+    },
+    {
+      "id": "MK5",
+      "name": "usage_metrics_and_memory_budget",
+      "passed": true,
+      "elapsed_s": 0.007,
+      "detail": "active_keys=2 users=2 active=0.0 queued=0.0 rejected=1.0 server_core_gib=9.438 swap_mb=0.00 sidecar_rss_gib=10.296"
+    },
+    {
+      "id": "MK6",
+      "name": "key_revocation_isolates_tenant",
+      "passed": true,
+      "elapsed_s": 0.004,
+      "detail": "revoke=200 alice_after=401 bob_after=200"
+    }
+  ]
+}

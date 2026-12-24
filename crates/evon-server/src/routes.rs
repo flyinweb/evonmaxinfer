@@ -1,20 +1,26 @@
-//! `axum` HTTP route handlers, stateless history circuit breaker, and integration tests.
+//! `axum` HTTP route handlers, concurrency/queue gating, multi-user auth, and integration tests.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::body::{Body, BodyDataStream, Bytes};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use evon_core::MemoryBudget;
 use evon_sampler::{CircuitDecision, CodingAgentSamplingPreset, ToolCallCircuitBreaker};
+use futures_util::Stream;
 use serde_json::{json, Value};
 
+use crate::auth::{scoped_cache_key, AuthError, CreateKeyRequest, KeySlotGuard, KeyStore};
 use crate::backend::InferenceBackend;
 use crate::memory::read_process_memory;
 use crate::protocol::{ChatCompletionRequest, ChatCompletionResponse, MessageContent};
+use crate::queue::{ExecutionPermit, QueueError, QueuePriority, RequestScheduler};
 use crate::ServerError;
 
 /// Atomic Prometheus counters tracking native tool-call reliability, multimodal traffic, and guardrails.
@@ -28,6 +34,8 @@ pub struct ServerMetrics {
     pub tool_circuit_breaker_trips_total: AtomicU64,
     /// Total requests carrying non-text multimodal parts (`image_url`, `input_audio`, `video_url`).
     pub multimodal_requests_total: AtomicU64,
+    /// Monotonic request ID sequence counter.
+    pub request_seq: AtomicU64,
 }
 
 /// Shared application state injected into every HTTP handler.
@@ -45,19 +53,137 @@ pub struct AppState {
     pub enforce_coding_preset: bool,
     /// Prometheus tool-call & guardrail metrics.
     pub metrics: Arc<ServerMetrics>,
+    /// Bounded concurrency & 2:1 tool-followup priority scheduler.
+    pub scheduler: Arc<RequestScheduler>,
+    /// Multi-user / multi-key SHA-256 authentication & quota store.
+    pub key_store: Arc<KeyStore>,
+}
+
+impl From<AuthError> for ServerError {
+    fn from(err: AuthError) -> Self {
+        match err {
+            AuthError::Unauthorized(m) => Self::Unauthorized(m),
+            AuthError::Forbidden(m) => Self::Forbidden(m),
+            AuthError::BadRequest(m) => Self::BadRequest(m),
+            AuthError::NotFound(m) => Self::NotFound(m),
+            AuthError::RateLimited {
+                retry_after_secs,
+                message,
+            } => Self::RateLimited {
+                message,
+                retry_after_secs,
+            },
+            AuthError::ConcurrencyLimited(m) => Self::RateLimited {
+                message: m,
+                retry_after_secs: 1,
+            },
+            AuthError::Storage(m) => Self::Backend(m),
+        }
+    }
+}
+
+impl From<QueueError> for ServerError {
+    fn from(err: QueueError) -> Self {
+        match err {
+            QueueError::QueueFull => Self::QueueFull(err.to_string()),
+            QueueError::Timeout { .. } => Self::QueueTimeout(err.to_string()),
+            QueueError::Closed => Self::ServiceUnavailable(err.to_string()),
+        }
+    }
 }
 
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
-        let code = match self {
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::Backend(_) => StatusCode::BAD_GATEWAY,
+        let (status, err_type, err_code, retry_after): (
+            StatusCode,
+            &'static str,
+            &'static str,
+            Option<u64>,
+        ) = match &self {
+            Self::Unauthorized(_) => (
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "invalid_api_key",
+                None,
+            ),
+            Self::Forbidden(_) => (StatusCode::FORBIDDEN, "permission_error", "forbidden", None),
+            Self::NotFound(_) => (
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "not_found",
+                None,
+            ),
+            Self::BadRequest(_) => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "bad_request",
+                None,
+            ),
+            Self::QueueFull(_) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "queue_full",
+                Some(1),
+            ),
+            Self::RateLimited {
+                retry_after_secs, ..
+            } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "rate_limit_exceeded",
+                Some(*retry_after_secs),
+            ),
+            Self::QueueTimeout(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "queue_timeout",
+                Some(1),
+            ),
+            Self::ServiceUnavailable(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "queue_closed",
+                Some(1),
+            ),
+            Self::Backend(_) => (
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "backend_error",
+                None,
+            ),
         };
-        (
-            code,
-            Json(json!({ "error": { "message": self.to_string() } })),
+        let mut resp = (
+            status,
+            Json(json!({
+                "error": {
+                    "message": self.to_string(),
+                    "type": err_type,
+                    "code": err_code,
+                }
+            })),
         )
-            .into_response()
+            .into_response();
+        if let Some(secs) = retry_after {
+            if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert("retry-after", val);
+            }
+        }
+        resp
+    }
+}
+
+/// Safe `Unpin` SSE body wrapper retaining scheduler and per-key RAII permits for the full stream.
+struct GuardedBodyStream {
+    inner: Pin<Box<BodyDataStream>>,
+    _permit: ExecutionPermit,
+    _key_slot: Option<KeySlotGuard>,
+}
+
+impl Stream for GuardedBodyStream {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
     }
 }
 
@@ -67,11 +193,33 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/admin/keys", get(admin_list_keys).post(admin_create_key))
+        .route("/admin/keys/{id}", delete(admin_revoke_key))
+        .route("/admin/usage", get(admin_usage))
         .route("/metrics", get(metrics))
         .with_state(state)
 }
 
+fn auth_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+}
+
+fn attach_trace_headers(headers: &mut HeaderMap, request_id: &str, wait_ms: u64, key_id: &str) {
+    if let Ok(v) = HeaderValue::from_str(request_id) {
+        headers.insert("x-request-id", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&wait_ms.to_string()) {
+        headers.insert("x-evon-queue-wait-ms", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(key_id) {
+        headers.insert("x-evon-key-id", v);
+    }
+}
+
 async fn health(State(state): State<AppState>) -> Json<Value> {
+    let sched = state.scheduler.stats();
     Json(json!({
         "status": "ok",
         "backend": state.backend.name(),
@@ -80,18 +228,74 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "native_tool_calling": true,
         "multimodal_protocol": true,
         "mmproj_configured": state.mmproj_path.is_some(),
+        "auth_enabled": state.key_store.auth_enabled(),
+        "active_keys": state.key_store.active_key_count(),
+        "concurrency": {
+            "max_concurrent": sched.max_concurrent,
+            "max_queue_depth": sched.max_queue_depth,
+            "active": sched.active,
+            "queued": sched.queued,
+        },
     }))
 }
 
-async fn models(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({
+async fn models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    Ok(Json(json!({
         "object": "list",
         "data": [{
             "id": state.backend.model_alias(),
             "object": "model",
             "owned_by": "evonmaxinfer",
         }],
-    }))
+    })))
+}
+
+async fn admin_list_keys(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ServerError> {
+    let _admin = state.key_store.require_admin(auth_header(&headers))?;
+    Ok(Json(json!({ "keys": state.key_store.list_keys() })))
+}
+
+async fn admin_create_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateKeyRequest>,
+) -> Result<(StatusCode, Json<Value>), ServerError> {
+    let _admin = state.key_store.require_admin(auth_header(&headers))?;
+    let issued = state.key_store.issue_key(req)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(issued).map_err(|e| ServerError::Backend(e.to_string()))?),
+    ))
+}
+
+async fn admin_revoke_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let _admin = state.key_store.require_admin(auth_header(&headers))?;
+    state.key_store.revoke_key(&id)?;
+    Ok(Json(json!({ "revoked": true, "id": id })))
+}
+
+async fn admin_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ServerError> {
+    let _admin = state.key_store.require_admin(auth_header(&headers))?;
+    let usage = state.key_store.usage_report();
+    let scheduler = state.scheduler.stats();
+    Ok(Json(json!({
+        "usage": usage,
+        "scheduler": scheduler,
+    })))
 }
 
 fn apply_history_circuit_breaker(
@@ -148,8 +352,13 @@ fn apply_history_circuit_breaker(
 
 async fn chat_completions(
     State(state): State<AppState>,
-    Json(req): Json<ChatCompletionRequest>,
+    headers: HeaderMap,
+    Json(mut req): Json<ChatCompletionRequest>,
 ) -> Result<Response, ServerError> {
+    // 1. Authenticate caller (passes as anonymous when auth is disabled).
+    let caller = state.key_store.authenticate(auth_header(&headers))?;
+
+    // 2. Validate coding-agent preset before consuming a quota or queue slot.
     if state.enforce_coding_preset {
         let preset = CodingAgentSamplingPreset {
             presence_penalty: req.presence_penalty.unwrap_or(0.0),
@@ -159,6 +368,25 @@ async fn chat_completions(
             .validate()
             .map_err(|e| ServerError::BadRequest(e.to_string()))?;
     }
+
+    // 3. Enforce per-key RPM and max_inflight quotas.
+    let key_slot = state.key_store.acquire_key_quota(&caller)?;
+
+    // 4. Prioritize active agent tool-loop continuations (`role == "tool"`) 2:1 over new prompts.
+    let priority = if req.messages.last().is_some_and(|m| m.role == "tool") {
+        QueuePriority::ToolFollowup
+    } else {
+        QueuePriority::Ordinary
+    };
+    let permit = state.scheduler.acquire(priority).await?;
+    let wait_ms = permit.wait_ms();
+
+    // 5. Isolate prompt-cache keys across tenants/users before forwarding to backend.
+    req.prompt_cache_key = scoped_cache_key(
+        &caller,
+        req.user.as_deref(),
+        req.prompt_cache_key.as_deref(),
+    );
 
     if req.messages.iter().any(|m| {
         m.content
@@ -171,14 +399,30 @@ async fn chat_completions(
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    let seq = state.metrics.request_seq.fetch_add(1, Ordering::Relaxed);
+    let request_id = format!("evon-{seq}");
+
     if req.stream == Some(true) {
-        let body = state.backend.chat_completion_stream(req).await?;
-        let resp = Response::builder()
+        let body = match state.backend.chat_completion_stream(req).await {
+            Ok(b) => b,
+            Err(e) => {
+                state.key_store.record_usage(&caller.key_id, 0, 0, true);
+                return Err(e);
+            }
+        };
+        state.key_store.record_usage(&caller.key_id, 0, 0, false);
+        let guarded = GuardedBodyStream {
+            inner: Box::pin(body.into_data_stream()),
+            _permit: permit,
+            _key_slot: key_slot,
+        };
+        let mut resp = Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/event-stream")
             .header("cache-control", "no-cache")
-            .body(body)
+            .body(Body::from_stream(guarded))
             .map_err(|e| ServerError::Backend(e.to_string()))?;
+        attach_trace_headers(resp.headers_mut(), &request_id, wait_ms, &caller.key_id);
         return Ok(resp);
     }
 
@@ -191,15 +435,35 @@ async fn chat_completions(
                     .tool_call_parse_errors_total
                     .fetch_add(1, Ordering::Relaxed);
             }
+            state.key_store.record_usage(&caller.key_id, 0, 0, true);
             return Err(e);
         }
     };
+    let (pt, ct) = resp.usage.as_ref().map_or((0, 0), |u| {
+        (u.prompt_tokens as u64, u.completion_tokens as u64)
+    });
+    state.key_store.record_usage(&caller.key_id, pt, ct, false);
     apply_history_circuit_breaker(&req, &mut resp, &state.metrics);
-    Ok(Json(resp).into_response())
+    let mut http_resp = Json(resp).into_response();
+    attach_trace_headers(
+        http_resp.headers_mut(),
+        &request_id,
+        wait_ms,
+        &caller.key_id,
+    );
+    Ok(http_resp)
+}
+
+fn escape_prom_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     let snap = read_process_memory(state.active_shard_bytes);
+    let sched = state.scheduler.stats();
     let tc_total = state.metrics.tool_calls_total.load(Ordering::Relaxed);
     let tc_err = state
         .metrics
@@ -213,7 +477,12 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         .metrics
         .multimodal_requests_total
         .load(Ordering::Relaxed);
-    let body = format!(
+    let denied = state.key_store.denied_requests_total();
+    let forbidden = state.key_store.forbidden_requests_total();
+    let rate_limited = state.key_store.key_rate_limited_total();
+    let keys = state.key_store.list_keys();
+
+    let mut body = format!(
         "# HELP evon_active_core_gib Active shard plus dirty phys_footprint in GiB.\n\
          # TYPE evon_active_core_gib gauge\n\
          evon_active_core_gib {:.4}\n\
@@ -240,13 +509,78 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
          evon_tool_circuit_breaker_trips_total {cb_trips}\n\
          # HELP evon_multimodal_requests_total Requests containing non-text multimodal parts.\n\
          # TYPE evon_multimodal_requests_total counter\n\
-         evon_multimodal_requests_total {mm_total}\n",
+         evon_multimodal_requests_total {mm_total}\n\
+         # HELP evon_requests_active Requests currently executing on the backend.\n\
+         # TYPE evon_requests_active gauge\n\
+         evon_requests_active {}\n\
+         # HELP evon_requests_queued Requests currently waiting in the scheduler queue.\n\
+         # TYPE evon_requests_queued gauge\n\
+         evon_requests_queued {}\n\
+         # HELP evon_requests_peak_outstanding High-water mark of active plus queued requests.\n\
+         # TYPE evon_requests_peak_outstanding gauge\n\
+         evon_requests_peak_outstanding {}\n\
+         # HELP evon_requests_rejected_queue_full_total Requests rejected immediately with HTTP 429 queue_full.\n\
+         # TYPE evon_requests_rejected_queue_full_total counter\n\
+         evon_requests_rejected_queue_full_total {}\n\
+         # HELP evon_requests_queue_timeout_total Requests timed out waiting in queue.\n\
+         # TYPE evon_requests_queue_timeout_total counter\n\
+         evon_requests_queue_timeout_total {}\n\
+         # HELP evon_queue_wait_ms_total Cumulative queue wait time in milliseconds.\n\
+         # TYPE evon_queue_wait_ms_total counter\n\
+         evon_queue_wait_ms_total {}\n\
+         # HELP evon_tool_followup_fastlane_total Tool-followup requests dispatched via the 2:1 fast-lane.\n\
+         # TYPE evon_tool_followup_fastlane_total counter\n\
+         evon_tool_followup_fastlane_total {}\n\
+         # HELP evon_max_concurrent Configured maximum concurrent executions.\n\
+         # TYPE evon_max_concurrent gauge\n\
+         evon_max_concurrent {}\n\
+         # HELP evon_max_queue_depth Configured maximum queued waiters.\n\
+         # TYPE evon_max_queue_depth gauge\n\
+         evon_max_queue_depth {}\n\
+         # HELP evon_auth_denied_total Requests rejected with HTTP 401.\n\
+         # TYPE evon_auth_denied_total counter\n\
+         evon_auth_denied_total {denied}\n\
+         # HELP evon_auth_forbidden_total Requests rejected with HTTP 403.\n\
+         # TYPE evon_auth_forbidden_total counter\n\
+         evon_auth_forbidden_total {forbidden}\n\
+         # HELP evon_key_rate_limited_total Requests rejected by per-key RPM or concurrency quotas.\n\
+         # TYPE evon_key_rate_limited_total counter\n\
+         evon_key_rate_limited_total {rate_limited}\n\
+         # HELP evon_api_keys_active Active issued application API keys.\n\
+         # TYPE evon_api_keys_active gauge\n\
+         evon_api_keys_active {}\n",
         snap.active_core_gib(),
         snap.dirty_gib(),
         snap.rss_gib(),
         snap.swap_delta_mb(),
         state.budget.max_active_core_gib,
+        sched.active,
+        sched.queued,
+        sched.peak_outstanding,
+        sched.rejected_queue_full,
+        sched.timed_out,
+        sched.queue_wait_ms_total,
+        sched.followup_fastlane_total,
+        sched.max_concurrent,
+        sched.max_queue_depth,
+        keys.len(),
     );
+
+    if !keys.is_empty() {
+        body.push_str(
+            "# HELP evon_key_requests_total Completed requests attributed per API key and user.\n\
+             # TYPE evon_key_requests_total counter\n",
+        );
+        for k in &keys {
+            let key_id = escape_prom_label(&k.id);
+            let user = escape_prom_label(&k.user_id);
+            body.push_str(&format!(
+                "evon_key_requests_total{{key_id=\"{key_id}\",user=\"{user}\"}} {}\n",
+                k.usage.requests_total
+            ));
+        }
+    }
+
     (
         StatusCode::OK,
         [("content-type", "text/plain; version=0.0.4")],
@@ -258,9 +592,11 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
 mod tests {
     use super::*;
     use crate::backend::MockBackend;
-    use axum::body::Body;
-    use axum::http::Request;
+    use crate::protocol::{CompletionChoice, CompletionMessage, Usage};
+    use crate::queue::SchedulerConfig;
+    use async_trait::async_trait;
     use http_body_util::BodyExt;
+    use std::time::Duration;
     use tower::ServiceExt;
 
     fn test_app() -> Router {
@@ -271,6 +607,8 @@ mod tests {
             mmproj_path: None,
             enforce_coding_preset: true,
             metrics: Arc::new(ServerMetrics::default()),
+            scheduler: RequestScheduler::new(SchedulerConfig::default()),
+            key_store: KeyStore::open_dev(),
         })
     }
 
@@ -308,25 +646,108 @@ mod tests {
         ])
     }
 
+    struct SlowMockBackend {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl InferenceBackend for SlowMockBackend {
+        fn name(&self) -> &str {
+            "slow-mock"
+        }
+
+        fn model_alias(&self) -> &str {
+            "qwen4-35b-a3b-iq1"
+        }
+
+        async fn chat_completion(
+            &self,
+            req: ChatCompletionRequest,
+        ) -> Result<ChatCompletionResponse, ServerError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(ChatCompletionResponse {
+                id: "chatcmpl-slow".into(),
+                object: "chat.completion".into(),
+                model: req.model,
+                choices: vec![CompletionChoice {
+                    index: 0,
+                    message: CompletionMessage {
+                        role: "assistant".into(),
+                        content: Some(MessageContent::Text("slow_ok".into())),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    },
+                    finish_reason: "stop".into(),
+                }],
+                usage: Some(Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    total_tokens: 15,
+                }),
+            })
+        }
+
+        async fn chat_completion_stream(
+            &self,
+            _req: ChatCompletionRequest,
+        ) -> Result<Body, ServerError> {
+            let stream = futures_util::stream::unfold(0u8, |step| async move {
+                match step {
+                    0 => Some((
+                        Ok::<_, std::io::Error>(Bytes::from("data: {\"ok\":true}\n\n")),
+                        1,
+                    )),
+                    1 => {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        Some((Ok(Bytes::from("data: [DONE]\n\n")), 2))
+                    }
+                    _ => None,
+                }
+            });
+            Ok(Body::from_stream(stream))
+        }
+    }
+
+    fn chat_req_json() -> Value {
+        json!({
+            "model": "qwen4-35b-a3b-iq1",
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+    }
+
     #[tokio::test]
     async fn health_models_and_metrics_respond_ok() {
         let app = test_app();
         let res = app
             .clone()
-            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .oneshot(
+                axum::http::Request::get("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
         let res = app
             .clone()
-            .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
+            .oneshot(
+                axum::http::Request::get("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
         let res = app
-            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .oneshot(
+                axum::http::Request::get("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -334,6 +755,8 @@ mod tests {
         let txt = std::str::from_utf8(&bytes).unwrap();
         assert!(txt.contains("evon_budget_limit_gib 12.00"));
         assert!(txt.contains("evon_tool_calls_total 0"));
+        assert!(txt.contains("evon_requests_active 0"));
+        assert!(txt.contains("evon_requests_queued 0"));
     }
 
     #[tokio::test]
@@ -345,9 +768,8 @@ mod tests {
             "presence_penalty": 1.5
         });
         let res = app
-            .clone()
             .oneshot(
-                Request::post("/v1/chat/completions")
+                axum::http::Request::post("/v1/chat/completions")
                     .header("content-type", "application/json")
                     .body(Body::from(bad.to_string()))
                     .unwrap(),
@@ -361,7 +783,6 @@ mod tests {
     async fn native_tool_calling_choices_and_multiturn_roundtrip() {
         let app = test_app();
 
-        // 1) OpenAI tools -> structured tool_calls
         let req_tc = json!({
             "model": "qwen4-35b-a3b-iq1",
             "messages": [{"role": "user", "content": "read src/lib.rs"}],
@@ -370,7 +791,7 @@ mod tests {
         let res = app
             .clone()
             .oneshot(
-                Request::post("/v1/chat/completions")
+                axum::http::Request::post("/v1/chat/completions")
                     .header("content-type", "application/json")
                     .body(Body::from(req_tc.to_string()))
                     .unwrap(),
@@ -386,7 +807,6 @@ mod tests {
             "read"
         );
 
-        // 2) tool_choice: "none" -> no tool_calls
         let req_none = json!({
             "model": "qwen4-35b-a3b-iq1",
             "messages": [{"role": "user", "content": "explain"}],
@@ -396,7 +816,7 @@ mod tests {
         let res = app
             .clone()
             .oneshot(
-                Request::post("/v1/chat/completions")
+                axum::http::Request::post("/v1/chat/completions")
                     .header("content-type", "application/json")
                     .body(Body::from(req_none.to_string()))
                     .unwrap(),
@@ -408,7 +828,6 @@ mod tests {
         assert_eq!(body["choices"][0]["finish_reason"], "stop");
         assert!(body["choices"][0]["message"].get("tool_calls").is_none());
 
-        // 3) Multi-turn role="tool" + tool_call_id -> final stop answer
         let req_turn2 = json!({
             "model": "qwen4-35b-a3b-iq1",
             "messages": [
@@ -422,7 +841,7 @@ mod tests {
         });
         let res = app
             .oneshot(
-                Request::post("/v1/chat/completions")
+                axum::http::Request::post("/v1/chat/completions")
                     .header("content-type", "application/json")
                     .body(Body::from(req_turn2.to_string()))
                     .unwrap(),
@@ -450,7 +869,7 @@ mod tests {
         });
         let res = app
             .oneshot(
-                Request::post("/v1/chat/completions")
+                axum::http::Request::post("/v1/chat/completions")
                     .header("content-type", "application/json")
                     .body(Body::from(req.to_string()))
                     .unwrap(),
@@ -492,7 +911,7 @@ mod tests {
         let res = app
             .clone()
             .oneshot(
-                Request::post("/v1/chat/completions")
+                axum::http::Request::post("/v1/chat/completions")
                     .header("content-type", "application/json")
                     .body(Body::from(req.to_string()))
                     .unwrap(),
@@ -509,7 +928,11 @@ mod tests {
             .contains("CIRCUIT BREAKER"));
 
         let res = app
-            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .oneshot(
+                axum::http::Request::get("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let txt = std::str::from_utf8(&res.into_body().collect().await.unwrap().to_bytes())
@@ -535,7 +958,7 @@ mod tests {
         let res = app
             .clone()
             .oneshot(
-                Request::post("/v1/chat/completions")
+                axum::http::Request::post("/v1/chat/completions")
                     .header("content-type", "application/json")
                     .body(Body::from(req.to_string()))
                     .unwrap(),
@@ -548,12 +971,404 @@ mod tests {
         assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
 
         let res = app
-            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .oneshot(
+                axum::http::Request::get("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let txt = std::str::from_utf8(&res.into_body().collect().await.unwrap().to_bytes())
             .unwrap()
             .to_string();
         assert!(txt.contains("evon_multimodal_requests_total 1"));
+    }
+
+    #[tokio::test]
+    async fn concurrency_burst_serializes_and_fast_fails_overflow_with_429() {
+        let app = build_router(AppState {
+            backend: Arc::new(SlowMockBackend {
+                delay: Duration::from_millis(80),
+            }),
+            budget: MemoryBudget::default(),
+            active_shard_bytes: 0,
+            mmproj_path: None,
+            enforce_coding_preset: true,
+            metrics: Arc::new(ServerMetrics::default()),
+            scheduler: RequestScheduler::new(SchedulerConfig {
+                max_concurrent: 1,
+                max_queue_depth: 2,
+                queue_timeout_ms: 5_000,
+            }),
+            key_store: KeyStore::open_dev(),
+        });
+
+        let payload = chat_req_json().to_string();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let a = app.clone();
+            let p = payload.clone();
+            handles.push(tokio::spawn(async move {
+                let res = a
+                    .oneshot(
+                        axum::http::Request::post("/v1/chat/completions")
+                            .header("content-type", "application/json")
+                            .body(Body::from(p))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let retry_after = res
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let body: Value =
+                    serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                (status, retry_after, body)
+            }));
+        }
+
+        let mut ok_count = 0usize;
+        let mut rejected_429 = 0usize;
+        for h in handles {
+            let (status, retry_after, body) = h.await.unwrap();
+            match status {
+                StatusCode::OK => ok_count += 1,
+                StatusCode::TOO_MANY_REQUESTS => {
+                    rejected_429 += 1;
+                    assert_eq!(retry_after.as_deref(), Some("1"));
+                    assert_eq!(body["error"]["code"], "queue_full");
+                }
+                other => panic!("unexpected status: {other}"),
+            }
+        }
+        assert_eq!(ok_count, 3);
+        assert_eq!(rejected_429, 1);
+
+        let metrics_res = app
+            .oneshot(
+                axum::http::Request::get("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let txt = std::str::from_utf8(&metrics_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap()
+            .to_string();
+        assert!(txt.contains("evon_requests_active 0"));
+        assert!(txt.contains("evon_requests_queued 0"));
+        assert!(txt.contains("evon_requests_rejected_queue_full_total 1"));
+    }
+
+    #[tokio::test]
+    async fn queue_timeout_returns_503_with_retry_after() {
+        let app = build_router(AppState {
+            backend: Arc::new(SlowMockBackend {
+                delay: Duration::from_millis(120),
+            }),
+            budget: MemoryBudget::default(),
+            active_shard_bytes: 0,
+            mmproj_path: None,
+            enforce_coding_preset: true,
+            metrics: Arc::new(ServerMetrics::default()),
+            scheduler: RequestScheduler::new(SchedulerConfig {
+                max_concurrent: 1,
+                max_queue_depth: 1,
+                queue_timeout_ms: 25,
+            }),
+            key_store: KeyStore::open_dev(),
+        });
+        let p = chat_req_json().to_string();
+        let a1 = app.clone();
+        let p1 = p.clone();
+        let h1 = tokio::spawn(async move {
+            a1.oneshot(
+                axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(p1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let res2 = app
+            .oneshot(
+                axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(p))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            res2.headers().get("retry-after").unwrap().to_str().unwrap(),
+            "1"
+        );
+        let body: Value =
+            serde_json::from_slice(&res2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], "queue_timeout");
+        assert_eq!(h1.await.unwrap(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_holds_permit_until_dropped_then_releases_cleanly() {
+        let sched = RequestScheduler::new(SchedulerConfig {
+            max_concurrent: 1,
+            max_queue_depth: 0,
+            queue_timeout_ms: 1_000,
+        });
+        let app = build_router(AppState {
+            backend: Arc::new(SlowMockBackend {
+                delay: Duration::from_millis(10),
+            }),
+            budget: MemoryBudget::default(),
+            active_shard_bytes: 0,
+            mmproj_path: None,
+            enforce_coding_preset: true,
+            metrics: Arc::new(ServerMetrics::default()),
+            scheduler: Arc::clone(&sched),
+            key_store: KeyStore::open_dev(),
+        });
+        let stream_req = json!({
+            "model": "qwen4-35b-a3b-iq1",
+            "messages": [{"role": "user", "content": "stream"}],
+            "stream": true
+        })
+        .to_string();
+
+        // Keep 1st SSE response alive without draining it.
+        let r1 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream_req.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(sched.stats().active, 1);
+
+        // 2nd request must be rejected with 429 while stream 1 is still open.
+        let r2 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream_req.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Early client disconnect (drop unread stream body) releases permit immediately.
+        drop(r1);
+        assert_eq!(sched.stats().active, 0);
+
+        // 3rd request now succeeds immediately.
+        let r3 = app
+            .oneshot(
+                axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        drop(r3);
+        assert_eq!(sched.stats().active, 0);
+    }
+
+    #[tokio::test]
+    async fn multi_user_multi_key_auth_quotas_usage_and_revocation() {
+        let key_store = KeyStore::new(Some("owner-master"), None).unwrap();
+        let app = build_router(AppState {
+            backend: Arc::new(MockBackend::new("qwen4-35b-a3b-iq1")),
+            budget: MemoryBudget::default(),
+            active_shard_bytes: 0,
+            mmproj_path: None,
+            enforce_coding_preset: true,
+            metrics: Arc::new(ServerMetrics::default()),
+            scheduler: RequestScheduler::new(SchedulerConfig::default()),
+            key_store,
+        });
+
+        // Unauthenticated call -> 401.
+        let unauth = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Admin creates alice (rpm_limit=2) and bob.
+        let alice_res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/admin/keys")
+                    .header("authorization", "Bearer owner-master")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"name": "alice-ide", "user_id": "alice", "rpm_limit": 2})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_res.status(), StatusCode::CREATED);
+        let alice: Value =
+            serde_json::from_slice(&alice_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let alice_key = alice["key"].as_str().unwrap().to_string();
+        let alice_id = alice["id"].as_str().unwrap().to_string();
+
+        let bob_res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/admin/keys")
+                    .header("authorization", "Bearer owner-master")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"name": "bob-cli", "user_id": "bob"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_res.status(), StatusCode::CREATED);
+        let bob: Value =
+            serde_json::from_slice(&bob_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let bob_key = bob["key"].as_str().unwrap().to_string();
+
+        // User key cannot access admin endpoints -> 403.
+        let forbid = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/admin/keys")
+                    .header("authorization", format!("Bearer {alice_key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbid.status(), StatusCode::FORBIDDEN);
+
+        // Alice makes 2 allowed calls, 3rd hits RPM 429; Bob still succeeds.
+        for expected in [
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::post("/v1/chat/completions")
+                        .header("authorization", format!("Bearer {alice_key}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(chat_req_json().to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), expected);
+        }
+        let bob_call = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {bob_key}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(chat_req_json().to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_call.status(), StatusCode::OK);
+
+        // Inspect usage report.
+        let usage_res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/admin/usage")
+                    .header("authorization", "Bearer owner-master")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage_res.status(), StatusCode::OK);
+        let usage: Value =
+            serde_json::from_slice(&usage_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(usage["usage"]["denied_requests_total"], 1);
+        assert_eq!(usage["usage"]["forbidden_requests_total"], 1);
+        assert_eq!(usage["usage"]["key_rate_limited_total"], 1);
+        assert_eq!(usage["usage"]["active_keys"], 2);
+
+        // Revoke alice -> alice gets 401, bob still 200.
+        let del = app
+            .clone()
+            .oneshot(
+                axum::http::Request::delete(format!("/admin/keys/{alice_id}"))
+                    .header("authorization", "Bearer owner-master")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+
+        let alice_after = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/v1/models")
+                    .header("authorization", format!("Bearer {alice_key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_after.status(), StatusCode::UNAUTHORIZED);
+
+        let bob_after = app
+            .oneshot(
+                axum::http::Request::get("/v1/models")
+                    .header("authorization", format!("Bearer {bob_key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_after.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn admin_endpoints_fail_closed_when_auth_not_configured() {
+        let app = test_app();
+        for (method, path) in [("GET", "/admin/keys"), ("GET", "/admin/usage")] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
     }
 }
