@@ -37,7 +37,7 @@ jobs:
 
   check-macos-arm64:
     name: macOS ARM64 (Metal, clippy, test)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

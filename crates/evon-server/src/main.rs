@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use clap::Parser;
 use evon_core::{MemoryBudget, Qwen4Config};
-use evon_server::{build_router, AppState, InferenceBackend, MockBackend, SidecarBackend};
+use evon_server::{
+    build_router, AppState, InferenceBackend, MockBackend, ServerMetrics, SidecarBackend,
+};
 use tracing_subscriber::EnvFilter;
 
 /// Production Rust + Metal inference server for 16 GB Apple Silicon Macs.
@@ -24,6 +26,9 @@ struct Args {
     /// Upstream verified Metal backend URL (omit to run built-in mock backend).
     #[arg(long, env = "EVON_SIDECAR_URL")]
     sidecar_url: Option<String>,
+    /// Optional path to a Qwen4 multimodal projector (`mmproj`) GGUF shard.
+    #[arg(long, env = "EVON_MMPROJ_PATH")]
+    mmproj: Option<String>,
     /// Active shard file size in bytes (for accurate active-core reporting).
     #[arg(long, default_value_t = 0)]
     active_shard_bytes: u64,
@@ -42,7 +47,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
-    let cfg = Qwen4Config::default();
+    let mut cfg = Qwen4Config::default();
+    cfg.multimodal.mmproj_path.clone_from(&args.mmproj);
     let budget = MemoryBudget {
         max_active_core_gib: args.max_active_core_gib,
         ..Default::default()
@@ -70,7 +76,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend,
         budget,
         active_shard_bytes: args.active_shard_bytes,
+        mmproj_path: args.mmproj,
         enforce_coding_preset: true,
+        metrics: Arc::new(ServerMetrics::default()),
     };
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;

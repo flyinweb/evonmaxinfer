@@ -53,6 +53,10 @@ flowchart LR
 - Format: `[8B "EVONSNAP"][u32 version=1][u64 n_tokens][u8 kv_hadamard][u64 payload_len][u32 crc32][payload]`.
 - Persistence: Write temp file -> `sync_all()` -> atomic `rename`. Verified on read before loading.
 
+### ADR-008: First-Class OpenAI Native Tool Calling & Preserved Multimodal Protocol
+- **Tool Calling**: `evon-server` accepts and forwards full OpenAI `tools`, `tool_choice`, `parallel_tool_calls`, `tool_calls`, `tool_call_id`, `reasoning_content`, and SSE `delta.tool_calls` streams. Raw Qwen4 XML (`<function=...><parameter=...>`) or Hermes JSON `<tool_call>` blocks are parsed cleanly after stripping `<think>` (`evon_sampler::parse_qwen_tool_calls`), validated against JSON Schema, and guarded by a stateless history-based `ToolCallCircuitBreaker`.
+- **Multimodal Preservation**: `Qwen4Config.multimodal` (`--mmproj` / `EVON_MMPROJ_PATH`), `MessageContent::Parts` (`text`, `image_url`, lossless `Other` for `input_audio`/`video_url`), and `evon_gguf::qwen4_ple_ngram_hashes_multimodal` ensure native Qwen4 multimodal capabilities are never dropped during text-agent optimization.
+
 ## 4. Roadmap
 - **M0 (Done)**: Waves 0–9 C++/Metal optimization, 64K KLD gate, 16-case `pi-agent` eval, 80K qualification.
 - **M1 (In Progress)**: Native Metal `IQ1_S`/`IQ1_M`/`IQ2_XXS` MoE matvec & thin-dense matmul kernels + `MTLBinaryArchive` disk cache.

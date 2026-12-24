@@ -42,6 +42,30 @@ impl From<u32> for DType {
     }
 }
 
+/// Native multimodal vision/audio configuration preserved from Qwen4-35B-A3B.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultimodalConfig {
+    /// Keep OpenAI multimodal `content` parts (`image_url`, `input_audio`, `video_url`) enabled.
+    pub enabled: bool,
+    /// Optional path to a compatible Qwen4 `mmproj` vision projector shard.
+    pub mmproj_path: Option<String>,
+    /// Token ID substituted into PLE n-gram hashing at multimodal embedding slots (`LLM_KV_PLE_IMAGE_TOKEN_ID`).
+    pub ple_image_token_id: u32,
+    /// Upper bound on resized input image pixels for 16 GB unified-memory safety.
+    pub max_image_pixels: usize,
+}
+
+impl Default for MultimodalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mmproj_path: None,
+            ple_image_token_id: 0,
+            max_image_pixels: 1_048_576,
+        }
+    }
+}
+
 /// Architecture hyperparameters for Qwen4-35B-A3B (hybrid 30L DeltaNet + 10L QSA + 1L MTP).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Qwen4Config {
@@ -67,6 +91,8 @@ pub struct Qwen4Config {
     pub mtp_draft_n_max: usize,
     /// Default MTP acceptance probability threshold (`0.5`).
     pub mtp_p_min: f32,
+    /// Native multimodal projector & PLE image-token configuration.
+    pub multimodal: MultimodalConfig,
 }
 
 impl Default for Qwen4Config {
@@ -83,6 +109,7 @@ impl Default for Qwen4Config {
             ple_cache_mib: 64,
             mtp_draft_n_max: 6,
             mtp_p_min: 0.5,
+            multimodal: MultimodalConfig::default(),
         }
     }
 }
