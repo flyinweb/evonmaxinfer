@@ -17,7 +17,7 @@
 If the local `gh` CLI token does not yet include the `project` scope, run once:
 
 ```sh
-gh auth refresh -h github.com -s project
+gh auth refresh -h github.com -s project,read:project
 gh project create --owner flyinweb --title "EvonMaxInfer v0.1.0"
 ```
 
