@@ -238,6 +238,12 @@ pub struct ChatCompletionRequest {
     /// Extra chat template toggles (e.g., `{"enable_thinking": false}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_template_kwargs: Option<Value>,
+    /// Optional end-user identifier for usage attribution and cache isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Optional prefix-cache routing key (scoped per tenant key/user before forwarding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
 }
 
 /// Token usage counts reported by OpenAI-compatible backends.

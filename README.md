@@ -23,6 +23,7 @@
 | **16-Case Complex `pi-agent` Eval** | — | **`14/16` (`bounded_think`) / `13/16`** `no_think` | `0` truncations, Wave 7d loop-stop verified live |
 | **Native OpenAI Tool Calling E2E (`TC1–TC8`)** | — | **`8/8 (100%)`** through Rust `evonmaxinfer-server` | Parallel, multi-turn `tool_call_id`, `none`/forced, SSE, `bounded_think`, circuit breaker |
 | **Native Multimodal Protocol** | — | **Preserved** (`image_url`, `input_audio`, `video_url`, `--mmproj`) | Lossless `MessageContent` parts + PLE `image_token_id` hashing |
+| **Concurrency, Priority Queue & Multi-Key Auth** | — | **`6/6` live E2E** (real Qwen4-35B burst) | Bounded `429 queue_full` + `Retry-After`, 2:1 tool-followup fast-lane, `evk_` SHA-256 keys, per-key RPM/`max_inflight` |
 
 Full scientific record & datasets: [`experiments/REPORT.md`](experiments/REPORT.md) · [`experiments/manifest.json`](experiments/manifest.json)
 
@@ -50,7 +51,7 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for ADRs and binary specifications.
 | [`evon-metal`](crates/evon-metal) | Cross-platform Metal compute wrapper, embedded `.metal` shaders, live GPU parity tests (`< 1e-5`) |
 | [`evon-kv`](crates/evon-kv) | `Q4_0` block packing w/ HyperHadamard rotation & atomic CRC32 `EVONSNAP` NVMe snapshots |
 | [`evon-sampler`](crates/evon-sampler) | `ReasoningBudgetSampler` (8-gram loop early-exit), `ToolCallCircuitBreaker`, coding presets (`presence_penalty = 0.0`) |
-| [`evon-server`](crates/evon-server) | Production `axum` HTTP server (`evonmaxinfer-server`) w/ `/health`, `/v1/models`, `/v1/chat/completions`, `/metrics` |
+| [`evon-server`](crates/evon-server) | Production `axum` HTTP server (`evonmaxinfer-server`) w/ bounded queue (`429`/`503`), 2:1 tool-followup priority, multi-user/multi-key `evk_` SHA-256 auth (`/admin/keys`, `/admin/usage`), `/v1/*`, `/metrics` |
 
 ## Quickstart
 
@@ -58,6 +59,10 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for ADRs and binary specifications.
 make ci                                                   # fmt + clippy -D warnings + tests + docs + metal-check
 EVON_MODEL_DIR=/path/to/iq1-research-v1 make test-gguf-real  # read-only real 35B GGUF verification
 cargo run -p evon-server -- --print-config-json           # machine-readable effective config
+cargo run --release -p evon-server -- \
+  --sidecar-url http://127.0.0.1:8081 \
+  --max-concurrent 1 --max-queue-depth 16 --queue-timeout-ms 30000 \
+  --admin-key "$EVON_ADMIN_KEY" --keys-file ./keys.json
 ```
 
 ## Roadmap & Collaboration

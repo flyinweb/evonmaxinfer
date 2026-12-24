@@ -45,7 +45,7 @@ crates/
 │   └── shaders/   # hyper_hadamard_256.metal, evon_decode_fuse.metal, qsa_selvec.metal
 ├── evon-kv/       # Q4_0 block packing w/ HyperHadamard rotation + EVONSNAP NVMe prefix snapshots
 ├── evon-sampler/  # ReasoningBudgetSampler (8-gram loop stop), ToolCallCircuitBreaker, edit guards
-└── evon-server/   # axum OpenAI-compatible HTTP server, /metrics (proc_pid_rusage), backend trait
+└── evon-server/   # axum OpenAI server: queue.rs (2:1 priority), auth.rs (multi-key SHA-256), /metrics
 experiments/
 ├── manifest.json  # Machine-readable index of all waves, metrics, thresholds, and JSON artifacts
 ├── data/          # Sanitized reproducible benchmark & qualification JSON/JSONL records

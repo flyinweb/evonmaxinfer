@@ -18,7 +18,7 @@
   - `crates/evon-metal/shaders/qsa_selvec.metal` (`kernel_evon_qsa_selvec`, `evon_sparse_mma_q4_0_nobias`)
 - `crates/evon-kv`: `Q4_0` block packer/unpacker with HyperHadamard-256 rotation, `PrefixSnapshot` (`EVONSNAP` binary format with CRC32 + atomic rename).
 - `crates/evon-sampler`: `ReasoningBudgetSampler` (in-`<think>` 8-gram loop early-exit, UTF-8 safe forcing, re-arm), `ToolCallCircuitBreaker`, `parse_qwen_tool_calls`, `validate_tool_call_against_schema`, `CodingAgentSamplingPreset` (`presence_penalty = 0.0`, verbatim `oldText` guard).
-- `crates/evon-server`: `evonmaxinfer-server` (`axum` + `tokio` + `clap`), endpoints `/health`, `/v1/models`, `/v1/chat/completions` (full OpenAI native tool calling, SSE `delta.tool_calls`, lossless multimodal `MessageContent::Parts`, `--mmproj`), `/metrics` (real macOS `proc_pid_rusage` + tool/multimodal counters).
+- `crates/evon-server`: `evonmaxinfer-server` (`axum` + `tokio` + `clap`), `queue.rs` (bounded admission, `429 queue_full` + `Retry-After`, 2:1 tool-followup fast-lane, `503 queue_timeout`, RAII SSE permit guard, graceful shutdown), `auth.rs` (multi-user/multi-key `evk_` SHA-256 digests, constant-time compare, `0o600` persistence, per-key RPM & `max_inflight` quotas, tenant-scoped `prompt_cache_key`), endpoints `/health`, `/v1/models`, `/v1/chat/completions`, `/admin/keys`, `/admin/keys/{id}`, `/admin/usage`, `/metrics` (real macOS `proc_pid_rusage` + queue/auth/tool/multimodal counters).
 
 ## Experiments
 - [experiments/manifest.json](experiments/manifest.json): Machine-readable index of verified datasets, hardware specs, and pass gates.

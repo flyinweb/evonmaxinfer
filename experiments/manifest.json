@@ -30,7 +30,8 @@
     "pi_complex_no_think": "13/16",
     "pi_complex_bounded_think": "14/16",
     "pi_complex_unbounded_traps": "3/3",
-    "native_openai_tool_calls_e2e": "8/8"
+    "native_openai_tool_calls_e2e": "8/8",
+    "concurrency_multikey_e2e": "6/6"
   },
   "artifacts": [
     {
@@ -56,6 +57,10 @@
     {
       "path": "experiments/data/native_tool_call_eval.json",
       "description": "8/8 live OpenAI native tool-calling E2E verification through Rust evonmaxinfer-server"
+    },
+    {
+      "path": "experiments/data/concurrency_multikey_eval.json",
+      "description": "6/6 live bounded queue burst (4->3 FIFO 200 + 1 fast 429) and multi-user/multi-key auth verification on real Qwen4-35B-A3B"
     }
   ]
 }

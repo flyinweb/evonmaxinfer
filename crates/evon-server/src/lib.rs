@@ -1,14 +1,22 @@
 //! Production HTTP server library for `evonmaxinfer`.
 //!
 //! Exposes OpenAI-compatible inference endpoints (including native Tool Calling, SSE streaming,
-//! and stateless history circuit breaking) alongside Prometheus `/metrics` with live macOS
-//! `proc_pid_rusage` physical-memory tracking.
+//! stateless history circuit breaking, bounded concurrency control with a 2:1 tool-followup
+//! priority queue, and multi-user / multi-key SHA-256 authentication) alongside Prometheus
+//! `/metrics` with live macOS `proc_pid_rusage` physical-memory tracking.
 
+pub mod auth;
 pub mod backend;
 pub mod memory;
 pub mod protocol;
+pub mod queue;
 pub mod routes;
 
+pub use auth::{
+    scoped_cache_key, sha256, sha256_hex, AuthError, AuthenticatedCaller, CreateKeyRequest,
+    IssuedKey, KeyRole, KeySlotGuard, KeyStore, KeySummary, KeyUsageSnapshot, UsageReport,
+    UserUsageSummary, MAX_API_KEYS,
+};
 pub use backend::{InferenceBackend, MockBackend, SidecarBackend};
 pub use memory::read_process_memory;
 pub use protocol::{
@@ -16,15 +24,44 @@ pub use protocol::{
     ContentPart, FunctionCall, FunctionDefinition, ImageUrlPart, MessageContent, ToolCall,
     ToolChoice, ToolDefinition,
 };
+pub use queue::{
+    ExecutionPermit, QueueError, QueuePriority, RequestScheduler, SchedulerConfig, SchedulerStats,
+};
 pub use routes::{build_router, AppState, ServerMetrics};
 
-/// Server error type mapped to HTTP status codes.
+/// Server error type mapped to OpenAI-compatible HTTP status codes and JSON error envelopes.
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
-    /// Upstream or backend inference failure.
+    /// Missing or invalid bearer token (`HTTP 401`).
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+    /// Caller lacks required admin privileges or admin auth is unconfigured (`HTTP 403`).
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    /// Requested resource (such as an API key ID) does not exist (`HTTP 404`).
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// Upstream or backend inference failure (`HTTP 502`).
     #[error("backend error: {0}")]
     Backend(String),
-    /// Invalid request parameter or violated coding-agent preset.
+    /// Invalid request parameter or violated coding-agent preset (`HTTP 400`).
     #[error("bad request: {0}")]
     BadRequest(String),
+    /// Admission queue capacity saturated (`HTTP 429` + `Retry-After: 1`).
+    #[error("{0}")]
+    QueueFull(String),
+    /// Per-key RPM or concurrency quota exceeded (`HTTP 429` + `Retry-After`).
+    #[error("{message}")]
+    RateLimited {
+        /// Human-readable quota failure description.
+        message: String,
+        /// Suggested retry backoff in seconds.
+        retry_after_secs: u64,
+    },
+    /// Request exceeded `queue_timeout_ms` while waiting in queue (`HTTP 503` + `Retry-After: 1`).
+    #[error("{0}")]
+    QueueTimeout(String),
+    /// Server is shutting down and no longer accepts new inference work (`HTTP 503`).
+    #[error("{0}")]
+    ServiceUnavailable(String),
 }
