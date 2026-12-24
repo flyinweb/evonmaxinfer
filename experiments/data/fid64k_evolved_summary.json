@@ -1,0 +1,82 @@
+[
+  {
+    "label": "evolved_target_noselvec",
+    "elapsed_s": 121.81,
+    "has_saturating_sub": true,
+    "vs_f16_all32": {
+      "steps": 32,
+      "top1_agree": 0.6562,
+      "top5_overlap": 0.6438,
+      "mean_kl_top20": 7.278017,
+      "first_diverge_step": 21
+    },
+    "vs_f16_first20": {
+      "steps": 20,
+      "top1_agree": 1.0,
+      "top5_overlap": 0.92,
+      "mean_kl_top20": 0.039782,
+      "first_diverge_step": null
+    },
+    "generated_text": " self.max_bytes.saturating_sub(self.reserved_kv_bytes)\n}\n```\n\n### FILE: src/pi_cache_guard.rs\n```rust\n   "
+  },
+  {
+    "label": "evolved_target_selvec",
+    "elapsed_s": 118.84,
+    "has_saturating_sub": true,
+    "vs_f16_all32": {
+      "steps": 32,
+      "top1_agree": 0.6562,
+      "top5_overlap": 0.6375,
+      "mean_kl_top20": 7.214104,
+      "first_diverge_step": 21
+    },
+    "vs_f16_first20": {
+      "steps": 20,
+      "top1_agree": 1.0,
+      "top5_overlap": 0.92,
+      "mean_kl_top20": 0.023769,
+      "first_diverge_step": null
+    },
+    "generated_text": " self.max_bytes.saturating_sub(self.reserved_kv_bytes)\n}\n```\n\n### FILE: src/pi_cache_guard.rs\n```rust\n   "
+  },
+  {
+    "label": "evolved_mtp_noselvec",
+    "elapsed_s": 131.46,
+    "has_saturating_sub": true,
+    "vs_f16_all32": {
+      "steps": 32,
+      "top1_agree": 1.0,
+      "top5_overlap": 0.95,
+      "mean_kl_top20": 0.034676,
+      "first_diverge_step": null
+    },
+    "vs_f16_first20": {
+      "steps": 20,
+      "top1_agree": 1.0,
+      "top5_overlap": 0.95,
+      "mean_kl_top20": 0.039479,
+      "first_diverge_step": null
+    },
+    "generated_text": " self.max_bytes.saturating_sub(self.reserved_kv_bytes)\n}\n```\n\n### FILE: native/mistral5.metal\n```text\n"
+  },
+  {
+    "label": "evolved_mtp_selvec",
+    "elapsed_s": 131.15,
+    "has_saturating_sub": true,
+    "vs_f16_all32": {
+      "steps": 32,
+      "top1_agree": 0.6562,
+      "top5_overlap": 0.65,
+      "mean_kl_top20": 7.191952,
+      "first_diverge_step": 21
+    },
+    "vs_f16_first20": {
+      "steps": 20,
+      "top1_agree": 1.0,
+      "top5_overlap": 0.93,
+      "mean_kl_top20": 0.025625,
+      "first_diverge_step": null
+    },
+    "generated_text": " self.max_bytes.saturating_sub(self.reserved_kv_bytes)\n}\n```\n\n### FILE: src/pi_cache_guard.rs\n```rust\n   "
+  }
+]

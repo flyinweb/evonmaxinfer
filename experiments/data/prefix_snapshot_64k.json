@@ -1,0 +1,38 @@
+{
+  "prompt_n": 64624,
+  "snapshot_mib": 636.23,
+  "cold_start_s": 1.063,
+  "warm_start_s": 1.247,
+  "cold_prefill_s": 121.353,
+  "cold_prefill_tps": 532.62,
+  "save_s": 0.283,
+  "restore_s": 0.176,
+  "restore_speedup_x": 687.9,
+  "followup_total_s": 2.779,
+  "followup_cache_n": 64620,
+  "followup_prompt_n": 27,
+  "parity": "96/96 (100.0%)",
+  "exact_text": true,
+  "phase1_core_gib": 10.288,
+  "phase2_core_gib": 10.288,
+  "phase2_rss_gib": 10.3287,
+  "swap_delta_mb": 0.0,
+  "save_info": {
+    "id_slot": 0,
+    "filename": "pi_64k_q4_had.bin",
+    "n_saved": 64624,
+    "n_written": 667131812,
+    "timings": {
+      "save_ms": 282.207
+    }
+  },
+  "restore_info": {
+    "id_slot": 0,
+    "filename": "pi_64k_q4_had.bin",
+    "n_restored": 64624,
+    "n_read": 667131812,
+    "timings": {
+      "restore_ms": 174.871
+    }
+  }
+}

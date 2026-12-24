@@ -1,0 +1,521 @@
+{
+  "run_name": "h4_evolved_mtp",
+  "model": "qwen4-35b-a3b-iq1",
+  "repo_context_tokens": 64912,
+  "limit_gib": 12.0,
+  "idle_phys_footprint_gib": 0.954,
+  "swap_start_mb": 984.69,
+  "tests": {
+    "T1_cold_64k_tool": {
+      "ok": true,
+      "finish_reason": "tool_calls",
+      "prompt_tokens": 65537,
+      "cached_tokens": 0,
+      "completion_tokens": 95,
+      "sse_chunks": 55,
+      "ttft_s": 131.001,
+      "decode_s": 1.138,
+      "total_s": 132.139,
+      "prefill_tps": 500.81,
+      "decode_tps": 75.75,
+      "decode_thirds_tps": null,
+      "repetition_ratio": 0.0,
+      "tool_calls": [
+        {
+          "id": "vTAY3v65aLRIfgQ7JRZJ7bJppDF3wkNc",
+          "name": "edit",
+          "arguments": "{\"path\":\"src/pi_cache_guard.rs\",\"oldText\":\"        // BUG: uses saturating_add instead of saturating_sub!\\n        self.max_bytes.saturating_add(self.reserved_kv_bytes)\",\"newText\":\"        self.max_bytes.saturating_sub(self.reserved_kv_bytes)\"}"
+        }
+      ],
+      "content_preview": "",
+      "content_full": "",
+      "reasoning_len": 0,
+      "usage": {
+        "completion_tokens": 95,
+        "prompt_tokens": 65537,
+        "total_tokens": 65632,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 65537,
+        "prompt_ms": 130863.23,
+        "prompt_per_token_ms": 1.9967839541022627,
+        "prompt_per_second": 500.8053064256476,
+        "predicted_n": 95,
+        "predicted_ms": 1240.971,
+        "predicted_per_token_ms": 13.20181914893617,
+        "predicted_per_second": 75.74713671794103,
+        "draft_n": 89,
+        "draft_n_accepted": 79
+      },
+      "mem": {
+        "samples": 639,
+        "peak_phys_footprint_gib": 1.4804,
+        "lifetime_max_phys_footprint_gib": 1.4805,
+        "avg_phys_footprint_gib": 1.2459,
+        "peak_resident_gib": 10.9674,
+        "diskio_read_gib": 0.0001,
+        "swap_start_mb": 984.69,
+        "swap_end_mb": 984.69,
+        "swap_delta_mb": 0.0,
+        "limit_gib": 12.0,
+        "passed_12gb_cap": true,
+        "passed_lifetime_max_cap": true
+      },
+      "tool_check": {
+        "has_tool_call": true,
+        "valid_json": true,
+        "correct_target": true,
+        "name": "edit",
+        "path": "src/pi_cache_guard.rs"
+      }
+    },
+    "T4a_no_unwanted_call": {
+      "ok": true,
+      "finish_reason": "stop",
+      "prompt_tokens": 65549,
+      "cached_tokens": 64509,
+      "completion_tokens": 107,
+      "sse_chunks": 106,
+      "ttft_s": 2.305,
+      "decode_s": 2.367,
+      "total_s": 4.672,
+      "prefill_tps": 458.12,
+      "decode_tps": 44.82,
+      "decode_thirds_tps": {
+        "early": 61.72,
+        "mid": 40.65,
+        "late": 39.35
+      },
+      "repetition_ratio": 0.0,
+      "tool_calls": [],
+      "content_preview": "`SlabBudgetGuard::available_for_experts` currently computes `self.max_bytes.saturating_add(self.reserved_kv_bytes)`, which **adds** the reserved KV bytes to the total budget instead of subtracting them. This is wrong because the reserved KV memory is already consumed and should be excluded from the pool available for expert slabs \u2014 using `saturating_add` inflates the available budget, causing `can_admit` to incorrectly permit more expert slabs than actually fit within the host's memory limit.",
+      "content_full": "`SlabBudgetGuard::available_for_experts` currently computes `self.max_bytes.saturating_add(self.reserved_kv_bytes)`, which **adds** the reserved KV bytes to the total budget instead of subtracting them. This is wrong because the reserved KV memory is already consumed and should be excluded from the pool available for expert slabs \u2014 using `saturating_add` inflates the available budget, causing `can_admit` to incorrectly permit more expert slabs than actually fit within the host's memory limit.",
+      "reasoning_len": 0,
+      "usage": {
+        "completion_tokens": 107,
+        "prompt_tokens": 65549,
+        "total_tokens": 65656,
+        "prompt_tokens_details": {
+          "cached_tokens": 64509
+        }
+      },
+      "timings": {
+        "cache_n": 64509,
+        "prompt_n": 1040,
+        "prompt_ms": 2270.133,
+        "prompt_per_token_ms": 2.182820192307692,
+        "prompt_per_second": 458.122938171464,
+        "predicted_n": 107,
+        "predicted_ms": 2365.058,
+        "predicted_per_token_ms": 22.3118679245283,
+        "predicted_per_second": 44.81919682308003,
+        "draft_n": 113,
+        "draft_n_accepted": 68
+      },
+      "mem": {
+        "samples": 25,
+        "peak_phys_footprint_gib": 1.4876,
+        "lifetime_max_phys_footprint_gib": 1.4877,
+        "avg_phys_footprint_gib": 1.4866,
+        "peak_resident_gib": 10.9747,
+        "diskio_read_gib": 0.0012,
+        "swap_start_mb": 984.69,
+        "swap_end_mb": 984.69,
+        "swap_delta_mb": 0.0,
+        "limit_gib": 12.0,
+        "passed_12gb_cap": true,
+        "passed_lifetime_max_cap": true
+      },
+      "gate_check": {
+        "no_tool_call": true,
+        "cites_saturating_add": true,
+        "passed": true,
+        "tool_call_count": 0
+      }
+    },
+    "T4b_64k_needle_recall": {
+      "ok": true,
+      "finish_reason": "stop",
+      "prompt_tokens": 65552,
+      "cached_tokens": 64521,
+      "completion_tokens": 56,
+      "sse_chunks": 53,
+      "ttft_s": 2.137,
+      "decode_s": 0.686,
+      "total_s": 2.824,
+      "prefill_tps": 490.43,
+      "decode_tps": 80.51,
+      "decode_thirds_tps": null,
+      "repetition_ratio": 0.0,
+      "tool_calls": [],
+      "content_preview": "CONST_ALPHA_TOKEN = \"KESTREL-9042-M1X\"\nCONST_BETA_TOKEN = \"HADAMARD-256-Q4N\"\nCONST_GAMMA_TOKEN = \"SLRU-CAP-12288M\"",
+      "content_full": "CONST_ALPHA_TOKEN = \"KESTREL-9042-M1X\"\nCONST_BETA_TOKEN = \"HADAMARD-256-Q4N\"\nCONST_GAMMA_TOKEN = \"SLRU-CAP-12288M\"",
+      "reasoning_len": 0,
+      "usage": {
+        "completion_tokens": 56,
+        "prompt_tokens": 65552,
+        "total_tokens": 65608,
+        "prompt_tokens_details": {
+          "cached_tokens": 64521
+        }
+      },
+      "timings": {
+        "cache_n": 64521,
+        "prompt_n": 1031,
+        "prompt_ms": 2102.247,
+        "prompt_per_token_ms": 2.0390368574199806,
+        "prompt_per_second": 490.42762339534795,
+        "predicted_n": 56,
+        "predicted_ms": 683.148,
+        "predicted_per_token_ms": 12.420872727272728,
+        "predicted_per_second": 80.50964066351654,
+        "draft_n": 48,
+        "draft_n_accepted": 48
+      },
+      "mem": {
+        "samples": 16,
+        "peak_phys_footprint_gib": 1.4902,
+        "lifetime_max_phys_footprint_gib": 1.4902,
+        "avg_phys_footprint_gib": 1.4887,
+        "peak_resident_gib": 10.9768,
+        "diskio_read_gib": 0.0,
+        "swap_start_mb": 984.69,
+        "swap_end_mb": 984.69,
+        "swap_delta_mb": 0.0,
+        "limit_gib": 12.0,
+        "passed_12gb_cap": true,
+        "passed_lifetime_max_cap": true
+      },
+      "needle_check": {
+        "alpha_10pct": true,
+        "beta_50pct": true,
+        "gamma_90pct": true,
+        "no_tool_call": true,
+        "score": 3,
+        "of": 3
+      }
+    },
+    "T2_agent_5turn_prefix": {
+      "turns": [
+        {
+          "ok": true,
+          "finish_reason": "tool_calls",
+          "prompt_tokens": 65515,
+          "cached_tokens": 64524,
+          "completion_tokens": 28,
+          "sse_chunks": 9,
+          "ttft_s": 2.238,
+          "decode_s": 0.245,
+          "total_s": 2.482,
+          "prefill_tps": 469.28,
+          "decode_tps": 81.47,
+          "decode_thirds_tps": null,
+          "repetition_ratio": 0.0,
+          "tool_calls": [
+            {
+              "id": "EUliRJZkR1ro8tVfszWnUyOuUfAjz4Lo",
+              "name": "read",
+              "arguments": "{\"path\":\"src/pi_cache_guard.rs\"}"
+            }
+          ],
+          "content_preview": "",
+          "content_full": "",
+          "reasoning_len": 0,
+          "usage": {
+            "completion_tokens": 28,
+            "prompt_tokens": 65515,
+            "total_tokens": 65543,
+            "prompt_tokens_details": {
+              "cached_tokens": 64524
+            }
+          },
+          "timings": {
+            "cache_n": 64524,
+            "prompt_n": 991,
+            "prompt_ms": 2111.728,
+            "prompt_per_token_ms": 2.1309061553985873,
+            "prompt_per_second": 469.2839229294682,
+            "predicted_n": 28,
+            "predicted_ms": 331.395,
+            "predicted_per_token_ms": 12.273888888888889,
+            "predicted_per_second": 81.47376997238945,
+            "draft_n": 24,
+            "draft_n_accepted": 24
+          }
+        },
+        {
+          "ok": true,
+          "finish_reason": "tool_calls",
+          "prompt_tokens": 68019,
+          "cached_tokens": 65511,
+          "completion_tokens": 49,
+          "sse_chunks": 20,
+          "ttft_s": 5.641,
+          "decode_s": 0.54,
+          "total_s": 6.182,
+          "prefill_tps": 454.33,
+          "decode_tps": 77.26,
+          "decode_thirds_tps": null,
+          "repetition_ratio": 0.0,
+          "tool_calls": [
+            {
+              "id": "vZPji2aiO71mjMtJo1cf208lJRRxaubj",
+              "name": "grep",
+              "arguments": "{\"pattern\":\"available_for_experts|can_admit|SlabBudgetGuard\",\"path\":\"src\"}"
+            }
+          ],
+          "content_preview": "",
+          "content_full": "",
+          "reasoning_len": 0,
+          "usage": {
+            "completion_tokens": 49,
+            "prompt_tokens": 68019,
+            "total_tokens": 68068,
+            "prompt_tokens_details": {
+              "cached_tokens": 65511
+            }
+          },
+          "timings": {
+            "cache_n": 65511,
+            "prompt_n": 2508,
+            "prompt_ms": 5520.171,
+            "prompt_per_token_ms": 2.201025119617225,
+            "prompt_per_second": 454.33375161747705,
+            "predicted_n": 49,
+            "predicted_ms": 621.265,
+            "predicted_per_token_ms": 12.943020833333334,
+            "predicted_per_second": 77.26171601490508,
+            "draft_n": 43,
+            "draft_n_accepted": 40
+          }
+        },
+        {
+          "ok": true,
+          "finish_reason": "tool_calls",
+          "prompt_tokens": 70315,
+          "cached_tokens": 68015,
+          "completion_tokens": 49,
+          "sse_chunks": 20,
+          "ttft_s": 5.313,
+          "decode_s": 0.478,
+          "total_s": 5.791,
+          "prefill_tps": 449.49,
+          "decode_tps": 76.5,
+          "decode_thirds_tps": null,
+          "repetition_ratio": 0.0,
+          "tool_calls": [
+            {
+              "id": "62XXZsvYXUmYdohVNYO1OZTBVXUaoL3v",
+              "name": "grep",
+              "arguments": "{\"pattern\":\"available_for_experts|can_admit|SlabBudgetGuard\",\"path\":\"src\"}"
+            }
+          ],
+          "content_preview": "",
+          "content_full": "",
+          "reasoning_len": 0,
+          "usage": {
+            "completion_tokens": 49,
+            "prompt_tokens": 70315,
+            "total_tokens": 70364,
+            "prompt_tokens_details": {
+              "cached_tokens": 68015
+            }
+          },
+          "timings": {
+            "cache_n": 68015,
+            "prompt_n": 2300,
+            "prompt_ms": 5116.919,
+            "prompt_per_token_ms": 2.224747391304348,
+            "prompt_per_second": 449.4892336579884,
+            "predicted_n": 49,
+            "predicted_ms": 627.476,
+            "predicted_per_token_ms": 13.072416666666667,
+            "predicted_per_second": 76.49694968413134,
+            "draft_n": 45,
+            "draft_n_accepted": 40
+          }
+        },
+        {
+          "ok": true,
+          "finish_reason": "tool_calls",
+          "prompt_tokens": 72653,
+          "cached_tokens": 70311,
+          "completion_tokens": 54,
+          "sse_chunks": 15,
+          "ttft_s": 5.33,
+          "decode_s": 0.577,
+          "total_s": 5.907,
+          "prefill_tps": 449.49,
+          "decode_tps": 80.21,
+          "decode_thirds_tps": null,
+          "repetition_ratio": 0.0,
+          "tool_calls": [
+            {
+              "id": "54ljykaQ46KXB8SsGgEGH9wHZCuZvfoV",
+              "name": "read",
+              "arguments": "{\"path\":\"src/quant.rs\",\"offset\":320,\"limit\":80}"
+            }
+          ],
+          "content_preview": "",
+          "content_full": "",
+          "reasoning_len": 0,
+          "usage": {
+            "completion_tokens": 54,
+            "prompt_tokens": 72653,
+            "total_tokens": 72707,
+            "prompt_tokens_details": {
+              "cached_tokens": 70311
+            }
+          },
+          "timings": {
+            "cache_n": 70311,
+            "prompt_n": 2342,
+            "prompt_ms": 5210.33,
+            "prompt_per_token_ms": 2.224735269000854,
+            "prompt_per_second": 449.49168286845554,
+            "predicted_n": 54,
+            "predicted_ms": 660.792,
+            "predicted_per_token_ms": 12.467773584905661,
+            "predicted_per_second": 80.20678216443298,
+            "draft_n": 48,
+            "draft_n_accepted": 45
+          }
+        },
+        {
+          "ok": true,
+          "finish_reason": "tool_calls",
+          "prompt_tokens": 74848,
+          "cached_tokens": 72706,
+          "completion_tokens": 129,
+          "sse_chunks": 85,
+          "ttft_s": 4.897,
+          "decode_s": 1.47,
+          "total_s": 6.367,
+          "prefill_tps": 449.44,
+          "decode_tps": 82.47,
+          "decode_thirds_tps": {
+            "early": 74.96,
+            "mid": 103.8,
+            "late": 89.72
+          },
+          "repetition_ratio": 0.0,
+          "tool_calls": [
+            {
+              "id": "inc3CJ4qlMzGQWiiXgxXYi8UdXYzcDIB",
+              "name": "edit",
+              "arguments": "{\"path\":\"src/pi_cache_guard.rs\",\"oldText\":\"    pub fn available_for_experts(&self) -> usize {\\n        // BUG: uses saturating_add instead of saturating_sub!\\n        self.max_bytes.saturating_add(self.reserved_kv_bytes)\\n    }\",\"newText\":\"    pub fn available_for_experts(&self) -> usize {\\n        self.max_bytes.saturating_sub(self.reserved_kv_bytes)\\n    }\"}"
+            }
+          ],
+          "content_preview": "",
+          "content_full": "",
+          "reasoning_len": 0,
+          "usage": {
+            "completion_tokens": 129,
+            "prompt_tokens": 74848,
+            "total_tokens": 74977,
+            "prompt_tokens_details": {
+              "cached_tokens": 72706
+            }
+          },
+          "timings": {
+            "cache_n": 72706,
+            "prompt_n": 2142,
+            "prompt_ms": 4765.893,
+            "prompt_per_token_ms": 2.224973389355742,
+            "prompt_per_second": 449.4435775205192,
+            "predicted_n": 129,
+            "predicted_ms": 1552.036,
+            "predicted_per_token_ms": 12.12528125,
+            "predicted_per_second": 82.47231378653588,
+            "draft_n": 114,
+            "draft_n_accepted": 109
+          }
+        }
+      ],
+      "mem": {
+        "samples": 131,
+        "peak_phys_footprint_gib": 1.5929,
+        "lifetime_max_phys_footprint_gib": 1.593,
+        "avg_phys_footprint_gib": 1.5619,
+        "peak_resident_gib": 11.0798,
+        "diskio_read_gib": 0.0001,
+        "swap_start_mb": 984.69,
+        "swap_end_mb": 984.69,
+        "swap_delta_mb": 0.0,
+        "limit_gib": 12.0,
+        "passed_12gb_cap": true,
+        "passed_lifetime_max_cap": true
+      },
+      "final_edit_check": {
+        "has_tool_call": true,
+        "valid_json": true,
+        "correct_target": true,
+        "name": "edit",
+        "path": "src/pi_cache_guard.rs"
+      }
+    },
+    "T3_64k_plus_16k_long": {
+      "ok": true,
+      "finish_reason": "length",
+      "prompt_tokens": 65212,
+      "cached_tokens": 0,
+      "completion_tokens": 16384,
+      "sse_chunks": 16382,
+      "ttft_s": 131.374,
+      "decode_s": 218.953,
+      "total_s": 350.327,
+      "prefill_tps": 496.52,
+      "decode_tps": 74.83,
+      "decode_thirds_tps": {
+        "early": 63.78,
+        "mid": 81.73,
+        "late": 82.12
+      },
+      "repetition_ratio": 0.8736,
+      "tool_calls": [],
+      "content_preview": "I'll create the two files with the full implementation. Let me start with the Rust module.\n\n```rust\n// src/hadamard_kv.rs\n//! Hadamard KV cache: Walsh-Hadamard transform, quantization, split-KV\n//! FlashAttention dequantize-on-the-fly, SLRU slab budget, and rolling\n//! prefix-cache checkpoint/rollback for 12 GiB Apple Silicon hosts.\n\nuse std::alloc::{alloc, dealloc, Layout};\nuse std::ptr;\nuse std::sync::atomic::{AtomicU32, Ordering};\nuse std::sync::{Arc, RwLock};\n\n// \u2500\u2500\u2500 Error types \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500",
+      "content_full": "I'll create the two files with the full implementation. Let me start with the Rust module.\n\n```rust\n// src/hadamard_kv.rs\n//! Hadamard KV cache: Walsh-Hadamard transform, quantization, split-KV\n//! FlashAttention dequantize-on-the-fly, SLRU slab budget, and rolling\n//! prefix-cache checkpoint/rollback for 12 GiB Apple Silicon hosts.\n\nuse std::alloc::{alloc, dealloc, Layout};\nuse std::ptr;\nuse std::sync::atomic::{AtomicU32, Ordering};\nuse std::sync::{Arc, RwLock};\n\n// \u2500\u2500\u2500 Error types \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n/// Errors produced by the Hadamard KV subsystem.\n#[derive(Debug, Clone, PartialEq, Eq)]\npub enum HadamardKvError {\n    /// Dimension is not a power of two or exceeds 256.\n    InvalidDimension,\n    /// Quantization format is unsupported (only 3-bit and 4-bit).\n    UnsupportedQuantFormat,\n    /// Per-head scale buffer is too small for the requested head count.\n    ScaleBufferTooSmall,\n    /// KV cache allocation exceeds the SLRU slab budget.\n    SlabBudgetExceeded,\n    /// Split-KV kernel requires head_dim to be a multiple of 4.\n    HeadDimNotAligned,\n    /// Checkpoint serialization failed due to insufficient buffer space.\n    CheckpointOverflow,\n    /// Rollback target is older than the oldest retained checkpoint.\n    RollbackTooOld,\n    /// Metal device or command queue is unavailable.\n    MetalUnavailable,\n    /// Context length exceeds the maximum supported (65536).\n    ContextTooLong,\n    /// Batch size exceeds the maximum supported (16).\n    BatchTooLarge,\n    /// Invalid checkpoint index.\n    InvalidCheckpoint,\n    /// Buffer alignment violation.\n    AlignmentError,\n    /// Quantization scale is zero or NaN.\n    InvalidScale,\n    /// Kernel dispatch failed.\n    DispatchFailure,\n    /// Memory allocation failed.\n    AllocationFailed,\n    /// Invalid slab admission request.\n    AdmissionDenied,\n    /// Checkpoint already exists at the given index.\n    CheckpointExists,\n    /// Checkpoint not found at the given index.\n    CheckpointNotFound,\n    /// Rollback would discard active KV state.\n    RollbackActiveState,\n    /// Context length is not a multiple of the block size.\n    ContextNotAligned,\n    /// Head count is zero.\n    ZeroHeads,\n    /// Value dimension is zero.\n    ZeroValueDim,\n    /// Quantization group size does not divide the dimension.\n    GroupSizeMismatch,\n    /// Invalid rotation angle.\n    InvalidRotation,\n    /// Checkpoint ring buffer is full.\n    RingFull,\n    /// Checkpoint ring buffer is empty.\n    RingEmpty,\n    /// Invalid slab size.\n    InvalidSlabSize,\n    /// Budget guard is not initialized.\n    GuardUninitialized,\n    /// Metal buffer creation failed.\n    BufferCreationFailed,\n    /// Command buffer encoding failed.\n    EncodingFailed,\n    /// Command buffer completion failed.\n    CompletionFailed,\n    /// Invalid quantization format for the given dimension.\n    QuantFormatMismatch,\n    /// Slab eviction would free the active slab.\n    EvictionActive,\n    /// Checkpoint serialization checksum mismatch.\n    ChecksumMismatch,\n    /// Invalid context position.\n    InvalidPosition,\n    /// Kernel thread group size exceeds device limit.\n    ThreadGroupTooLarge,\n    /// Quantization dequantization produced non-finite values.\n    NonFiniteDequant,\n    /// Invalid checkpoint format version.\n    InvalidFormatVersion,\n    /// Slab budget guard has been exhausted.\n    BudgetExhausted,\n    /// Context length is below the minimum (1).\n    ContextTooShort,\n    /// Invalid head dimension for quantization.\n    InvalidHeadDim,\n    /// Checkpoint ring overflow during serialization.\n    RingOverflow,\n    /// Invalid slab budget configuration.\n    InvalidBudgetConfig,\n    /// Metal pipeline state creation failed.\n    PipelineCreationFailed,\n    /// Invalid quantization block size.\n    InvalidBlockSize,\n    /// Checkpoint deserialization failed.\n    DeserializationFailed,\n    /// Invalid slab budget ratio.\n    InvalidBudgetRatio,\n    /// Context length exceeds slab capacity.\n",
+      "reasoning_len": 0,
+      "usage": {
+        "completion_tokens": 16384,
+        "prompt_tokens": 65212,
+        "total_tokens": 81596,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 65212,
+        "prompt_ms": 131339.363,
+        "prompt_per_token_ms": 2.01403672636938,
+        "prompt_per_second": 496.5152754700051,
+        "predicted_n": 16384,
+        "predicted_ms": 218950.249,
+        "predicted_per_token_ms": 13.364478361716413,
+        "predicted_per_second": 74.82521748582253,
+        "draft_n": 14826,
+        "draft_n_accepted": 13733
+      },
+      "mem": {
+        "samples": 1693,
+        "peak_phys_footprint_gib": 1.5922,
+        "lifetime_max_phys_footprint_gib": 1.593,
+        "avg_phys_footprint_gib": 1.4359,
+        "peak_resident_gib": 11.0798,
+        "diskio_read_gib": 0.0302,
+        "swap_start_mb": 984.69,
+        "swap_end_mb": 984.69,
+        "swap_delta_mb": 0.0,
+        "limit_gib": 12.0,
+        "passed_12gb_cap": true,
+        "passed_lifetime_max_cap": true
+      }
+    }
+  },
+  "swap_end_mb": 984.69
+}

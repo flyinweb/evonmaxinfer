@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "project": "evonmaxinfer",
+  "model": "Qwen4-35B-A3B (MemoryLake-Agent-IQ1)",
+  "hardware": {
+    "chip": "Apple M1 Max",
+    "memory_gb": 64,
+    "bandwidth_gbs": 400,
+    "os": "macOS 27.2.1"
+  },
+  "hard_gates": {
+    "active_core_max_gib": 12.0,
+    "peak_rss_max_gib": 11.5,
+    "swap_delta_mb": 0.0,
+    "greedy_parity_pct": 100.0,
+    "kld_64k_max": 0.04,
+    "coding_presence_penalty": 0.0
+  },
+  "headline_results": {
+    "target_decode_tps_16k": 42.85,
+    "mtp_decode_tps_80k_t1": 75.75,
+    "mtp_decode_tps_80k_t2_turn5": 82.47,
+    "mtp_decode_tps_80k_t3_16k_out": 74.83,
+    "active_core_80k_gib": 11.028,
+    "swap_delta_mb": 0.0,
+    "kld_64k_target_selvec_20t": 0.02377,
+    "kld_64k_mtp_selvec_20t": 0.02562,
+    "nvme_64k_restore_s": 0.176,
+    "nvme_64k_speedup_x": 687.9,
+    "pi_complex_no_think": "13/16",
+    "pi_complex_bounded_think": "14/16",
+    "pi_complex_unbounded_traps": "3/3"
+  },
+  "artifacts": [
+    {
+      "path": "experiments/data/evolution_log.jsonl",
+      "description": "Waves 0-7c A/B speed, memory, and exact parity ledger"
+    },
+    {
+      "path": "experiments/data/fid64k_evolved_summary.json",
+      "description": "65,648-token KV fidelity KLD gate vs f16 reference"
+    },
+    {
+      "path": "experiments/data/pi_complex_eval.json",
+      "description": "16-case complex pi-agent accuracy & anti-overthinking evaluation"
+    },
+    {
+      "path": "experiments/data/h4_evolved_mtp.json",
+      "description": "Full 80K (64K+16K) qualification report"
+    },
+    {
+      "path": "experiments/data/prefix_snapshot_64k.json",
+      "description": "64K NVMe prefix snapshot save/restore benchmark"
+    }
+  ]
+}
