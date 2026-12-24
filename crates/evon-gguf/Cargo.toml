@@ -1,0 +1,19 @@
+[package]
+name = "evon-gguf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Zero-copy memmap2 GGUF v3 parser and 64 MiB bounded LRU pread Engram/PLE cache."
+
+[lints]
+workspace = true
+
+[dependencies]
+evon-core.workspace = true
+memmap2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

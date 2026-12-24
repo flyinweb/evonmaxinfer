@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/evon-core",
+    "crates/evon-gguf",
+    "crates/evon-metal",
+    "crates/evon-kv",
+    "crates/evon-sampler",
+    "crates/evon-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/flyinweb/evonmaxinfer"
+rust-version = "1.87"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[workspace.dependencies]
+evon-core = { path = "crates/evon-core" }
+evon-gguf = { path = "crates/evon-gguf" }
+evon-metal = { path = "crates/evon-metal" }
+evon-kv = { path = "crates/evon-kv" }
+evon-sampler = { path = "crates/evon-sampler" }
+
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memmap2 = "0.9"
+crc32fast = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+async-trait = "0.1"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
+metal = "0.31"
+objc = "0.2"
+libc = "0.2"

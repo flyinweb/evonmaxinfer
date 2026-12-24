@@ -1,0 +1,139 @@
+//! CPU reference implementations for fused decode ops (`EVHC`, `EVBA`) and QSA `SelectionVector`.
+
+use crate::CoreError;
+
+/// CPU reference for `EVHC` (`kernel_evon_hc_lo_inject`).
+///
+/// Transforms `[n_lo + hc, nt]` row-major input into planar contiguous output:
+/// - `[0 .. nt * n_lo)`: `silu(x * (1 / hc))`
+/// - `[nt * n_lo .. nt * (n_lo + hc))`: `2 * sigmoid(x * (1 / hc))`
+pub fn evon_hc_lo_inject_ref(
+    input: &[f32],
+    n_lo: usize,
+    hc: usize,
+    nt: usize,
+    output: &mut [f32],
+) -> Result<(), CoreError> {
+    let stride = n_lo + hc;
+    let expected = stride * nt;
+    if input.len() != expected || output.len() != expected || hc == 0 {
+        return Err(CoreError::InvalidShape(format!(
+            "EVHC expected len={expected} (n_lo={n_lo}, hc={hc}, nt={nt})"
+        )));
+    }
+    let inv_hc = 1.0 / (hc as f32);
+    let (lo_out, in_out) = output.split_at_mut(nt * n_lo);
+    for t in 0..nt {
+        let row = &input[t * stride..(t + 1) * stride];
+        for i in 0..n_lo {
+            let u = row[i] * inv_hc;
+            lo_out[t * n_lo + i] = u / (1.0 + (-u).exp());
+        }
+        for j in 0..hc {
+            let u = row[n_lo + j] * inv_hc;
+            in_out[t * hc + j] = 2.0 / (1.0 + (-u).exp());
+        }
+    }
+    Ok(())
+}
+
+/// CPU reference for `EVBA` (`kernel_evon_deltanet_ba`).
+///
+/// Transforms `[2 * H, nt]` `ba` plus `[H]` `dt` and `[H]` `a` into planar output:
+/// - `[0 .. nt * H)`: `beta = sigmoid(ba[0..H])`
+/// - `[nt * H .. 2 * nt * H)`: `gate = softplus(ba[H..2H] + dt) * a`
+pub fn evon_deltanet_ba_ref(
+    ba: &[f32],
+    dt: &[f32],
+    a: &[f32],
+    nt: usize,
+    output: &mut [f32],
+) -> Result<(), CoreError> {
+    let h = dt.len();
+    let expected = 2 * h * nt;
+    if a.len() != h || ba.len() != expected || output.len() != expected || h == 0 {
+        return Err(CoreError::InvalidShape(format!(
+            "EVBA expected H={h}, ba/out len={expected}"
+        )));
+    }
+    let (b_out, g_out) = output.split_at_mut(nt * h);
+    for t in 0..nt {
+        let row = &ba[t * 2 * h..(t + 1) * 2 * h];
+        for i in 0..h {
+            b_out[t * h + i] = 1.0 / (1.0 + (-row[i]).exp());
+            let x = row[h + i] + dt[i];
+            let sp = if x > 20.0 { x } else { x.exp().ln_1p() };
+            g_out[t * h + i] = sp * a[i];
+        }
+    }
+    Ok(())
+}
+
+/// CPU reference for Velox-style QSA `SelectionVector` late materialization.
+///
+/// Expands selected pool indices (`top_k`) + `tail_idxs` into a compact `i32` index array
+/// padded with `sentinel = -1` to a multiple of 32 (avoiding the 128 MiB F16 mask buffer at 64K).
+pub fn qsa_selvec_ref(
+    top_k: &[i32],
+    pool_scores: &[f32],
+    pool_idxs: &[i32],
+    kpool: usize,
+    tail_idxs: &[i32],
+    n_kv: i32,
+) -> Vec<i32> {
+    let mut out = Vec::with_capacity(top_k.len() * kpool + tail_idxs.len() + 32);
+    for &pid in top_k {
+        let live = pid >= 0
+            && (pid as usize) < pool_scores.len()
+            && pool_scores[pid as usize].is_finite()
+            && pool_scores[pid as usize] >= 0.0;
+        for k in 0..kpool {
+            if live {
+                let idx = pool_idxs[(pid as usize) * kpool + k];
+                out.push(if idx >= 0 && idx < n_kv { idx } else { -1 });
+            } else {
+                out.push(-1);
+            }
+        }
+    }
+    for &t in tail_idxs {
+        out.push(if t >= 0 && t < n_kv { t } else { -1 });
+    }
+    let padded = out.len().div_ceil(32) * 32;
+    out.resize(padded, -1);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evhc_and_evba_shapes_and_values() {
+        let input = vec![4.0f32, -4.0, 0.0, 4.0, 0.0, 0.0];
+        let mut out = vec![0.0f32; 6];
+        evon_hc_lo_inject_ref(&input, 2, 4, 1, &mut out).unwrap();
+        // u=1.0 -> silu(1.0) = 1/(1+e^-1); u=0 -> 2*sigmoid(0) = 1.0
+        assert!((out[0] - (1.0 / (1.0 + (-1.0f32).exp()))).abs() < 1e-6);
+        assert!((out[2] - 1.0).abs() < 1e-6);
+
+        let ba = vec![0.0f32, 0.0, 25.0, 0.0];
+        let dt = vec![0.0f32, 0.0];
+        let a = vec![-2.0f32, -3.0];
+        let mut bg = vec![0.0f32; 4];
+        evon_deltanet_ba_ref(&ba, &dt, &a, 1, &mut bg).unwrap();
+        assert!((bg[0] - 0.5).abs() < 1e-6);
+        assert!((bg[2] - (-50.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn selvec_pads_to_32_and_filters_dead_pools() {
+        let top_k = [0, 1];
+        let scores = [1.5f32, f32::NEG_INFINITY];
+        let pool_idxs = [10, 11, 12, 13];
+        let tail = [100, 1024]; // 1024 >= n_kv -> sentinel
+        let sv = qsa_selvec_ref(&top_k, &scores, &pool_idxs, 2, &tail, 1024);
+        assert_eq!(sv.len(), 32);
+        assert_eq!(&sv[..6], &[10, 11, -1, -1, 100, -1]);
+    }
+}

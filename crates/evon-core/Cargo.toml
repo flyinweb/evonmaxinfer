@@ -1,0 +1,15 @@
+[package]
+name = "evon-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Core types, 12 GiB memory budget guard, HyperHadamard-256 transform, and bit-exact CPU reference ops for EvonMaxInfer."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

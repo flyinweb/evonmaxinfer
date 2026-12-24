@@ -1,0 +1,19 @@
+[package]
+name = "evon-kv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "HyperHadamard-rotated Q4_0 KV cache packing and CRC32-verified EVONSNAP NVMe prefix snapshots."
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+evon-core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

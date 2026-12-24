@@ -1,0 +1,38 @@
+[package]
+name = "evon-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Production axum OpenAI-compatible HTTP server for EvonMaxInfer with macOS memory watchdog and agent circuit breakers."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "evonmaxinfer-server"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+evon-core.workspace = true
+evon-kv.workspace = true
+evon-metal.workspace = true
+evon-sampler.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true

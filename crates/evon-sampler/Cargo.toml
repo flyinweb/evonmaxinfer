@@ -1,0 +1,16 @@
+[package]
+name = "evon-sampler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Anti-overthinking ReasoningBudgetSampler (8-gram loop early-exit), ToolCallCircuitBreaker, and coding-agent sampling presets."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
