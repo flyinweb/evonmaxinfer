@@ -1,0 +1,348 @@
+//! OpenAI-compatible Chat Completions protocol types with first-class native Tool Calling and SSE.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// OpenAI function schema definition passed inside `tools`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionDefinition {
+    /// Unique tool function name.
+    pub name: String,
+    /// Natural-language description of what the tool does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// JSON Schema describing accepted parameters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Value>,
+    /// Whether strict schema adherence is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+/// OpenAI tool wrapper (`{"type": "function", "function": {...}}`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    /// Tool type (typically `"function"`).
+    pub r#type: String,
+    /// Function schema definition.
+    pub function: FunctionDefinition,
+}
+
+/// Named tool selector used in [`ToolChoice::Named`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamedFunction {
+    /// Required function name.
+    pub name: String,
+}
+
+/// OpenAI `tool_choice` directive (`"auto"`, `"none"`, `"required"`, or a named function).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolChoice {
+    /// String mode (`"auto"`, `"none"`, `"required"`).
+    Mode(String),
+    /// Forced specific function call.
+    Named {
+        /// Tool type (`"function"`).
+        r#type: String,
+        /// Target function name.
+        function: NamedFunction,
+    },
+}
+
+impl ToolChoice {
+    /// Returns `true` when tool calling is explicitly disabled (`"none"`).
+    #[must_use]
+    pub fn is_none_mode(&self) -> bool {
+        matches!(self, Self::Mode(m) if m == "none")
+    }
+
+    /// Returns the forced function name when [`Self::Named`] is set.
+    #[must_use]
+    pub fn forced_name(&self) -> Option<&str> {
+        match self {
+            Self::Named { function, .. } => Some(&function.name),
+            Self::Mode(_) => None,
+        }
+    }
+}
+
+/// Invoked function name and JSON-encoded arguments string.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionCall {
+    /// Tool function name.
+    pub name: String,
+    /// JSON-serialized arguments object.
+    pub arguments: String,
+}
+
+/// Structured assistant tool call object matching OpenAI's schema.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// Correlation ID referenced by subsequent `role: "tool"` messages.
+    pub id: String,
+    /// Tool type (`"function"`).
+    pub r#type: String,
+    /// Function name and serialized arguments.
+    pub function: FunctionCall,
+}
+
+/// OpenAI multimodal `image_url` object.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageUrlPart {
+    /// Image URI or `data:image/...;base64,...` payload.
+    pub url: String,
+    /// Optional detail level (`"auto"`, `"low"`, `"high"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Single part inside an OpenAI multimodal `content` array.
+///
+/// Unknown multimodal variants (e.g., `input_audio`, `video_url`) are preserved losslessly via
+/// [`Self::Other`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ContentPart {
+    /// Plain text segment (`{"type": "text", "text": "..."}`).
+    Text {
+        /// Part tag (`"text"`).
+        r#type: String,
+        /// Segment text.
+        text: String,
+    },
+    /// Image payload (`{"type": "image_url", "image_url": {"url": "..."}}`).
+    ImageUrl {
+        /// Part tag (`"image_url"`).
+        r#type: String,
+        /// Image reference or data URI.
+        image_url: ImageUrlPart,
+    },
+    /// Lossless pass-through for `input_audio`, `video_url`, or future multimodal parts.
+    Other(Value),
+}
+
+impl ContentPart {
+    /// Returns `true` if this part carries non-text multimodal data.
+    #[must_use]
+    pub fn is_multimodal(&self) -> bool {
+        !matches!(self, Self::Text { .. })
+    }
+}
+
+/// OpenAI message content accepting either a plain string or multimodal parts array.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MessageContent {
+    /// Standard plain-text message content.
+    Text(String),
+    /// Multimodal array of text, image, audio, or video parts.
+    Parts(Vec<ContentPart>),
+}
+
+impl MessageContent {
+    /// Returns the inner string if this content is plain text.
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s.as_str()),
+            Self::Parts(_) => None,
+        }
+    }
+
+    /// Joins text parts for mock responses and diagnostics without discarding non-text parts.
+    #[must_use]
+    pub fn as_text_joined(&self) -> String {
+        match self {
+            Self::Text(s) => s.clone(),
+            Self::Parts(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    ContentPart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    /// Returns `true` if any part contains non-text multimodal content.
+    #[must_use]
+    pub fn has_multimodal_parts(&self) -> bool {
+        match self {
+            Self::Text(_) => false,
+            Self::Parts(parts) => parts.iter().any(ContentPart::is_multimodal),
+        }
+    }
+}
+
+/// OpenAI-compatible chat message supporting text, multimodal parts, reasoning traces, and tool calls/results.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionMessage {
+    /// Role (`system`, `user`, `assistant`, `tool`).
+    pub role: String,
+    /// Text or multimodal content (nullable when assistant emits pure `tool_calls`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<MessageContent>,
+    /// Extracted `<think>` reasoning trace (DeepSeek / Qwen4 format).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    /// Structured tool calls emitted by the assistant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    /// Correlation ID when `role == "tool"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Optional sender/tool name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// OpenAI-compatible `/v1/chat/completions` request payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCompletionRequest {
+    /// Model alias.
+    pub model: String,
+    /// Conversation history.
+    pub messages: Vec<CompletionMessage>,
+    /// Declared tools available for native tool calling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolDefinition>>,
+    /// Tool selection policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+    /// Allow multiple tool calls in a single assistant turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    /// Enable SSE streaming response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    /// Additional streaming options (e.g., `{"include_usage": true}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<Value>,
+    /// Sampling temperature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Nucleus sampling cutoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    /// Top-k sampling cutoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<usize>,
+    /// Maximum generated output tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    /// Presence penalty (enforced to `0.0` in coding mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
+    /// Extra chat template toggles (e.g., `{"enable_thinking": false}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_template_kwargs: Option<Value>,
+}
+
+/// Token usage counts reported by OpenAI-compatible backends.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Usage {
+    /// Prompt token count.
+    pub prompt_tokens: usize,
+    /// Completion token count.
+    pub completion_tokens: usize,
+    /// Sum of prompt and completion tokens.
+    pub total_tokens: usize,
+}
+
+/// Single completion choice returned to clients.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionChoice {
+    /// Choice index.
+    pub index: usize,
+    /// Generated assistant message.
+    pub message: CompletionMessage,
+    /// Stop reason (`stop`, `length`, `tool_calls`).
+    pub finish_reason: String,
+}
+
+/// OpenAI-compatible `/v1/chat/completions` response payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCompletionResponse {
+    /// Unique response ID.
+    pub id: String,
+    /// Object type (`chat.completion`).
+    pub object: String,
+    /// Model alias.
+    pub model: String,
+    /// Completion choices.
+    pub choices: Vec<CompletionChoice>,
+    /// Optional token usage summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+/// Incremental function call delta in SSE streaming mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionCallDelta {
+    /// Tool function name (emitted in first delta chunk).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Partial JSON arguments fragment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+}
+
+/// Incremental tool call delta in SSE streaming mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallDelta {
+    /// Zero-based tool call index within the turn.
+    pub index: usize,
+    /// Correlation ID (emitted in first delta chunk).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Tool type (`"function"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<String>,
+    /// Incremental function name/arguments delta.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<FunctionCallDelta>,
+}
+
+/// Assistant message delta in an SSE chunk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatDelta {
+    /// Role (emitted in opening chunk).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Visible text delta.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// Reasoning trace delta.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    /// Incremental tool call deltas.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+/// Single choice inside an SSE streaming chunk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkChoice {
+    /// Choice index.
+    pub index: usize,
+    /// Incremental delta.
+    pub delta: ChatDelta,
+    /// Stop reason on final chunk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+}
+
+/// OpenAI SSE chunk payload (`chat.completion.chunk`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatCompletionChunk {
+    /// Response ID matching the stream.
+    pub id: String,
+    /// Object type (`chat.completion.chunk`).
+    pub object: String,
+    /// Model alias.
+    pub model: String,
+    /// Chunk choices.
+    pub choices: Vec<ChunkChoice>,
+}

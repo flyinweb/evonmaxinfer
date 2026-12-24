@@ -11,7 +11,7 @@ permissions:
 jobs:
   build-macos-arm64:
     name: Build aarch64-apple-darwin
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -4,7 +4,9 @@ pub mod parser;
 pub mod ple;
 
 pub use parser::{GgufFile, GgufMetadataValue, GgufTensorInfo};
-pub use ple::{qwen4_ple_ngram_hashes, EngramPleCache, PleCacheStats};
+pub use ple::{
+    qwen4_ple_ngram_hashes, qwen4_ple_ngram_hashes_multimodal, EngramPleCache, PleCacheStats,
+};
 
 /// Errors produced during GGUF parsing or PLE row reads.
 #[derive(Debug, thiserror::Error)]

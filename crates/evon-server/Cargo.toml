@@ -22,6 +22,7 @@ evon-core.workspace = true
 evon-kv.workspace = true
 evon-metal.workspace = true
 evon-sampler.workspace = true
+futures-util.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

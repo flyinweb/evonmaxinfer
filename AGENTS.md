@@ -66,6 +66,7 @@ experiments/
 - **Never** modify read-only user model directories (e.g., `~/.evoninfer/models/`).
 - **Never** commit personal absolute paths (`/Users/<name>/...`), tokens, API keys, or model weights.
 - **Never** set `presence_penalty > 0` for coding-agent presets (drops diff accuracy by 15%–20%).
+- **Never** drop OpenAI native tool-calling fields (`tools`, `tool_choice`, `tool_calls`, `tool_call_id`, SSE `delta.tool_calls`) or multimodal `MessageContent::Parts` (`image_url`, `input_audio`, `video_url`, `--mmproj`).
 - **Never** weaken `MemoryBudget`, KLD, or parity thresholds to make a test pass.
 - **Never** leave `unsafe` blocks undocumented — every `unsafe` block requires a `// SAFETY:` comment and `unsafe_op_in_unsafe_fn` is denied workspace-wide.
 - **Never** ignore `httpx` / HTTP proxy pitfalls: bypass proxy for `127.0.0.1` / `localhost` in benchmark scripts.

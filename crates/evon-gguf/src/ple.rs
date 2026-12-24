@@ -126,19 +126,61 @@ pub fn qwen4_ple_ngram_hashes(
     head_offsets: &[u32],
     heads_per_ngram: usize,
 ) -> Vec<u32> {
+    qwen4_ple_ngram_hashes_multimodal(
+        tokens,
+        &[],
+        pos,
+        eos_token_id,
+        eos_token_id,
+        multipliers,
+        head_vocab_sizes,
+        head_offsets,
+        heads_per_ngram,
+    )
+}
+
+/// Computes Qwen4 PLE n-gram hash row IDs with multimodal image/embedding slot substitution.
+///
+/// Mirrors `qwen4exp.cpp`: when `is_embd[idx]` is `true`, substitutes `image_token_id`
+/// (falling back to `eos_token_id` when `image_token_id == 0`).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn qwen4_ple_ngram_hashes_multimodal(
+    tokens: &[i32],
+    is_embd: &[bool],
+    pos: usize,
+    eos_token_id: i32,
+    image_token_id: i32,
+    multipliers: &[u64],
+    head_vocab_sizes: &[u32],
+    head_offsets: &[u32],
+    heads_per_ngram: usize,
+) -> Vec<u32> {
     let n_gram = multipliers.len();
     let mut ids = Vec::with_capacity((n_gram.saturating_sub(1)) * heads_per_ngram);
     if pos >= tokens.len() || n_gram < 2 {
         return ids;
     }
-    let mut hash = (tokens[pos] as u64).wrapping_mul(multipliers[0]);
+    let img_tok = if image_token_id != 0 {
+        image_token_id
+    } else {
+        eos_token_id
+    };
+    let tok_at = |idx: usize| -> i32 {
+        if is_embd.get(idx).copied().unwrap_or(false) {
+            img_tok
+        } else {
+            tokens[idx]
+        }
+    };
+    let mut hash = (tok_at(pos) as u64).wrapping_mul(multipliers[0]);
     let mut cut = false;
-    for j in 1..n_gram {
+    for (j, &mult) in multipliers.iter().enumerate().skip(1) {
         let prev = if cut || pos < j {
             cut = true;
             eos_token_id
         } else {
-            let t = tokens[pos - j];
+            let t = tok_at(pos - j);
             if t < 0 || t == eos_token_id {
                 cut = true;
                 eos_token_id
@@ -146,7 +188,7 @@ pub fn qwen4_ple_ngram_hashes(
                 t
             }
         };
-        hash ^= (prev as u64).wrapping_mul(multipliers[j]);
+        hash ^= (prev as u64).wrapping_mul(mult);
         for g in 0..heads_per_ngram {
             let h = (j - 1) * heads_per_ngram + g;
             let row = (hash % u64::from(head_vocab_sizes[h])) as u32 + head_offsets[h];
@@ -188,5 +230,26 @@ mod tests {
         let a = qwen4_ple_ngram_hashes(&[99, 2, 10, 20], 3, 2, &mult, &voc, &off, 1);
         let b = qwen4_ple_ngram_hashes(&[42, 2, 10, 20], 3, 2, &mult, &voc, &off, 1);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn ngram_hash_substitutes_image_token_for_embd_slots() {
+        let mult = [3u64, 5, 7];
+        let voc = [100u32, 100];
+        let off = [0u32, 100];
+        let img = 151_655;
+        let with_flag = qwen4_ple_ngram_hashes_multimodal(
+            &[999, 10, 20],
+            &[true, false, false],
+            2,
+            2,
+            img,
+            &mult,
+            &voc,
+            &off,
+            1,
+        );
+        let explicit = qwen4_ple_ngram_hashes(&[img, 10, 20], 2, 2, &mult, &voc, &off, 1);
+        assert_eq!(with_flag, explicit);
     }
 }

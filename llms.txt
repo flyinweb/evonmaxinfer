@@ -17,8 +17,8 @@
   - `crates/evon-metal/shaders/evon_decode_fuse.metal` (`kernel_evon_hc_lo_inject`, `kernel_evon_deltanet_ba`)
   - `crates/evon-metal/shaders/qsa_selvec.metal` (`kernel_evon_qsa_selvec`, `evon_sparse_mma_q4_0_nobias`)
 - `crates/evon-kv`: `Q4_0` block packer/unpacker with HyperHadamard-256 rotation, `PrefixSnapshot` (`EVONSNAP` binary format with CRC32 + atomic rename).
-- `crates/evon-sampler`: `ReasoningBudgetSampler` (in-`<think>` 8-gram loop early-exit, UTF-8 safe forcing, re-arm), `ToolCallCircuitBreaker`, `CodingAgentSamplingPreset` (`presence_penalty = 0.0`, verbatim `oldText` guard).
-- `crates/evon-server`: `evonmaxinfer-server` (`axum` + `tokio` + `clap`), endpoints `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/evon/snapshot/save`, `/v1/evon/snapshot/load`, `/metrics` (real macOS `proc_pid_rusage`).
+- `crates/evon-sampler`: `ReasoningBudgetSampler` (in-`<think>` 8-gram loop early-exit, UTF-8 safe forcing, re-arm), `ToolCallCircuitBreaker`, `parse_qwen_tool_calls`, `validate_tool_call_against_schema`, `CodingAgentSamplingPreset` (`presence_penalty = 0.0`, verbatim `oldText` guard).
+- `crates/evon-server`: `evonmaxinfer-server` (`axum` + `tokio` + `clap`), endpoints `/health`, `/v1/models`, `/v1/chat/completions` (full OpenAI native tool calling, SSE `delta.tool_calls`, lossless multimodal `MessageContent::Parts`, `--mmproj`), `/metrics` (real macOS `proc_pid_rusage` + tool/multimodal counters).
 
 ## Experiments
 - [experiments/manifest.json](experiments/manifest.json): Machine-readable index of verified datasets, hardware specs, and pass gates.

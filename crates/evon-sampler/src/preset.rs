@@ -12,6 +12,12 @@ pub enum SamplerError {
     /// Surgical `edit` payload failed verbatim substring validation.
     #[error("invalid edit args: {0}")]
     InvalidEditArgs(String),
+    /// Raw model `<tool_call>` output was unclosed or malformed.
+    #[error("malformed tool call: {0}")]
+    MalformedToolCall(String),
+    /// Parsed tool call violated the supplied JSON Schema contract.
+    #[error("tool schema violation: {0}")]
+    ToolSchemaViolation(String),
 }
 
 /// Verified Qwen4-35B-A3B coding-agent sampling preset.

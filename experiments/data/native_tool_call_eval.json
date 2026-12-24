@@ -1,0 +1,84 @@
+{
+  "pipeline": "client -> Rust evonmaxinfer-server -> llama-server (MemoryLake-Agent-IQ1, MTP n6_p5, --jinja)",
+  "passed": 8,
+  "total": 8,
+  "pass_rate": 1.0,
+  "health": {
+    "active_core_limit_gib": 12.0,
+    "backend": "sidecar-metal",
+    "mmproj_configured": false,
+    "model": "qwen4-35b-a3b-iq1",
+    "multimodal_protocol": true,
+    "native_tool_calling": true,
+    "status": "ok"
+  },
+  "metrics_phase1": {
+    "evon_active_core_gib": 9.4379,
+    "evon_dirty_footprint_gib": 0.0024,
+    "evon_rss_gib": 0.0056,
+    "evon_swap_delta_mb": 0.0,
+    "evon_budget_limit_gib": 12.0,
+    "evon_tool_calls_total": 6.0,
+    "evon_tool_call_parse_errors_total": 0.0,
+    "evon_tool_circuit_breaker_trips_total": 1.0,
+    "evon_multimodal_requests_total": 0.0
+  },
+  "cases": [
+    {
+      "id": "TC1",
+      "name": "single_surgical_edit",
+      "passed": true,
+      "elapsed_s": 2.17,
+      "detail": "fn=edit args={'newText': 'pub fn free_slots(cap: usize, used: usize) -> usize {\\n    cap.saturating_sub(used)\\n}', 'oldText': 'pub fn free_slots(cap: usize, used: usize) -> usize {\\n    cap - used\\n}', 'path': 'src/kv.rs'}"
+    },
+    {
+      "id": "TC2",
+      "name": "parallel_multi_tool_calls",
+      "passed": true,
+      "elapsed_s": 1.5,
+      "detail": "count=2 paths=['src/kv.rs', 'src/ple.rs']"
+    },
+    {
+      "id": "TC3",
+      "name": "multiturn_tool_id_roundtrip",
+      "passed": true,
+      "elapsed_s": 2.53,
+      "detail": "turn1=read id=gexzo5dnfobKXHiKWRjuDLp41tcgth0d -> turn2=edit new=    req.min(limit)"
+    },
+    {
+      "id": "TC4",
+      "name": "tool_choice_none",
+      "passed": true,
+      "elapsed_s": 1.09,
+      "detail": "finish=stop tcs=0 content=`saturating_sub` subtracts one value from another, clamping the result to zero i"
+    },
+    {
+      "id": "TC5",
+      "name": "forced_named_tool_choice",
+      "passed": true,
+      "elapsed_s": 0.71,
+      "detail": "tcs=[{'id': 'u8cR410zVwKnBzypCInpl9CinWDHvH3z', 'type': 'function', 'function': {'name': 'grep', 'arguments': '{\"path\":\"src/\",\"pattern\":\"EVON_QSA_SELVEC\"}'}}]"
+    },
+    {
+      "id": "TC6",
+      "name": "streaming_sse_tool_call_deltas",
+      "passed": true,
+      "elapsed_s": 0.81,
+      "detail": "ct=text/event-stream done=True assembled={0: {'name': 'read', 'arguments': '{\"path\":\"Cargo.toml\",\"offset\":1,\"limit\":30}'}}"
+    },
+    {
+      "id": "TC7",
+      "name": "bounded_think_plus_native_tool_call",
+      "passed": true,
+      "elapsed_s": 2.14,
+      "detail": "finish=tool_calls has_reasoning=True tc={'name': 'edit', 'arguments': '{\"newText\":\"pub fn can_take(avail: usize, req: usize) -> bool { avail >= req }\",\"oldText\":\"pub fn can_take(avail: usize, req: usize) -> bool { avail > req }\",\"path\":\"src/pool.rs\"}'}"
+    },
+    {
+      "id": "TC8",
+      "name": "circuit_breaker_and_metrics",
+      "passed": true,
+      "elapsed_s": 1.14,
+      "detail": "tripped=True broke_self=False tc_total=6.0 cb_trips=1.0 core=9.438"
+    }
+  ]
+}

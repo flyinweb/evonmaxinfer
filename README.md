@@ -20,7 +20,9 @@
 | **80K T3 (`65K + 16K` output)** | — | **`74.83 t/s` avg (`82.12 t/s` late)** | `Active Core 11.027 GiB`, `0.0 MB` swap |
 | **64K NVMe Prefix Restore** | `121.35s` cold | **`0.176s` (`687.9×`)** | `636.23 MiB`, `96/96 (100%)` exact parity |
 | **64K KLD vs `f16` KV (`20t`)** | `0.10113` (`sub=False`) | **`0.02377` tgt / `0.02562` MTP** | **`top1 = 1.0000`, `saturating_sub = True`** |
-| **16-Case Complex `pi-agent` Eval** | — | **`14/16` (`bounded_think`) / `13/16` (`no_think`)** | `0` truncations, Wave 7d loop-stop verified live |
+| **16-Case Complex `pi-agent` Eval** | — | **`14/16` (`bounded_think`) / `13/16`** `no_think` | `0` truncations, Wave 7d loop-stop verified live |
+| **Native OpenAI Tool Calling E2E (`TC1–TC8`)** | — | **`8/8 (100%)`** through Rust `evonmaxinfer-server` | Parallel, multi-turn `tool_call_id`, `none`/forced, SSE, `bounded_think`, circuit breaker |
+| **Native Multimodal Protocol** | — | **Preserved** (`image_url`, `input_audio`, `video_url`, `--mmproj`) | Lossless `MessageContent` parts + PLE `image_token_id` hashing |
 
 Full scientific record & datasets: [`experiments/REPORT.md`](experiments/REPORT.md) · [`experiments/manifest.json`](experiments/manifest.json)
 

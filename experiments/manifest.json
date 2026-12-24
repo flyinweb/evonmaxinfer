@@ -29,7 +29,8 @@
     "nvme_64k_speedup_x": 687.9,
     "pi_complex_no_think": "13/16",
     "pi_complex_bounded_think": "14/16",
-    "pi_complex_unbounded_traps": "3/3"
+    "pi_complex_unbounded_traps": "3/3",
+    "native_openai_tool_calls_e2e": "8/8"
   },
   "artifacts": [
     {
@@ -51,6 +52,10 @@
     {
       "path": "experiments/data/prefix_snapshot_64k.json",
       "description": "64K NVMe prefix snapshot save/restore benchmark"
+    },
+    {
+      "path": "experiments/data/native_tool_call_eval.json",
+      "description": "8/8 live OpenAI native tool-calling E2E verification through Rust evonmaxinfer-server"
     }
   ]
 }
