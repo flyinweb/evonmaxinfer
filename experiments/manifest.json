@@ -37,6 +37,16 @@
     "stage2a_single_cb_pipeline_gbs": 138.4,
     "stage2a_single_cb_dispatches": 311,
     "stage2a_single_cb_barriers": 280,
+    "stage2b_grid_barrier_us": 2.14,
+    "stage2b_grid_barrier_64tg_us": 2.27,
+    "stage2b_persistent_max_tpg": 512,
+    "stage2b_persistent_1321mb_ms": 8.675,
+    "stage2b_persistent_1321mb_gbs": 152.3,
+    "stage2b_persistent_1539mb_ms": 10.949,
+    "stage2b_persistent_1539mb_gbs": 140.6,
+    "stage2b_persistent_dispatches": 1,
+    "stage2b_persistent_encoder_barriers": 0,
+    "stage2b_chained_40l_parity_rel": 9.69e-6,
     "mtp_decode_tps_80k_t1": 75.75,
     "mtp_decode_tps_80k_t2_turn5": 82.47,
     "mtp_decode_tps_80k_t3_16k_out": 74.83,
@@ -84,6 +94,10 @@
     {
       "path": "experiments/data/wave10_stage2a_mega_bandwidth.json",
       "description": "Wave 10 Stage 2A pure Rust+Metal zero-copy GGUF mega-kernels (Q8_0/Q4_K/Q5_K + HC + DeltaNet) real-weight parity and M1 Max DRAM bandwidth benchmark"
+    },
+    {
+      "path": "experiments/data/wave10_stage2b_persistent_mega.json",
+      "description": "Wave 10 Stage 2B-1 persistent single-dispatch device-barrier mega-kernel (0 encoder barriers, 2.14 us atomic_fetch_add grid barrier, 40L chained real-weight parity, +40L router & Q8_0 shexp)"
     }
   ]
 }

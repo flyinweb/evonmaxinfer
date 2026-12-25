@@ -7,6 +7,7 @@
 use evon_core::CoreError;
 
 pub mod mega;
+pub mod persistent;
 
 /// Embedded Metal source for `HyperHadamard-256` rotation kernels.
 pub const SHADER_HYPER_HADAMARD: &str = include_str!("../shaders/hyper_hadamard_256.metal");
@@ -20,8 +21,13 @@ pub const SHADER_QSA_SELVEC: &str = include_str!("../shaders/qsa_selvec.metal");
 /// Embedded Metal source for Stage 2A zero-copy mega-kernels (`Q8_0`/`Q4_K`/`Q5_K` + HC + DeltaNet).
 pub const SHADER_MEGA_DECODE: &str = include_str!("../shaders/evon_mega_decode.metal");
 
+/// Embedded Metal source for Stage 2B-1 persistent single-dispatch device-barrier decode mega-kernel.
+pub const SHADER_PERSISTENT_DECODE: &str = include_str!("../shaders/evon_persistent_decode.metal");
+
 #[cfg(target_os = "macos")]
 pub use mega::{command_buffer_gpu_seconds, MegaPipelines, ZeroCopyMmapView};
+#[cfg(target_os = "macos")]
+pub use persistent::{PersistentDecodeArgs, PersistentLayerDesc, PersistentPipelines};
 
 /// Errors returned by Metal initialization, shader compilation, or kernel dispatch.
 #[derive(Debug, thiserror::Error)]
@@ -52,8 +58,9 @@ mod macos_impl {
 
     use super::{
         mega::{MegaPipelines, ZeroCopyMmapView},
+        persistent::{BarrierStressArgs, PersistentPipelines},
         MetalError, SHADER_DECODE_FUSE, SHADER_HYPER_HADAMARD, SHADER_MEGA_DECODE,
-        SHADER_QSA_SELVEC,
+        SHADER_PERSISTENT_DECODE, SHADER_QSA_SELVEC,
     };
 
     #[repr(C)]
@@ -119,6 +126,7 @@ mod macos_impl {
         p_evfm: ComputePipelineState,
         p_selvec: ComputePipelineState,
         mega: MegaPipelines,
+        persistent: PersistentPipelines,
     }
 
     impl EvonMetalContext {
@@ -140,6 +148,9 @@ mod macos_impl {
             let lib_mega = device
                 .new_library_with_source(SHADER_MEGA_DECODE, &opts)
                 .map_err(MetalError::Compile)?;
+            let lib_persistent = device
+                .new_library_with_source(SHADER_PERSISTENT_DECODE, &opts)
+                .map_err(MetalError::Compile)?;
 
             let make_pipe = |lib: &metal::Library, name: &str| -> Result<_, MetalError> {
                 let func = lib.get_function(name, None).map_err(MetalError::Compile)?;
@@ -149,6 +160,7 @@ mod macos_impl {
             };
 
             let mega = MegaPipelines::from_library(&device, &lib_mega)?;
+            let persistent = PersistentPipelines::from_library(&device, &lib_persistent)?;
 
             Ok(Self {
                 device: device.clone(),
@@ -162,6 +174,7 @@ mod macos_impl {
                 p_evfm: make_pipe(&lib_fuse, "kernel_evon_ffn_merge_gated")?,
                 p_selvec: make_pipe(&lib_qsa, "kernel_evon_qsa_selvec")?,
                 mega,
+                persistent,
             })
         }
 
@@ -181,6 +194,71 @@ mod macos_impl {
         #[must_use]
         pub fn mega(&self) -> &MegaPipelines {
             &self.mega
+        }
+
+        /// Returns the precompiled Stage 2B-1 persistent decode pipelines.
+        #[must_use]
+        pub fn persistent(&self) -> &PersistentPipelines {
+            &self.persistent
+        }
+
+        /// Runs the cross-core `evon_grid_barrier` coherence & latency stress test.
+        ///
+        /// Returns `(err_count, gpu_seconds_per_barrier)`.
+        pub fn stress_grid_barrier(
+            &self,
+            n_tgs: u32,
+            tpg: u32,
+            n_rounds: u32,
+        ) -> Result<(u32, f64), MetalError> {
+            let opts = MTLResourceOptions::StorageModeShared;
+            let scratch_bytes = u64::from(n_tgs) * u64::from(tpg) * 4;
+            let b_scratch = self.device.new_buffer(scratch_bytes, opts);
+            let zeros_bar = [0u32; 64];
+            let b_bar = self.device.new_buffer_with_data(
+                zeros_bar.as_ptr().cast(),
+                mem::size_of_val(&zeros_bar) as u64,
+                opts,
+            );
+            let zero_err = [0u32; 4];
+            let b_err = self
+                .device
+                .new_buffer_with_data(zero_err.as_ptr().cast(), 16, opts);
+            let args = BarrierStressArgs {
+                n_tgs,
+                n_rounds,
+                tpg,
+                _pad: 0,
+            };
+            let cb = self.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&self.persistent.grid_barrier_stress);
+            enc.set_bytes(
+                0,
+                mem::size_of::<BarrierStressArgs>() as u64,
+                (&args as *const BarrierStressArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&b_scratch), 0);
+            enc.set_buffer(2, Some(&b_bar), 0);
+            enc.set_buffer(3, Some(&b_err), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(n_tgs), 1, 1),
+                MTLSize::new(u64::from(tpg), 1, 1),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let gpu_s = super::mega::command_buffer_gpu_seconds(cb);
+            // SAFETY: Command buffer completed and `b_err` holds 4 `u32` values (`[err, timeout, spins, 0]`).
+            let err_ptr = b_err.contents().cast::<u32>();
+            let (err_count, timeouts) = unsafe { (*err_ptr, *err_ptr.add(1)) };
+            if timeouts > 0 {
+                return Err(MetalError::Compile(format!(
+                    "grid barrier timed out {timeouts} times (n_tgs={n_tgs}, tpg={tpg}, err={err_count})"
+                )));
+            }
+            let us_per_bar = (gpu_s * 1e6) / (2.0 * f64::from(n_rounds.max(1)));
+            Ok((err_count, us_per_bar))
         }
 
         /// Wraps a page-aligned read-only slice (e.g. `GgufFile::as_bytes()`) with zero copies.
@@ -1104,6 +1182,8 @@ mod tests {
         assert!(SHADER_MEGA_DECODE.contains("kernel_evon_mega_gdn_step"));
         assert!(SHADER_MEGA_DECODE.contains("kernel_evon_mega_hc_down_q8_0"));
         assert!(SHADER_MEGA_DECODE.contains("kernel_evon_mega_hc_up_mix_q4_k"));
+        assert!(SHADER_PERSISTENT_DECODE.contains("kernel_evon_grid_barrier_stress"));
+        assert!(SHADER_PERSISTENT_DECODE.contains("kernel_evon_persistent_decode_pass"));
     }
 
     #[cfg(target_os = "macos")]
@@ -1459,5 +1539,51 @@ mod tests {
             dt.is_finite() && dt > 0.0,
             "expected positive GPU duration, got {dt}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn persistent_grid_barrier_coherence_stress() {
+        let ctx = match EvonMetalContext::new() {
+            Ok(c) => c,
+            Err(MetalError::NoDevice) => return,
+            Err(e) => panic!("unexpected Metal init error: {e}"),
+        };
+        for &n_tgs in &[4u32, 8, 16, 24, 32, 64] {
+            let (err_count, us_per_bar) = ctx.stress_grid_barrier(n_tgs, 256, 200).unwrap();
+            eprintln!(
+                "evon_grid_barrier stress ({n_tgs:2} TGs x 256 threads x 200 rounds): err_count={err_count}, {us_per_bar:.2} us/barrier"
+            );
+            assert_eq!(
+                err_count, 0,
+                "device-scope grid barrier lost L1/L2 coherence at n_tgs={n_tgs}: {err_count} mismatches"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ffn_shexp_and_router_ref_smoke() {
+        use evon_core::ffn_shexp_and_router_ref;
+        let x = vec![0.25f32; 32];
+        let w_router = vec![0.1f32; 32 * 4];
+        let w_sg = vec![0.0f32; 32]; // sigmoid(0) = 0.5
+        let mut q8_gu = vec![0u8; 34 * 32]; // [32, 32] Q8_0
+        let mut q8_d = vec![0u8; 34 * 32];
+        for r in 0..32 {
+            q8_gu[r * 34..r * 34 + 2].copy_from_slice(&0x3C00u16.to_le_bytes()); // d=1.0
+            q8_d[r * 34..r * 34 + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+            for j in 0..32 {
+                q8_gu[r * 34 + 2 + j] = 1;
+                q8_d[r * 34 + 2 + j] = 1;
+            }
+        }
+        let (rl, sh) =
+            ffn_shexp_and_router_ref(&x, &w_router, &w_sg, &q8_gu, &q8_gu, &q8_d, 32, 4, 32)
+                .unwrap();
+        assert_eq!(rl.len(), 4);
+        assert_eq!(sh.len(), 32);
+        assert!((rl[0] - 0.8).abs() < 1e-5);
+        assert!(sh.iter().all(|v| v.is_finite() && *v > 0.0));
     }
 }

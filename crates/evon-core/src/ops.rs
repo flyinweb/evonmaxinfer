@@ -677,6 +677,45 @@ pub fn mega_gdn_step_ref(
     Ok(out)
 }
 
+/// CPU reference for Qwen4 FFN router logits (`F32 [2048, 256]`) + shared expert gate scalar
+/// (`sigmoid(dot(w_sg, x))`) + gated SwiGLU shared expert output (`Q8_0` gate/up/down).
+#[allow(clippy::too_many_arguments)]
+pub fn ffn_shexp_and_router_ref(
+    x: &[f32],
+    w_router_f32: &[f32],
+    w_shexp_gate_f32: &[f32],
+    w_gate_q8_0: &[u8],
+    w_up_q8_0: &[u8],
+    w_down_q8_0: &[u8],
+    n_embd: usize,
+    n_expert: usize,
+    n_ff_shexp: usize,
+) -> Result<(Vec<f32>, Vec<f32>), CoreError> {
+    if x.len() != n_embd
+        || w_router_f32.len() != n_embd * n_expert
+        || w_shexp_gate_f32.len() != n_embd
+    {
+        return Err(CoreError::InvalidShape(format!(
+            "ffn_shexp_and_router shape mismatch (n_embd={n_embd}, n_expert={n_expert}, n_ff={n_ff_shexp})"
+        )));
+    }
+    let mut router_logits = vec![0.0f32; n_expert];
+    for (r, out) in router_logits.iter_mut().enumerate() {
+        *out = dot_f32(&w_router_f32[r * n_embd..(r + 1) * n_embd], x);
+    }
+    let sg = sigmoid(dot_f32(w_shexp_gate_f32, x));
+    let gate = matvec_q8_0_ref(w_gate_q8_0, x, n_embd, n_ff_shexp)?;
+    let up = matvec_q8_0_ref(w_up_q8_0, x, n_embd, n_ff_shexp)?;
+    let mid: Vec<f32> = gate
+        .iter()
+        .zip(up.iter())
+        .map(|(&g, &u)| silu(g) * u)
+        .collect();
+    let down = matvec_q8_0_ref(w_down_q8_0, &mid, n_ff_shexp, n_embd)?;
+    let shexp_out = down.into_iter().map(|v| v * sg).collect();
+    Ok((router_logits, shexp_out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

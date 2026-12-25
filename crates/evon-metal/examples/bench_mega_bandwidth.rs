@@ -914,10 +914,614 @@ fn main() {
         })
     };
 
-    let foot_gib = current_phys_footprint_gib();
+    // -----------------------------------------------------------------------
+    // D. Stage 2B-1: Persistent Single-Dispatch Mega-Kernel (0 enc barriers!)
+    // -----------------------------------------------------------------------
+    println!("\n=== D. Stage 2B-1 Persistent Single-Dispatch Mega-Kernel ===");
+    use evon_metal::persistent::scratch_layout as sl;
+    use evon_metal::{PersistentDecodeArgs, PersistentLayerDesc};
+
+    let p_pipe = &ctx.persistent().decode_pass;
+    let t_pipe = &ctx.persistent().trunk_pass;
     println!(
-        "  Dispatches: {n_dispatches} | Barriers: {n_barriers} | ri_phys_footprint: {foot_gib:.3} GiB"
+        "  decode_pass: max_tpg={}, static_tg_mem={} B | trunk_pass: max_tpg={}, static_tg_mem={} B | mv_q4_k: max_tpg={} | mv_q5_k: max_tpg={}",
+        p_pipe.max_total_threads_per_threadgroup(),
+        p_pipe.static_threadgroup_memory_length(),
+        t_pipe.max_total_threads_per_threadgroup(),
+        t_pipe.static_threadgroup_memory_length(),
+        ctx.mega().mv_q4_k.max_total_threads_per_threadgroup(),
+        ctx.mega().mv_q5_k_nr2.max_total_threads_per_threadgroup(),
     );
+    let (bar_err, bar_us) = ctx
+        .stress_grid_barrier(32, 256, 200)
+        .expect("grid barrier stress 32x256 failed");
+    println!("  evon_grid_barrier (32 TGs x 256 x 200r): err={bar_err}, {bar_us:.2} us/barrier (vs ~18.2 us/enc barrier)");
+    assert_eq!(bar_err, 0);
+    let (bar64_err, bar64_us) = ctx
+        .stress_grid_barrier(64, 256, 200)
+        .expect("grid barrier stress 64x256 failed");
+    println!(
+        "  evon_grid_barrier (64 TGs x 256 x 200r): err={bar64_err}, {bar64_us:.2} us/barrier"
+    );
+    assert_eq!(bar64_err, 0);
+
+    // Build 40-layer descriptor table directly from real shard offsets.
+    let raw_off = |name: &str| -> u64 {
+        let info = gguf
+            .tensor(name)
+            .unwrap_or_else(|| panic!("missing tensor {name}"));
+        gguf.tensor_file_offset(info).expect("tensor offset")
+    };
+    let mut layer_descs = Vec::with_capacity(40);
+    let mut router_bytes = 0u64;
+    let mut shexp_bytes = 0u64;
+    let mut gdn_slot = 0u32;
+    for il in 0..40 {
+        let is_recr = (il + 1) % 4 != 0;
+        let r_info = gguf
+            .tensor(&format!("blk.{il}.ffn_gate_inp.weight"))
+            .unwrap();
+        let rs_info = gguf
+            .tensor(&format!("blk.{il}.ffn_gate_inp_shexp.weight"))
+            .unwrap();
+        let sg_info = gguf
+            .tensor(&format!("blk.{il}.ffn_gate_shexp.weight"))
+            .unwrap();
+        let su_info = gguf
+            .tensor(&format!("blk.{il}.ffn_up_shexp.weight"))
+            .unwrap();
+        let sd_info = gguf
+            .tensor(&format!("blk.{il}.ffn_down_shexp.weight"))
+            .unwrap();
+        router_bytes += gguf.tensor_byte_len(r_info).unwrap() as u64
+            + gguf.tensor_byte_len(rs_info).unwrap() as u64;
+        shexp_bytes += gguf.tensor_byte_len(sg_info).unwrap() as u64
+            + gguf.tensor_byte_len(su_info).unwrap() as u64
+            + gguf.tensor_byte_len(sd_info).unwrap() as u64;
+
+        let mut d = PersistentLayerDesc {
+            is_recr: u32::from(is_recr),
+            hc_attn_down_off: raw_off(&format!("blk.{il}.hc_attn_down_inject.weight")),
+            hc_attn_up_off: raw_off(&format!("blk.{il}.hc_attn_up.weight")),
+            hc_attn_norm_off: raw_off(&format!("blk.{il}.hc_attn_norm.weight")),
+            hc_ffn_down_off: raw_off(&format!("blk.{il}.hc_ffn_down_inject.weight")),
+            hc_ffn_up_off: raw_off(&format!("blk.{il}.hc_ffn_up.weight")),
+            hc_ffn_norm_off: raw_off(&format!("blk.{il}.hc_ffn_norm.weight")),
+            ffn_gate_inp_off: gguf.tensor_file_offset(r_info).unwrap(),
+            ffn_gate_inp_shexp_off: gguf.tensor_file_offset(rs_info).unwrap(),
+            ffn_gate_shexp_off: gguf.tensor_file_offset(sg_info).unwrap(),
+            ffn_up_shexp_off: gguf.tensor_file_offset(su_info).unwrap(),
+            ffn_down_shexp_off: gguf.tensor_file_offset(sd_info).unwrap(),
+            ..Default::default()
+        };
+        if is_recr {
+            d.attn_qkv_gate_off = raw_off(&format!("blk.{il}.attn_qkv_gate.weight"));
+            d.ssm_beta_alpha_off = raw_off(&format!("blk.{il}.ssm_beta_alpha.weight"));
+            d.ssm_conv1d_off = raw_off(&format!("blk.{il}.ssm_conv1d.weight"));
+            d.ssm_dt_off = raw_off(&format!("blk.{il}.ssm_dt.bias"));
+            d.ssm_a_off = raw_off(&format!("blk.{il}.ssm_a"));
+            d.ssm_norm_off = raw_off(&format!("blk.{il}.ssm_norm.weight"));
+            d.ssm_out_off = raw_off(&format!("blk.{il}.ssm_out.weight"));
+            d.gdn_slot = gdn_slot;
+            gdn_slot += 1;
+        }
+        layer_descs.push(d);
+    }
+    let buf_descs = ctx.device().new_buffer_with_data(
+        layer_descs.as_ptr().cast(),
+        std::mem::size_of_val(layer_descs.as_slice()) as u64,
+        opts,
+    );
+    let buf_scratch = ctx.device().new_buffer((sl::TOTAL_FLOATS * 4) as u64, opts);
+    let buf_bar_state = ctx.device().new_buffer(64 * 4, opts);
+    let buf_logits_p = ctx.device().new_buffer(248_320 * 4, opts);
+    let buf_conv_in_p = ctx.device().new_buffer(30 * 3 * 8192 * 4, opts);
+    let buf_conv_out_p = ctx.device().new_buffer(30 * 3 * 8192 * 4, opts);
+    let buf_state_p = ctx.device().new_buffer(30 * 32 * 128 * 128 * 4, opts);
+    let (shard_buf, shard_off) = zview
+        .resolve(0, gguf.file_len())
+        .expect("single zero-copy shard view required for persistent kernel");
+    assert_eq!(shard_off, 0);
+
+    // Chained 40-layer end-to-end REAL-weight parity check: Stage 2A vs Stage 2B-1 (1 dispatch)
+    let init_res_hc: Vec<f32> = (0..8192)
+        .map(|i| (i as f32 * 0.0131).sin() * 0.25)
+        .collect();
+    let init_xn: Vec<f32> = (0..8192)
+        .map(|i| (i as f32 * 0.0193).cos() * 0.25)
+        .collect();
+    let reset_inputs = |res_dst: &metal::BufferRef,
+                        xn_dst: &metal::BufferRef,
+                        state_dst: &metal::BufferRef,
+                        conv_dst: &metal::BufferRef| {
+        // SAFETY: Host owns buffers between completed command buffers.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                init_res_hc.as_ptr(),
+                res_dst.contents().cast::<f32>(),
+                8192,
+            );
+            std::ptr::copy_nonoverlapping(init_xn.as_ptr(), xn_dst.contents().cast::<f32>(), 8192);
+            std::ptr::write_bytes(state_dst.contents(), 0, 30 * 32 * 128 * 128 * 4);
+            std::ptr::write_bytes(conv_dst.contents(), 0, 30 * 3 * 8192 * 4);
+        }
+    };
+
+    // Run Stage 2A reference pass (311 dispatches, 280 enc barriers)
+    reset_inputs(&buf_res_hc, &buf_xn, &buf_state, &buf_conv_a);
+    {
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+        let mut gi = 0usize;
+        for il in 0..40 {
+            let is_recr = (il + 1) % 4 != 0;
+            let hc_ad = hc_down_tensors[il * 2];
+            let hc_au = hc_up_tensors[il * 2];
+            let hc_fd = hc_down_tensors[il * 2 + 1];
+            let hc_fu = hc_up_tensors[il * 2 + 1];
+            ctx.mega().encode_mega_hc_down_q8_0(
+                enc,
+                (hc_ad.1, hc_ad.2),
+                (&buf_xn, 0),
+                (&buf_lo, 0),
+                (&buf_inj, 0),
+                8192,
+                256,
+                4,
+            );
+            enc.memory_barrier_with_resources(&[buf_lo.as_ref(), buf_inj.as_ref()]);
+            ctx.mega().encode_mega_hc_up_mix_q4_k(
+                enc,
+                (hc_au.1, hc_au.2),
+                (&buf_lo, 0),
+                (&buf_xn, 0),
+                (&buf_mixed, 0),
+                256,
+                2048,
+                4,
+            );
+            enc.memory_barrier_with_resources(&[buf_mixed.as_ref()]);
+            if is_recr {
+                let qkv = qkv_tensors[gi];
+                let ba = ba_tensors[gi];
+                let sout = ssm_out_tensors[gi];
+                let (cw, dt, a, sn) = gdn_params[gi];
+                let st_off = (gi as u64) * 32 * 128 * 128 * 4;
+                let cv_off = (gi as u64) * 3 * 8192 * 4;
+                ctx.mega().encode_mv_q4_k(
+                    enc,
+                    (qkv.1, qkv.2),
+                    (&buf_mixed, 0),
+                    (&buf_qkvz, 0),
+                    2048,
+                    12_288,
+                    false,
+                );
+                ctx.mega().encode_mv_q8_0(
+                    enc,
+                    (ba.1, ba.2),
+                    (&buf_mixed, 0),
+                    (&buf_ba, 0),
+                    2048,
+                    64,
+                    false,
+                );
+                enc.memory_barrier_with_resources(&[buf_qkvz.as_ref(), buf_ba.as_ref()]);
+                ctx.mega().encode_mega_gdn_step(
+                    enc,
+                    (&buf_qkvz, 0),
+                    (&buf_ba, 0),
+                    (&buf_conv_a, cv_off),
+                    (&buf_conv_b, cv_off),
+                    (cw.1, cw.2),
+                    (dt.1, dt.2),
+                    (a.1, a.2),
+                    (sn.1, sn.2),
+                    (&buf_state, st_off),
+                    (&buf_gdn_out, 0),
+                    16,
+                    32,
+                    128,
+                    1e-6,
+                );
+                enc.memory_barrier_with_resources(&[buf_gdn_out.as_ref()]);
+                ctx.mega().encode_mv_q4_k(
+                    enc,
+                    (sout.1, sout.2),
+                    (&buf_gdn_out, 0),
+                    (&buf_blk_out, 0),
+                    4096,
+                    2048,
+                    false,
+                );
+                enc.memory_barrier_with_resources(&[buf_blk_out.as_ref()]);
+                let ffn_norm = norm_tensors[il].1;
+                ctx.mega().encode_mega_hc_post_norm(
+                    enc,
+                    (&buf_res_hc, 0),
+                    (&buf_blk_out, 0),
+                    (&buf_inj, 0),
+                    (ffn_norm.1, ffn_norm.2),
+                    (&buf_xn, 0),
+                    2048,
+                    4,
+                    1e-6,
+                );
+                enc.memory_barrier_with_resources(&[buf_xn.as_ref()]);
+                gi += 1;
+            }
+            ctx.mega().encode_mega_hc_down_q8_0(
+                enc,
+                (hc_fd.1, hc_fd.2),
+                (&buf_xn, 0),
+                (&buf_lo, 0),
+                (&buf_inj, 0),
+                8192,
+                256,
+                4,
+            );
+            enc.memory_barrier_with_resources(&[buf_lo.as_ref(), buf_inj.as_ref()]);
+            ctx.mega().encode_mega_hc_up_mix_q4_k(
+                enc,
+                (hc_fu.1, hc_fu.2),
+                (&buf_lo, 0),
+                (&buf_xn, 0),
+                (&buf_mixed, 0),
+                256,
+                2048,
+                4,
+            );
+            enc.memory_barrier_with_resources(&[buf_mixed.as_ref()]);
+        }
+        ctx.mega().encode_mv_q5_k(
+            enc,
+            (out_buf, out_off),
+            (&buf_mixed, 0),
+            (&buf_logits, 0),
+            2048,
+            248_320,
+            true,
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+    }
+
+    // Run Stage 2B-1 persistent 1-dispatch pass (0 enc barriers)
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            init_res_hc.as_ptr(),
+            buf_scratch.contents().cast::<f32>().add(sl::OFF_RES_HC),
+            8192,
+        );
+        std::ptr::copy_nonoverlapping(
+            init_xn.as_ptr(),
+            buf_scratch.contents().cast::<f32>().add(sl::OFF_XN),
+            8192,
+        );
+        std::ptr::write_bytes(buf_state_p.contents(), 0, 30 * 32 * 128 * 128 * 4);
+        std::ptr::write_bytes(buf_conv_in_p.contents(), 0, 30 * 3 * 8192 * 4);
+        std::ptr::write_bytes(buf_bar_state.contents(), 0, 64 * 4);
+    }
+    let p_args_base = PersistentDecodeArgs {
+        n_layers: 40,
+        n_tgs: 32,
+        include_ffn_shexp: 0,
+        _pad: 0,
+        output_weight_off: out_off,
+        rms_eps: 1e-6,
+        _pad2: 0,
+    };
+    {
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        ctx.persistent().encode_persistent_decode(
+            enc,
+            &p_args_base,
+            (&buf_descs, 0),
+            (shard_buf, 0),
+            (&buf_scratch, 0),
+            (&buf_conv_in_p, 0),
+            (&buf_conv_out_p, 0),
+            (&buf_state_p, 0),
+            (&buf_logits_p, 0),
+            (&buf_bar_state, 0),
+            256,
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+    }
+
+    let read_buf = |b: &metal::BufferRef, off_f32: usize, len: usize| -> Vec<f32> {
+        let mut out = vec![0.0f32; len];
+        // SAFETY: Command buffers completed.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                b.contents().cast::<f32>().add(off_f32),
+                out.as_mut_ptr(),
+                len,
+            );
+        }
+        out
+    };
+    let res_2a = read_buf(&buf_res_hc, 0, 8192);
+    let res_2b = read_buf(&buf_scratch, sl::OFF_RES_HC, 8192);
+    let log_2a = read_buf(&buf_logits, 0, 248_320);
+    let log_2b = read_buf(&buf_logits_p, 0, 248_320);
+    let (ra, rr) = max_abs_rel(&res_2a, &res_2b);
+    let (la, lr) = max_abs_rel(&log_2a, &log_2b);
+    println!(
+        "  40L chained REAL parity (2A 311-disp vs 2B 1-disp): res_hc abs={ra:.2e} rel={rr:.2e} | logits abs={la:.2e} rel={lr:.2e}"
+    );
+    assert!(
+        rr < 1e-4 && lr < 1e-4,
+        "40L persistent parity failed: res_rel={rr}, logits_rel={lr}"
+    );
+
+    // Benchmark helper resetting bar_state before each single-dispatch CB
+    let bench_persistent_layers = |label: &str,
+                                   bytes: u64,
+                                   n_layers: u32,
+                                   n_tgs: u32,
+                                   tpg: u64,
+                                   include_shexp: u32| {
+        let args = PersistentDecodeArgs {
+            n_layers,
+            n_tgs,
+            include_ffn_shexp: include_shexp,
+            _pad: 0,
+            output_weight_off: out_off,
+            rms_eps: 1e-6,
+            _pad2: 0,
+        };
+        let mut gpu_times = Vec::with_capacity(ITERS);
+        let mut wall_times = Vec::with_capacity(ITERS);
+        for it in 0..(WARMUP + ITERS) {
+            unsafe {
+                std::ptr::write_bytes(buf_bar_state.contents(), 0, 64 * 4);
+                std::ptr::copy_nonoverlapping(
+                    init_res_hc.as_ptr(),
+                    buf_scratch.contents().cast::<f32>().add(sl::OFF_RES_HC),
+                    8192,
+                );
+                std::ptr::copy_nonoverlapping(
+                    init_xn.as_ptr(),
+                    buf_scratch.contents().cast::<f32>().add(sl::OFF_XN),
+                    8192,
+                );
+            }
+            let t = Instant::now();
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            ctx.persistent().encode_persistent_decode(
+                enc,
+                &args,
+                (&buf_descs, 0),
+                (shard_buf, 0),
+                (&buf_scratch, 0),
+                (&buf_conv_in_p, 0),
+                (&buf_conv_out_p, 0),
+                (&buf_state_p, 0),
+                (&buf_logits_p, 0),
+                (&buf_bar_state, 0),
+                tpg,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let wall_s = t.elapsed().as_secs_f64();
+            let gpu_s = command_buffer_gpu_seconds(cb);
+            if it >= WARMUP {
+                gpu_times.push(gpu_s);
+                wall_times.push(wall_s);
+            }
+        }
+        let g_ms = median(gpu_times) * 1e3;
+        let w_ms = median(wall_times) * 1e3;
+        let gbs = (bytes as f64 / 1e9) / (g_ms / 1e3);
+        let pct_ceil = 100.0 * gbs / M1_MAX_CEILING_GBS;
+        let pct_nom = 100.0 * gbs / M1_MAX_NOMINAL_GBS;
+        println!(
+            "  {label:38} | {:7.2} MB | gpu {:6.3} ms | wall {:6.3} ms | {:6.1} GB/s | {:5.1}% ceil | {:5.1}% nom",
+            bytes as f64 / 1e6,
+            g_ms,
+            w_ms,
+            gbs,
+            pct_ceil,
+            pct_nom
+        );
+        json!({
+            "label": label,
+            "bytes": bytes,
+            "n_layers": n_layers,
+            "n_tgs": n_tgs,
+            "threads_per_tg": tpg,
+            "include_ffn_shexp": include_shexp != 0,
+            "gpu_ms": g_ms,
+            "wall_ms": w_ms,
+            "gbs": gbs,
+            "pct_of_321_3_ceiling": pct_ceil,
+            "pct_of_400_nominal": pct_nom
+        })
+    };
+
+    let bench_trunk_plus_lm = |label: &str,
+                               bytes: u64,
+                               n_tgs: u32,
+                               tpg: u64,
+                               include_shexp: u32| {
+        let args = PersistentDecodeArgs {
+            n_layers: 40,
+            n_tgs,
+            include_ffn_shexp: include_shexp,
+            _pad: 0,
+            output_weight_off: out_off,
+            rms_eps: 1e-6,
+            _pad2: 0,
+        };
+        let mut gpu_times = Vec::with_capacity(ITERS);
+        let mut wall_times = Vec::with_capacity(ITERS);
+        for it in 0..(WARMUP + ITERS) {
+            unsafe {
+                std::ptr::write_bytes(buf_bar_state.contents(), 0, 64 * 4);
+                std::ptr::copy_nonoverlapping(
+                    init_res_hc.as_ptr(),
+                    buf_scratch.contents().cast::<f32>().add(sl::OFF_RES_HC),
+                    8192,
+                );
+                std::ptr::copy_nonoverlapping(
+                    init_xn.as_ptr(),
+                    buf_scratch.contents().cast::<f32>().add(sl::OFF_XN),
+                    8192,
+                );
+            }
+            let t = Instant::now();
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            ctx.persistent().encode_persistent_trunk(
+                enc,
+                &args,
+                (&buf_descs, 0),
+                (shard_buf, 0),
+                (&buf_scratch, 0),
+                (&buf_conv_in_p, 0),
+                (&buf_conv_out_p, 0),
+                (&buf_state_p, 0),
+                (&buf_logits_p, 0),
+                (&buf_bar_state, 0),
+                tpg,
+            );
+            ctx.mega().encode_mv_q5_k(
+                enc,
+                (out_buf, out_off),
+                (&buf_scratch, (sl::OFF_MIXED * 4) as u64),
+                (&buf_logits_p, 0),
+                2048,
+                248_320,
+                true,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let wall_s = t.elapsed().as_secs_f64();
+            let gpu_s = command_buffer_gpu_seconds(cb);
+            if it >= WARMUP {
+                gpu_times.push(gpu_s);
+                wall_times.push(wall_s);
+            }
+        }
+        let g_ms = median(gpu_times) * 1e3;
+        let w_ms = median(wall_times) * 1e3;
+        let gbs = (bytes as f64 / 1e9) / (g_ms / 1e3);
+        let pct_ceil = 100.0 * gbs / M1_MAX_CEILING_GBS;
+        let pct_nom = 100.0 * gbs / M1_MAX_NOMINAL_GBS;
+        println!(
+            "  {label:38} | {:7.2} MB | gpu {:6.3} ms | wall {:6.3} ms | {:6.1} GB/s | {:5.1}% ceil | {:5.1}% nom",
+            bytes as f64 / 1e6,
+            g_ms,
+            w_ms,
+            gbs,
+            pct_ceil,
+            pct_nom
+        );
+        json!({
+            "label": label,
+            "bytes": bytes,
+            "dispatches": 2,
+            "encoder_barriers": 1,
+            "n_tgs": n_tgs,
+            "threads_per_tg": tpg,
+            "include_ffn_shexp": include_shexp != 0,
+            "gpu_ms": g_ms,
+            "wall_ms": w_ms,
+            "gbs": gbs,
+            "pct_of_321_3_ceiling": pct_ceil,
+            "pct_of_400_nominal": pct_nom
+        })
+    };
+
+    let mut p_results = Vec::new();
+    let max_d = p_pipe.max_total_threads_per_threadgroup();
+    let max_t = t_pipe.max_total_threads_per_threadgroup();
+
+    // Cap n_tgs at 32 (M1 Max GPU core count) so all persistent TGs are guaranteed co-resident.
+    p_results.push(bench_persistent_layers(
+        "Persistent 1d (32x256)",
+        total_pipeline_bytes,
+        40,
+        32,
+        256,
+        0,
+    ));
+    if max_d >= 384 {
+        p_results.push(bench_persistent_layers(
+            "Persistent 1d (32x384)",
+            total_pipeline_bytes,
+            40,
+            32,
+            384,
+            0,
+        ));
+    }
+    let best_d_tpg = (max_d / 32) * 32;
+    if best_d_tpg > 384 {
+        p_results.push(bench_persistent_layers(
+            &format!("Persistent 1d (32x{best_d_tpg})"),
+            total_pipeline_bytes,
+            40,
+            32,
+            best_d_tpg,
+            0,
+        ));
+    }
+
+    // Lean trunk + dedicated Stage 2A mv_q5_k_nr2 lm_head (2 dispatches, 1 encoder barrier)
+    p_results.push(bench_trunk_plus_lm(
+        "Trunk+lm_head 2d (32x256)",
+        total_pipeline_bytes,
+        32,
+        256,
+        0,
+    ));
+    if max_t >= 384 {
+        p_results.push(bench_trunk_plus_lm(
+            "Trunk+lm_head 2d (32x384)",
+            total_pipeline_bytes,
+            32,
+            384,
+            0,
+        ));
+    }
+    let best_t_tpg = (max_t / 32) * 32;
+    if best_t_tpg > 384 {
+        p_results.push(bench_trunk_plus_lm(
+            &format!("Trunk+lm_head 2d (32x{best_t_tpg})"),
+            total_pipeline_bytes,
+            32,
+            best_t_tpg,
+            0,
+        ));
+    }
+    let total_with_shexp = total_pipeline_bytes + router_bytes + shexp_bytes;
+    p_results.push(bench_trunk_plus_lm(
+        &format!("Trunk+lm_head+shexp 2d (32x{best_t_tpg})"),
+        total_with_shexp,
+        32,
+        best_t_tpg,
+        1,
+    ));
+    p_results.push(bench_persistent_layers(
+        &format!("Persistent+shexp 1d (32x{best_d_tpg})"),
+        total_with_shexp,
+        40,
+        32,
+        best_d_tpg,
+        1,
+    ));
+
+    let foot_gib = current_phys_footprint_gib();
+    println!("  ri_phys_footprint: {foot_gib:.3} GiB");
 
     let report = json!({
         "wave": "wave10_stage2a_mega_kernels",
@@ -952,6 +1556,31 @@ fn main() {
                 "dispatches": n_dispatches,
                 "manual_barriers": 0
             }
+        },
+        "persistent_single_dispatch": {
+            "pipeline_limits": {
+                "decode_pass_max_tpg": max_d,
+                "decode_pass_static_tg_mem": p_pipe.static_threadgroup_memory_length(),
+                "trunk_pass_max_tpg": max_t,
+                "trunk_pass_static_tg_mem": t_pipe.static_threadgroup_memory_length()
+            },
+            "grid_barrier_stress_32x256_200r": {
+                "err_count": bar_err,
+                "us_per_barrier": bar_us
+            },
+            "grid_barrier_stress_64x256_200r": {
+                "err_count": bar64_err,
+                "us_per_barrier": bar64_us
+            },
+            "chained_40l_real_parity": {
+                "res_hc_max_abs": ra,
+                "res_hc_max_rel": rr,
+                "logits_max_abs": la,
+                "logits_max_rel": lr
+            },
+            "results": p_results,
+            "router_bytes": router_bytes,
+            "shexp_bytes": shexp_bytes
         },
         "ggml_baseline_stage1": {
             "decode_tps": 43.18,
