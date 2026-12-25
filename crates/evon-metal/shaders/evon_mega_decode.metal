@@ -225,7 +225,12 @@ inline void evon_q4_k_mv_body(
     const uint qs_lane_off = 16u + (iq << 5u) + (ir << 3u);
     const uint sc_lane_off = 4u + (iq << 1u);
     const bool full = (row0 + NR0 <= n);
-    device const uchar *w_base = w + ulong(row0) * row_bytes;
+    device const uchar *blk_r[NR0];
+    #pragma unroll
+    for (uint r = 0u; r < NR0; ++r) {
+        const uint row = (full || row0 + r < n) ? (row0 + r) : row0;
+        blk_r[r] = w + ulong(row) * row_bytes + ulong(ix) * 144ul;
+    }
 
     for (uint ib = ix; ib < nb; ib += 4u) {
         device const float *y4 = x + (ib << 8u) + y_lane_off;
@@ -252,12 +257,11 @@ inline void evon_q4_k_mv_body(
         const float sy2 = (yh_a.x + yh_a.y) + (yh_a.z + yh_a.w) + (yh_b.x + yh_b.y) + (yh_b.z + yh_b.w);
         const float sy3 = (yh_c.x + yh_c.y) + (yh_c.z + yh_c.w) + (yh_d.x + yh_d.y) + (yh_d.z + yh_d.w);
 
-        const ulong blk_off = ulong(ib) * 144ul;
-
         #pragma unroll
         for (uint r = 0u; r < NR0; ++r) {
             if (!full && row0 + r >= n) continue;
-            device const uchar *blk = (full ? (w_base + ulong(r) * row_bytes) : (w + ulong(row0 + r) * row_bytes)) + blk_off;
+            device const uchar *blk = blk_r[r];
+            blk_r[r] += 576u; // 4 * 144
             const float2 dm = float2(*(device const half2 *)blk);
             device const ushort *sc = (device const ushort *)(blk + sc_lane_off);
             const ushort s0 = sc[0];
@@ -539,6 +543,11 @@ inline void evon_q5_k_mv_body(
     const uchar hm3 = uchar(hm1 << 4u);
     const uchar hm4 = uchar(hm2 << 4u);
 
+    const float hm1_s = (iq == 0u) ? 16.0f : 4.0f;
+    const float hm2_s = hm1_s * 0.5f;
+    const float hm3_s = hm1_s * 0.0625f;
+    const float hm4_s = hm2_s * 0.0625f;
+
     #pragma unroll
     for (uint r = 0u; r < NR0; ++r) {
         acc[r] = 0.0f;
@@ -549,7 +558,12 @@ inline void evon_q5_k_mv_body(
     const uint qs_lane_off = 48u + (iq << 5u) + (ir << 3u);
     const uint sc_lane_off = 4u + (iq << 1u);
     const bool full = (row0 + NR0 <= n);
-    device const uchar *w_base = w + ulong(row0) * row_bytes;
+    device const uchar *blk_r[NR0];
+    #pragma unroll
+    for (uint r = 0u; r < NR0; ++r) {
+        const uint row = (full || row0 + r < n) ? (row0 + r) : row0;
+        blk_r[r] = w + ulong(row) * row_bytes + ulong(ix) * 176ul;
+    }
 
     for (uint ib = ix; ib < nb; ib += 4u) {
         device const float *y4 = x + (ib << 8u) + y_lane_off;
@@ -576,12 +590,11 @@ inline void evon_q5_k_mv_body(
         const float sy2 = (yh_a.x + yh_a.y) + (yh_a.z + yh_a.w) + (yh_b.x + yh_b.y) + (yh_b.z + yh_b.w);
         const float sy3 = (yh_c.x + yh_c.y) + (yh_c.z + yh_c.w) + (yh_d.x + yh_d.y) + (yh_d.z + yh_d.w);
 
-        const ulong blk_off = ulong(ib) * 176ul;
-
         #pragma unroll
         for (uint r = 0u; r < NR0; ++r) {
             if (!full && row0 + r >= n) continue;
-            device const uchar *blk = (full ? (w_base + ulong(r) * row_bytes) : (w + ulong(row0 + r) * row_bytes)) + blk_off;
+            device const uchar *blk = blk_r[r];
+            blk_r[r] += 704u; // 4 * 176
             const float2 dm = float2(*(device const half2 *)blk);
             device const ushort *sc = (device const ushort *)(blk + sc_lane_off);
             const ushort s0 = sc[0];
@@ -606,14 +619,14 @@ inline void evon_q5_k_mv_body(
             const uchar4 h0 = *(device const uchar4 *)(blk + qh_lane_off);
             const uchar4 h1 = *(device const uchar4 *)(blk + qh_lane_off + 4u);
 
-            const float4 h0_f1 = float4(h0 & hm1) * (16.0f / float(hm1));
-            const float4 h1_f1 = float4(h1 & hm1) * (16.0f / float(hm1));
-            const float4 h0_f2 = float4(h0 & hm2) * (16.0f / float(hm2));
-            const float4 h1_f2 = float4(h1 & hm2) * (16.0f / float(hm2));
-            const float4 h0_f3 = float4(h0 & hm3) * (16.0f / float(hm3));
-            const float4 h1_f3 = float4(h1 & hm3) * (16.0f / float(hm3));
-            const float4 h0_f4 = float4(h0 & hm4) * (16.0f / float(hm4));
-            const float4 h1_f4 = float4(h1 & hm4) * (16.0f / float(hm4));
+            const float4 h0_f1 = float4(h0 & hm1) * hm1_s;
+            const float4 h1_f1 = float4(h1 & hm1) * hm1_s;
+            const float4 h0_f2 = float4(h0 & hm2) * hm2_s;
+            const float4 h1_f2 = float4(h1 & hm2) * hm2_s;
+            const float4 h0_f3 = float4(h0 & hm3) * hm3_s;
+            const float4 h1_f3 = float4(h1 & hm3) * hm3_s;
+            const float4 h0_f4 = float4(h0 & hm4) * hm4_s;
+            const float4 h1_f4 = float4(h1 & hm4) * hm4_s;
 
             const float a10 = dot(yl_even, float4(q1 & 0x000Fu)) + dot(yl_a, h0_f1) + dot(yl_b, h1_f1);
             const float a11 = dot(yl_odd,  float4(q1 & 0x0F00u)) * (1.0f / 256.0f);
