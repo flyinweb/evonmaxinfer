@@ -12,16 +12,24 @@ pub enum DType {
     F16 = 1,
     /// 4-bit symmetric block quantization (32 values / 18 bytes).
     Q4_0 = 2,
-    /// 5-bit K-quant (e.g., `lm_head`).
-    Q5K = 13,
-    /// 8-bit block quantization.
+    /// 8-bit block quantization (32 values / 34 bytes).
     Q8_0 = 8,
-    /// 2-bit importance-matrix quantization (`IQ2_XXS`).
+    /// 4-bit K-quant (256 values / 144 bytes).
+    Q4K = 12,
+    /// 5-bit K-quant (256 values / 176 bytes, e.g., `lm_head`).
+    Q5K = 13,
+    /// 2-bit importance-matrix quantization (`IQ2_XXS`, 256 values / 66 bytes).
     Iq2Xxs = 16,
-    /// 1.56-bit importance-matrix quantization (`IQ1_S`).
+    /// 2.31-bit importance-matrix quantization (`IQ2_XS`, 256 values / 74 bytes).
+    Iq2Xs = 17,
+    /// 1.56-bit importance-matrix quantization (`IQ1_S`, 256 values / 50 bytes).
     Iq1S = 19,
-    /// 1.75-bit importance-matrix quantization (`IQ1_M`).
+    /// 4-bit non-linear importance-matrix quantization (`IQ4_NL`, 32 values / 18 bytes).
+    Iq4Nl = 20,
+    /// 1.75-bit importance-matrix quantization (`IQ1_M`, 256 values / 56 bytes).
     Iq1M = 29,
+    /// 16-bit brain float (`BF16`).
+    BF16 = 30,
     /// Unrecognized GGML dtype ID.
     Unknown(u32),
 }
@@ -33,12 +41,66 @@ impl From<u32> for DType {
             1 => Self::F16,
             2 => Self::Q4_0,
             8 => Self::Q8_0,
+            12 => Self::Q4K,
             13 => Self::Q5K,
             16 => Self::Iq2Xxs,
+            17 => Self::Iq2Xs,
             19 => Self::Iq1S,
+            20 => Self::Iq4Nl,
             29 => Self::Iq1M,
+            30 => Self::BF16,
             other => Self::Unknown(other),
         }
+    }
+}
+
+impl DType {
+    /// Returns the number of scalar elements per GGML quantization block.
+    #[must_use]
+    pub const fn block_elements(self) -> Option<usize> {
+        match self {
+            Self::F32 | Self::F16 | Self::BF16 => Some(1),
+            Self::Q4_0 | Self::Q8_0 | Self::Iq4Nl => Some(32),
+            Self::Q4K | Self::Q5K | Self::Iq2Xxs | Self::Iq2Xs | Self::Iq1S | Self::Iq1M => {
+                Some(256)
+            }
+            Self::Unknown(_) => None,
+        }
+    }
+
+    /// Returns the encoded byte size of a single GGML quantization block.
+    #[must_use]
+    pub const fn block_bytes(self) -> Option<usize> {
+        match self {
+            Self::F32 => Some(4),
+            Self::F16 | Self::BF16 => Some(2),
+            Self::Q4_0 | Self::Iq4Nl => Some(18),
+            Self::Q8_0 => Some(34),
+            Self::Q4K => Some(144),
+            Self::Q5K => Some(176),
+            Self::Iq2Xxs => Some(66),
+            Self::Iq2Xs => Some(74),
+            Self::Iq1S => Some(50),
+            Self::Iq1M => Some(56),
+            Self::Unknown(_) => None,
+        }
+    }
+
+    /// Computes the exact byte length of a contiguous GGML tensor with shape `dims`
+    /// (`dims[0]` fastest).
+    #[must_use]
+    pub fn tensor_nbytes(self, dims: &[u64]) -> Option<usize> {
+        let (&ne0_u64, rest) = dims.split_first()?;
+        let qk = self.block_elements()?;
+        let bb = self.block_bytes()?;
+        let ne0 = usize::try_from(ne0_u64).ok()?;
+        if !ne0.is_multiple_of(qk) {
+            return None;
+        }
+        let n_rows = rest
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))?;
+        (ne0 / qk).checked_mul(bb)?.checked_mul(n_rows)
     }
 }
 
