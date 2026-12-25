@@ -43,9 +43,10 @@ pub use moe::{
 pub use persistent::{PersistentDecodeArgs, PersistentLayerDesc, PersistentPipelines};
 #[cfg(target_os = "macos")]
 pub use qwen4::{
-    ModelHeadOffsets, OutputHcArgs, PleGateConvArgs, PleLayerOffsets, PleProjArgs, QsaAttnArgs,
-    QsaIdxScoreArgs, QsaLayerOffsets, QsaOutArgs, QsaPlePipelines, QsaPrepArgs, QsaProjArgs,
-    QsaSelArgs, Qwen4MetalState, RouterShexpArgs, TokEmbdArgs,
+    GdnFastArgs, GdnQkvzBaArgs, HcDownFastArgs, ModelHeadOffsets, OutputHcArgs, PleGateConvArgs,
+    PleLayerOffsets, PleProjArgs, QsaAttnArgs, QsaIdxScoreArgs, QsaLayerOffsets, QsaOutArgs,
+    QsaPlePipelines, QsaPrepArgs, QsaProjArgs, QsaSelArgs, Qwen4MetalState, RouterShexpArgs,
+    SsmOutEvdnArgs, TokEmbdArgs,
 };
 
 /// Errors returned by Metal initialization, shader compilation, or kernel dispatch.

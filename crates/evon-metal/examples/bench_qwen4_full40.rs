@@ -941,6 +941,123 @@ fn main() {
         "non-deterministic persistent path detected!"
     );
 
+    // 5-token F16 parity + 20-run deterministic repeatability check for `fast_l1_conc`
+    let (conc_vs_pers_rel, conc_arg_f16) = {
+        let mut st = Qwen4MetalState::new(
+            ctx.device(),
+            &layer_descs,
+            meta.n_gdn_layers(),
+            meta.n_qsa_layers(),
+            64,
+            QsaKvMode::F16,
+            meta.n_vocab,
+        );
+        let mut last_logits = Vec::new();
+        for (step, &tok) in test_tokens.iter().enumerate() {
+            let pe = gather_ple(&test_tokens, step);
+            st.write_ple_emb(&pe);
+            let cb = ctx.queue().new_command_buffer();
+            let enc =
+                cb.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
+            st.encode_full_40l_forward_fast_ex(
+                &ctx,
+                enc,
+                weights_buf,
+                &layer_descs,
+                &qsa_layers,
+                ple_offsets.as_ref(),
+                &head,
+                tok as u32,
+                step as u32,
+                [step as i32; 4],
+                meta.rope_sections,
+                meta.rope_freq_base,
+                meta.indexer_top_k as u32,
+                meta.indexer_kpool as u32,
+                meta.n_expert as u32,
+                meta.n_expert_used as u32,
+                meta.rms_eps,
+                true,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            last_logits = st.read_logits(meta.n_vocab);
+            assert!(
+                last_logits.iter().all(|v| v.is_finite()),
+                "non-finite concurrent logits at step {step}"
+            );
+        }
+        (
+            max_rel(&logits_f16_pers, &last_logits),
+            argmax(&last_logits),
+        )
+    };
+    println!(
+        "[Parity] Concurrent L1 vs Persistent (40L 5-tok F16): max_rel={conc_vs_pers_rel:.3e} | argmax_pers={} argmax_conc={conc_arg_f16}",
+        argmax(&logits_f16_pers)
+    );
+    assert!(
+        conc_vs_pers_rel < 1e-4 && conc_arg_f16 == 264,
+        "concurrent vs persistent parity failed: rel={conc_vs_pers_rel} argmax={conc_arg_f16}"
+    );
+
+    let mut conc_rep_max_rel = 0.0f32;
+    {
+        let mut st = Qwen4MetalState::new(
+            ctx.device(),
+            &layer_descs,
+            meta.n_gdn_layers(),
+            meta.n_qsa_layers(),
+            64,
+            QsaKvMode::F16,
+            meta.n_vocab,
+        );
+        let pe = gather_ple(&test_tokens, 0);
+        let mut ref_l = Vec::new();
+        for r in 0..20 {
+            st.reset();
+            st.write_ple_emb(&pe);
+            let cb = ctx.queue().new_command_buffer();
+            let enc =
+                cb.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
+            st.encode_full_40l_forward_fast_ex(
+                &ctx,
+                enc,
+                weights_buf,
+                &layer_descs,
+                &qsa_layers,
+                ple_offsets.as_ref(),
+                &head,
+                test_tokens[0] as u32,
+                0,
+                [0; 4],
+                meta.rope_sections,
+                meta.rope_freq_base,
+                meta.indexer_top_k as u32,
+                meta.indexer_kpool as u32,
+                meta.n_expert as u32,
+                meta.n_expert_used as u32,
+                meta.rms_eps,
+                true,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let cur = st.read_logits(meta.n_vocab);
+            if r == 0 {
+                ref_l = cur;
+            } else {
+                conc_rep_max_rel = conc_rep_max_rel.max(max_rel(&ref_l, &cur));
+            }
+        }
+    }
+    println!("[Repeatability] 20x fast_l1_conc 40L: max_rel={conc_rep_max_rel:.3e}");
+    assert_eq!(
+        conc_rep_max_rel, 0.0,
+        "non-deterministic fast_l1_conc path detected!"
+    );
+
     // -----------------------------------------------------------------------
     // 3. Full 40-Layer Real-Weight Decode Benchmarks (short pos=64 & 64K sparse!)
     // -----------------------------------------------------------------------
@@ -948,7 +1065,7 @@ fn main() {
                           max_ctx: usize,
                           seq_pos: u32,
                           kv_mode: QsaKvMode,
-                          use_fast: bool|
+                          mode: u8|
      -> serde_json::Value {
         let mut st = Qwen4MetalState::new(
             ctx.device(),
@@ -964,9 +1081,13 @@ fn main() {
         let mut times_ms = Vec::with_capacity(ITERS);
         for i in 0..(WARMUP + ITERS) {
             let cb = ctx.queue().new_command_buffer();
-            let enc = cb.new_compute_command_encoder();
-            if use_fast {
-                st.encode_full_40l_forward_fast(
+            let enc = if mode == 2 {
+                cb.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent)
+            } else {
+                cb.new_compute_command_encoder()
+            };
+            if mode >= 1 {
+                st.encode_full_40l_forward_fast_ex(
                     &ctx,
                     enc,
                     weights_buf,
@@ -984,6 +1105,7 @@ fn main() {
                     meta.n_expert as u32,
                     meta.n_expert_used as u32,
                     meta.rms_eps,
+                    mode == 2,
                 );
             } else {
                 st.encode_full_40l_forward(
@@ -1040,7 +1162,11 @@ fn main() {
         );
         json!({
             "label": label,
-            "mode": if use_fast { "fast_l1_mega" } else { "persistent_pre_moe" },
+            "mode": match mode {
+                2 => "fast_l1_concurrent",
+                1 => "fast_l1_serial",
+                _ => "persistent_pre_moe",
+            },
             "max_ctx": max_ctx,
             "seq_pos": seq_pos,
             "kv_mode": format!("{kv_mode:?}"),
@@ -1055,33 +1181,35 @@ fn main() {
         })
     };
 
-    let b_short_fast = bench_mode(
-        "pos64_fast_l1_had_q4_0",
-        128,
-        63,
-        QsaKvMode::HadamardQ4_0,
-        true,
-    );
+    let b_short_fast = bench_mode("pos64_fast_l1_serial", 128, 63, QsaKvMode::HadamardQ4_0, 1);
+    let b_short_conc = bench_mode("pos64_fast_l1_conc", 128, 63, QsaKvMode::HadamardQ4_0, 2);
     let b_short = bench_mode(
         "pos64_persistent_had_q4_0",
         128,
         63,
         QsaKvMode::HadamardQ4_0,
-        false,
+        0,
     );
     let b_64k = bench_mode(
+        "ctx64k_fast_l1_conc",
+        65_536,
+        65_535,
+        QsaKvMode::HadamardQ4_0,
+        2,
+    );
+    let b_64k_pers = bench_mode(
         "ctx64k_persistent_had_q4_0",
         65_536,
         65_535,
         QsaKvMode::HadamardQ4_0,
-        false,
+        0,
     );
     let b_82k = bench_mode(
-        "ctx82k_persistent_had_q4_0",
+        "ctx82k_fast_l1_conc",
         82_944,
         82_943,
         QsaKvMode::HadamardQ4_0,
-        false,
+        2,
     );
 
     if std::env::var("EVON_PROFILE").as_deref() == Ok("1") {
@@ -1503,7 +1631,7 @@ fn main() {
 
     if let Ok(json_path) = std::env::var("EVON_BENCH_JSON") {
         let report = json!({
-            "stage": "wave10_stage2c2_perf_sprint",
+            "stage": "wave10_stage2c2b_gdn_bw",
             "device": ctx.device_name(),
             "model_layers": meta.n_layers,
             "n_gdn_layers": meta.n_gdn_layers(),
@@ -1522,6 +1650,8 @@ fn main() {
                 "output_hc_max_rel": ohc_rel,
                 "fast_l1_vs_persistent_max_rel": fast_vs_pers_rel,
                 "fast_l1_repeatability_20x_max_rel": rep_max_rel,
+                "conc_vs_persistent_max_rel": conc_vs_pers_rel,
+                "conc_repeatability_20x_max_rel": conc_rep_max_rel,
                 "full40_5tok_f16_vs_had_q4_0": {
                     "argmax_f16": arg_f16,
                     "argmax_had_q4_0": arg_had,
@@ -1530,7 +1660,7 @@ fn main() {
                     "kld": kld_kv,
                 }
             },
-            "benchmarks": [b_short_fast, b_short, b_64k, b_82k],
+            "benchmarks": [b_short_fast, b_short_conc, b_short, b_64k, b_64k_pers, b_82k],
         });
         std::fs::write(&json_path, serde_json::to_string_pretty(&report).unwrap())
             .expect("write bench JSON");

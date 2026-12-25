@@ -373,37 +373,32 @@ kernel void kernel_evon_persistent_layer_pre_moe(
     device const uchar *wg_sh = weights + d.ffn_gate_shexp_off;
     device const uchar *wu_sh = weights + d.ffn_up_shexp_off;
     if (total_sg == 640u) {
-        if (sg_global < 128u) {
-            const uint row0 = sg_global * 2u;
-            device const float4 *wr0 = (device const float4 *)(w_r + ulong(row0) * 2048ul);
-            device const float4 *wr1 = (device const float4 *)(w_r + ulong(row0 + 1u) * 2048ul);
-            float a0 = 0.0f, a1 = 0.0f;
+        if (sg_global < 256u) {
+            const uint row = sg_global;
+            device const float4 *wr = (device const float4 *)(w_r + ulong(row) * 2048ul);
+            float acc = 0.0f;
             for (uint j = lane; j < 512u; j += 32u) {
-                const float4 xv = x4[j];
-                a0 = fma(dot(wr0[j], xv), 1.0f, a0);
-                a1 = fma(dot(wr1[j], xv), 1.0f, a1);
+                acc = fma(dot(wr[j], x4[j]), 1.0f, acc);
             }
-            const float s0 = simd_sum(a0);
-            const float s1 = simd_sum(a1);
-            if (lane == 0u) {
-                (scratch + OFF_ROUTER_LOGIT)[row0] = s0;
-                (scratch + OFF_ROUTER_LOGIT)[row0 + 1u] = s1;
+            const float s = simd_sum(acc);
+            if (lane == 0u) (scratch + OFF_ROUTER_LOGIT)[row] = s;
+        } else if (sg_global < 512u) {
+            const uint row0 = (sg_global - 256u) * 2u;
+            float ag[2], au[2];
+            evp_q8_0_row_dot<2u>(wg_sh, tg_x, 2048u, 512u, row0, lane, ag);
+            evp_q8_0_row_dot<2u>(wu_sh, tg_x, 2048u, 512u, row0, lane, au);
+            #pragma unroll
+            for (uint r = 0u; r < 2u; ++r) {
+                const float g = simd_sum(ag[r]);
+                const float u = simd_sum(au[r]);
+                if (lane == 0u) (scratch + OFF_SHEXP_MID)[row0 + r] = evp_silu(g) * u;
             }
-            if (sg_global == 0u) {
-                device const float4 *ws4 = (device const float4 *)(weights + d.ffn_gate_inp_shexp_off);
-                float acc = 0.0f;
-                for (uint j = lane; j < 512u; j += 32u) acc += dot(ws4[j], x4[j]);
-                const float s = simd_sum(acc);
-                if (lane == 0u) (scratch + OFF_SHEXP_GATE)[0] = evp_sigmoid(s);
-            }
-        } else {
-            const uint row = sg_global - 128u;
-            float ag[1], au[1];
-            evp_q8_0_row_dot<1u>(wg_sh, tg_x, 2048u, 512u, row, lane, ag);
-            evp_q8_0_row_dot<1u>(wu_sh, tg_x, 2048u, 512u, row, lane, au);
-            const float g = simd_sum(ag[0]);
-            const float u = simd_sum(au[0]);
-            if (lane == 0u) (scratch + OFF_SHEXP_MID)[row] = evp_silu(g) * u;
+        } else if (sg_global == 512u) {
+            device const float4 *ws4 = (device const float4 *)(weights + d.ffn_gate_inp_shexp_off);
+            float acc = 0.0f;
+            for (uint j = lane; j < 512u; j += 32u) acc += dot(ws4[j], x4[j]);
+            const float s = simd_sum(acc);
+            if (lane == 0u) (scratch + OFF_SHEXP_GATE)[0] = evp_sigmoid(s);
         }
     } else {
         for (uint row = sg_global; row < args.n_expert; row += total_sg) {

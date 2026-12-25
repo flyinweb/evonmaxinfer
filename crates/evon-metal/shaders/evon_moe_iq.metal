@@ -1071,6 +1071,7 @@ kernel void kernel_evon_mv_iq1_m_f32(
 
 // ---------------------------------------------------------------------------
 // Deterministic softmax(n_expert) -> top-K -> normalize (32 lanes, 1 simdgroup)
+// Register-parallel across all 32 lanes (zero serial lane-0 scan!).
 // Tie-break: smaller expert index wins.
 // ---------------------------------------------------------------------------
 inline void eviq_route_top8_sg0(
@@ -1081,41 +1082,59 @@ inline void eviq_route_top8_sg0(
         threadgroup float *tg_probs,
         threadgroup uint  *tg_exp_ids,
         threadgroup float *tg_exp_w) {
+    (void)tg_probs;
+    float p_reg[8];
     float local_max = -INFINITY;
-    for (uint i = lane; i < n_expert; i += 32u) {
-        local_max = max(local_max, logits[i]);
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint idx = j * 32u + lane;
+        const float v = (idx < n_expert) ? logits[idx] : -INFINITY;
+        p_reg[j] = v;
+        local_max = max(local_max, v);
     }
     const float max_v = simd_max(local_max);
 
     float local_sum = 0.0f;
-    for (uint i = lane; i < n_expert; i += 32u) {
-        const float e = exp(logits[i] - max_v);
-        tg_probs[i] = e;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint idx = j * 32u + lane;
+        const float e = (idx < n_expert) ? exp(p_reg[j] - max_v) : 0.0f;
+        p_reg[j] = e;
         local_sum += e;
     }
     const float inv_sum = 1.0f / simd_sum(local_sum);
-    for (uint i = lane; i < n_expert; i += 32u) {
-        tg_probs[i] *= inv_sum;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint idx = j * 32u + lane;
+        p_reg[j] = (idx < n_expert) ? (p_reg[j] * inv_sum) : -2.0f;
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (lane == 0u) {
-        float w_sum = 0.0f;
-        for (uint k = 0u; k < top_k; ++k) {
-            float best_p = -1.0f;
-            uint best_i = 0u;
-            for (uint i = 0u; i < n_expert; ++i) {
-                const float p = tg_probs[i];
-                if (p > best_p) {
-                    best_p = p;
-                    best_i = i;
-                }
+    float w_sum = 0.0f;
+    for (uint k = 0u; k < top_k; ++k) {
+        float best_p = -1.0f;
+        uint best_i = 0xFFFFFFFFu;
+        uint best_j = 0u;
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const float p = p_reg[j];
+            if (p > best_p) {
+                best_p = p;
+                best_i = j * 32u + lane;
+                best_j = j;
             }
-            tg_exp_ids[k] = best_i;
-            tg_exp_w[k] = best_p;
-            tg_probs[best_i] = -2.0f;
-            w_sum += best_p;
         }
+        const float g_max = simd_max(best_p);
+        const uint g_idx = simd_min((best_p == g_max) ? best_i : 0xFFFFFFFFu);
+        if (best_i == g_idx) {
+            p_reg[best_j] = -2.0f;
+        }
+        if (lane == 0u) {
+            tg_exp_ids[k] = g_idx;
+            tg_exp_w[k] = g_max;
+            w_sum += g_max;
+        }
+    }
+    if (lane == 0u) {
         const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
         for (uint k = 0u; k < top_k; ++k) {
             tg_exp_w[k] *= inv_w;

@@ -1,0 +1,128 @@
+{
+  "benchmarks": [
+    {
+      "active_bytes_per_tok": 1913118720,
+      "bw_gbs": 126.098471231388,
+      "kv_mode": "HadamardQ4_0",
+      "label": "pos64_fast_l1_serial",
+      "max_ctx": 128,
+      "median_ms": 15.171625011134893,
+      "mode": "fast_l1_serial",
+      "pct_ceil_321_3": 39.24633402782073,
+      "pct_nom_400_0": 31.524617807847005,
+      "phys_footprint_gib": 0.08972252905368805,
+      "seq_pos": 63,
+      "state_mib": 66.70703125,
+      "tok_per_s": 65.91251756262571
+    },
+    {
+      "active_bytes_per_tok": 1913118720,
+      "bw_gbs": 130.5159234123548,
+      "kv_mode": "HadamardQ4_0",
+      "label": "pos64_fast_l1_conc",
+      "max_ctx": 128,
+      "median_ms": 14.658125001005828,
+      "mode": "fast_l1_concurrent",
+      "pct_ceil_321_3": 40.62120243148297,
+      "pct_nom_400_0": 32.6289808530887,
+      "phys_footprint_gib": 0.08981408178806305,
+      "seq_pos": 63,
+      "state_mib": 66.70703125,
+      "tok_per_s": 68.2215494772613
+    },
+    {
+      "active_bytes_per_tok": 1913118720,
+      "bw_gbs": 131.34026517938162,
+      "kv_mode": "HadamardQ4_0",
+      "label": "pos64_persistent_had_q4_0",
+      "max_ctx": 128,
+      "median_ms": 14.56612499896437,
+      "mode": "persistent_pre_moe",
+      "pct_ceil_321_3": 40.87776694036154,
+      "pct_nom_400_0": 32.835066294845404,
+      "phys_footprint_gib": 0.08982934057712555,
+      "seq_pos": 63,
+      "state_mib": 66.70703125,
+      "tok_per_s": 68.65243845367924
+    },
+    {
+      "active_bytes_per_tok": 1966506880,
+      "bw_gbs": 113.5724446709491,
+      "kv_mode": "HadamardQ4_0",
+      "label": "ctx64k_fast_l1_conc",
+      "max_ctx": 65536,
+      "median_ms": 17.315000004600734,
+      "mode": "fast_l1_concurrent",
+      "pct_ceil_321_3": 35.347788568611605,
+      "pct_nom_400_0": 28.393111167737274,
+      "phys_footprint_gib": 0.48008839786052704,
+      "seq_pos": 65535,
+      "state_mib": 465.92578125,
+      "tok_per_s": 57.75339299649391
+    },
+    {
+      "active_bytes_per_tok": 1966506880,
+      "bw_gbs": 110.36863094139683,
+      "kv_mode": "HadamardQ4_0",
+      "label": "ctx64k_persistent_had_q4_0",
+      "max_ctx": 65536,
+      "median_ms": 17.817625019233674,
+      "mode": "persistent_pre_moe",
+      "pct_ceil_321_3": 34.35064766305534,
+      "pct_nom_400_0": 27.592157735349204,
+      "phys_footprint_gib": 0.4801494777202606,
+      "seq_pos": 65535,
+      "state_mib": 465.92578125,
+      "tok_per_s": 56.12420280034659
+    },
+    {
+      "active_bytes_per_tok": 1977648000,
+      "bw_gbs": 110.70603529579913,
+      "kv_mode": "HadamardQ4_0",
+      "label": "ctx82k_fast_l1_conc",
+      "max_ctx": 82944,
+      "median_ms": 17.863958317320794,
+      "mode": "fast_l1_concurrent",
+      "pct_ceil_321_3": 34.45565991154657,
+      "pct_nom_400_0": 27.67650882394978,
+      "phys_footprint_gib": 0.5839703232049942,
+      "seq_pos": 82943,
+      "state_mib": 572.17578125,
+      "tok_per_s": 55.978634871220315
+    }
+  ],
+  "device": "Apple M1 Max",
+  "model_layers": 40,
+  "n_gdn_layers": 30,
+  "n_qsa_layers": 10,
+  "parity": {
+    "conc_repeatability_20x_max_rel": 0.0,
+    "conc_vs_persistent_max_rel": 0.0000207009470614139,
+    "fast_l1_repeatability_20x_max_rel": 0.0,
+    "fast_l1_vs_persistent_max_rel": 0.0000207009470614139,
+    "full40_5tok_f16_vs_had_q4_0": {
+      "argmax_f16": 264,
+      "argmax_had_q4_0": 11,
+      "argmax_match": false,
+      "cosine_sim": 0.9896227355611288,
+      "kld": 0.057279253221289274
+    },
+    "output_hc_max_rel": 6.1513696891779546e-6,
+    "ple_blk1_max_rel": 2.2754518624878983e-7,
+    "qsa_blk3_6step_max_rel": {
+      "F16": 0.000057977747928816825,
+      "HadamardQ4_0": 1.4489681916529662e-6
+    },
+    "token_embd_iq4_nl_max_rel": 0.0
+  },
+  "ple_cache_stats": {
+    "cached_bytes": 5760,
+    "evictions": 0,
+    "hits": 400,
+    "misses": 80
+  },
+  "ple_layers": [
+    1
+  ],
+  "stage": "wave10_stage2c2b_gdn_bw"
+}
