@@ -562,6 +562,111 @@ fn main() {
         }));
     }
 
+    // -----------------------------------------------------------------------
+    // 11. Zero-Extra-Memory Multi-Turn Prefix Cache Exact Parity & TTFT Test
+    // -----------------------------------------------------------------------
+    let t1_msgs = vec![
+        ChatTemplateMessage {
+            role: "system".into(),
+            content: "You are a concise Rust coding agent. Use the provided tools directly.".into(),
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        },
+        ChatTemplateMessage {
+            role: "user".into(),
+            content:
+                "Read src/lib.rs to inspect the cache struct definition, then add a clear() method."
+                    .into(),
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        },
+    ];
+    let t1_tools = vec![ChatTemplateTool {
+        json: json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file from disk.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        })
+        .to_string(),
+    }];
+    let t1_prompt = render_qwen4_chat_prompt(&t1_msgs, &t1_tools, "off", true, true);
+    let t1_ids = engine.tokenizer.encode(&t1_prompt, true);
+    let opts_pc = GenerateOptions {
+        max_tokens: 48,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        presence_penalty: 0.0,
+        mtp_draft_k: 2,
+        adaptive_mtp: true,
+        reasoning_budget: None,
+        seed: Some(42),
+    };
+    engine.reset();
+    let t1_out = engine
+        .generate_with_callback(&t1_ids, &opts_pc, |_, _| {})
+        .expect("prefix turn 1");
+    let mut t2_ids = t1_ids.clone();
+    t2_ids.extend_from_slice(&t1_out.token_ids);
+    let followup = engine.tokenizer.encode(
+        "<|im_end|>\n<|im_start|>user\nNow summarize in one short sentence what you just requested.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        true,
+    );
+    t2_ids.extend_from_slice(&followup);
+    let cached_out = engine
+        .generate_with_callback(&t2_ids, &opts_pc, |_, _| {})
+        .expect("prefix turn 2 cached");
+    engine.reset();
+    let cold_out = engine
+        .generate_with_callback(&t2_ids, &opts_pc, |_, _| {})
+        .expect("prefix turn 2 cold");
+    let pc_parity = cached_out.token_ids == cold_out.token_ids;
+    let pc_hit = cached_out.cached_prompt_tokens > 0
+        && cached_out.cached_prompt_tokens >= t1_ids.len()
+        && cold_out.cached_prompt_tokens == 0;
+    let pc_faster = cached_out.ttft_ms < cold_out.ttft_ms * 0.5;
+    let pc_ok = pc_parity && pc_hit && pc_faster;
+    if pc_ok {
+        passed += 1;
+    }
+    let speedup = cold_out.ttft_ms / cached_out.ttft_ms.max(1e-6);
+    println!(
+        "[{}] {:30} | cached={:3}/{:3} | ttft={:6.1} ms vs cold={:6.1} ms ({:.2}x) | parity={pc_parity}",
+        if pc_ok { "PASS" } else { "FAIL" },
+        "prefix_cache_multiturn",
+        cached_out.cached_prompt_tokens,
+        t2_ids.len(),
+        cached_out.ttft_ms,
+        cold_out.ttft_ms,
+        speedup,
+    );
+    results.push(json!({
+        "task": "prefix_cache_multiturn",
+        "passed": pc_ok,
+        "detail": format!(
+            "cached={}/{} ttft={:.1}ms vs cold={:.1}ms ({:.2}x) parity={pc_parity}",
+            cached_out.cached_prompt_tokens, t2_ids.len(), cached_out.ttft_ms, cold_out.ttft_ms, speedup
+        ),
+        "prompt_tokens": cached_out.prompt_tokens,
+        "cached_prompt_tokens": cached_out.cached_prompt_tokens,
+        "ttft_ms": cached_out.ttft_ms,
+        "cold_ttft_ms": cold_out.ttft_ms,
+        "ttft_speedup": speedup,
+        "exact_parity": pc_parity,
+        "completion_tokens": cached_out.completion_tokens,
+        "decode_tok_s": cached_out.decode_tok_s,
+    }));
+    let total_tasks = tasks.len() + 1;
+
     let swap_after = swap_used_mb();
     let swap_delta_mb = (swap_after - swap_before).max(0.0);
     let active_core_gib = shard1_gib + peak_phys_gib;
@@ -572,18 +677,19 @@ fn main() {
         0.0
     };
     println!(
-        "\n=== Native pi-agent Eval Summary ===\nPASSED: {passed}/{} | avg_decode={avg_dec:.2} tok/s | mtp={sum_accepted}/{sum_drafted} ({:.1}%) | active_core={active_core_gib:.3} GiB | swap_delta={swap_delta_mb:.2} MB",
-        tasks.len(),
+        "\n=== Native pi-agent Eval Summary ===\nPASSED: {passed}/{total_tasks} | avg_decode={avg_dec:.2} tok/s | mtp={sum_accepted}/{sum_drafted} ({:.1}%) | active_core={active_core_gib:.3} GiB | swap_delta={swap_delta_mb:.2} MB",
         overall_acc * 100.0
     );
 
+    let stage_name = std::env::var("EVON_EVAL_STAGE")
+        .unwrap_or_else(|_| "wave10_stage2c3e_pi_agent_eval".into());
     let report = json!({
-        "stage": "wave10_stage2c3d_pi_agent_eval",
+        "stage": stage_name,
         "kv_mode": "HadamardQ4_0",
         "max_ctx": 8192,
         "mtp_mode": "adaptive_k2",
         "passed": passed,
-        "total": tasks.len(),
+        "total": total_tasks,
         "avg_decode_tok_s": avg_dec,
         "mtp_drafted_total": sum_drafted,
         "mtp_accepted_total": sum_accepted,
@@ -597,7 +703,9 @@ fn main() {
         },
         "tasks": results,
     });
-    let out_path = PathBuf::from("experiments/data/wave10_stage2c3d_pi_agent_eval.json");
+    let out_path = std::env::var("EVON_EVAL_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("experiments/data/wave10_stage2c3e_pi_agent_eval.json"));
     std::fs::create_dir_all(out_path.parent().unwrap()).expect("mkdir");
     std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap()).expect("write json");
     println!("Wrote {}", out_path.display());

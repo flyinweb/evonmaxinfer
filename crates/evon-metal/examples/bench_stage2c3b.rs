@@ -180,6 +180,7 @@ fn main() {
             let out = engine
                 .generate_with_callback(ids, &opts, |_, _| {})
                 .expect("generate");
+            engine.reset();
             peak_phys_gib = peak_phys_gib.max(out.phys_footprint_gib);
             let exact_match = match &ref_ids {
                 None => {
@@ -244,6 +245,7 @@ fn main() {
             let need = target_len - p_ids.len();
             p_ids.extend_from_slice(&unit[..need.min(unit.len())]);
         }
+        engine.reset();
         let pf = engine.prefill_tokens(&p_ids).expect("batched prefill");
         println!(
             "[Prefill {:4} tok] ttft={:7.1} ms | throughput={:6.1} tok/s",

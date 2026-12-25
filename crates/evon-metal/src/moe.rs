@@ -387,6 +387,62 @@ impl MoePipelines {
         );
     }
 
+    /// Encodes 2D-batched top-K sparse MoE `gate + up + SiLU` (`n_tok` in `grid.y`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gate_up_silu_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeGateUpArgs,
+        w_gate: (&BufferRef, u64),
+        w_up: (&BufferRef, u64),
+        mixed: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        moe_mid: (&BufferRef, u64),
+        n_tok: u32,
+        n_tgs: u64,
+        threads_per_tg: u64,
+    ) {
+        if args.dtype == 16 {
+            assert!(
+                threads_per_tg <= self.gu_iq2_xxs.max_total_threads_per_threadgroup(),
+                "gu_iq2_xxs tpg {threads_per_tg} > maxTPG {}",
+                self.gu_iq2_xxs.max_total_threads_per_threadgroup()
+            );
+            enc.set_compute_pipeline_state(&self.gu_iq2_xxs);
+            enc.set_bytes(
+                0,
+                mem::size_of::<MoeGateUpArgs>() as u64,
+                (args as *const MoeGateUpArgs).cast(),
+            );
+            enc.set_buffer(1, Some(w_gate.0), w_gate.1);
+            enc.set_buffer(2, Some(w_up.0), w_up.1);
+            enc.set_buffer(3, Some(mixed.0), mixed.1);
+            enc.set_buffer(4, Some(exp_ids.0), exp_ids.1);
+            enc.set_buffer(5, Some(moe_mid.0), moe_mid.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(n_tgs, u64::from(n_tok), 1),
+                MTLSize::new(threads_per_tg, 1, 1),
+            );
+        } else {
+            for b in 0..n_tok {
+                self.encode_gate_up_silu(
+                    enc,
+                    args,
+                    w_gate,
+                    w_up,
+                    (mixed.0, mixed.1 + u64::from(b * args.k) * 4),
+                    (exp_ids.0, exp_ids.1 + u64::from(b * 16) * 4),
+                    (
+                        moe_mid.0,
+                        moe_mid.1 + u64::from(b * args.top_k * args.n_ff) * 4,
+                    ),
+                    n_tgs,
+                    threads_per_tg,
+                );
+            }
+        }
+    }
+
     /// Encodes fused top-K sparse MoE `down + weighted sum + EVFM merge`.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_down_merge(
@@ -423,6 +479,71 @@ impl MoePipelines {
             MTLSize::new(n_tgs, 1, 1),
             MTLSize::new(threads_per_tg, 1, 1),
         );
+    }
+
+    /// Encodes 2D-batched top-K sparse MoE `down + weighted sum + EVFM merge` (`n_tok` in `grid.y`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_down_merge_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeDownMergeArgs,
+        w_down: (&BufferRef, u64),
+        moe_mid: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        exp_w: (&BufferRef, u64),
+        shexp_in: (&BufferRef, u64),
+        blk_out: (&BufferRef, u64),
+        n_tok: u32,
+        n_tgs: u64,
+        threads_per_tg: u64,
+    ) {
+        if args.dtype == 16 || args.dtype == 17 {
+            let pipe = if args.dtype == 16 {
+                &self.dn_iq2_xxs
+            } else {
+                &self.dn_iq2_xs
+            };
+            assert!(
+                threads_per_tg <= pipe.max_total_threads_per_threadgroup(),
+                "dn_iq2 tpg {threads_per_tg} > maxTPG {}",
+                pipe.max_total_threads_per_threadgroup()
+            );
+            enc.set_compute_pipeline_state(pipe);
+            enc.set_bytes(
+                0,
+                mem::size_of::<MoeDownMergeArgs>() as u64,
+                (args as *const MoeDownMergeArgs).cast(),
+            );
+            enc.set_buffer(1, Some(w_down.0), w_down.1);
+            enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
+            enc.set_buffer(3, Some(exp_ids.0), exp_ids.1);
+            enc.set_buffer(4, Some(exp_w.0), exp_w.1);
+            enc.set_buffer(5, Some(shexp_in.0), shexp_in.1);
+            enc.set_buffer(6, Some(blk_out.0), blk_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(n_tgs, u64::from(n_tok), 1),
+                MTLSize::new(threads_per_tg, 1, 1),
+            );
+        } else {
+            for b in 0..n_tok {
+                let bo_off = u64::from(b * args.n) * 4;
+                self.encode_down_merge(
+                    enc,
+                    args,
+                    w_down,
+                    (
+                        moe_mid.0,
+                        moe_mid.1 + u64::from(b * args.top_k * args.k) * 4,
+                    ),
+                    (exp_ids.0, exp_ids.1 + u64::from(b * 16) * 4),
+                    (exp_w.0, exp_w.1 + u64::from(b * 16) * 4),
+                    (shexp_in.0, shexp_in.1 + bo_off),
+                    (blk_out.0, blk_out.1 + bo_off),
+                    n_tgs,
+                    threads_per_tg,
+                );
+            }
+        }
     }
 
     /// Encodes one spill-free persistent dense-core + top-8 router step (or final `HC_POST`).

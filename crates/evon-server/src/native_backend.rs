@@ -272,6 +272,7 @@ impl InferenceBackend for NativeMetalBackend {
 
         tracing::info!(
             prompt_tokens = out.prompt_tokens,
+            cached_prompt_tokens = out.cached_prompt_tokens,
             completion_tokens = out.completion_tokens,
             ttft_ms = out.ttft_ms,
             prefill_tok_s = out.prefill_tok_s,

@@ -231,7 +231,7 @@ mod macos {
                 hc_down_q8_0_b1: p("kernel_evon_hc_down_q8_0_batch_b1")?,
                 hc_down_q8_0_b2: p("kernel_evon_hc_down_q8_0_batch_b2")?,
                 hc_down_q8_0_b3: p("kernel_evon_hc_down_q8_0_batch_b3")?,
-                hc_down_q8_0_b8: p("kernel_evon_hc_down_q8_0_batch_b8")?,
+                hc_down_q8_0_b8: p("kernel_evon_hc_down_q8_0_mma_b8")?,
                 hc_down_q4_k_batch: p("kernel_evon_hc_down_q4_k_batch")?,
                 hc_up_mix_q4_k_batch: p("kernel_evon_hc_up_mix_q4_k_batch")?,
                 output_hc_up_mix_q8_0_batch: p("kernel_evon_output_hc_up_mix_q8_0_batch")?,
@@ -391,22 +391,26 @@ mod macos {
             lo_out: (&BufferRef, u64),
             inj_out: (&BufferRef, u64),
         ) {
-            let pso = if is_q4k {
-                &self.hc_down_q4_k_batch
-            } else {
-                match args.n_tok {
-                    1 => &self.hc_down_q8_0_b1,
-                    2 => &self.hc_down_q8_0_b2,
-                    3 => &self.hc_down_q8_0_b3,
-                    _ => &self.hc_down_q8_0_b8,
-                }
-            };
             let total_n = args.n_lo
                 + if args.has_inject != 0 {
                     args.hc_mult
                 } else {
                     0
                 };
+            let (pso, gx, tpg) = if is_q4k {
+                (&self.hc_down_q4_k_batch, u64::from(total_n), 256u64)
+            } else {
+                match args.n_tok {
+                    1 => (&self.hc_down_q8_0_b1, u64::from(total_n), 256u64),
+                    2 => (&self.hc_down_q8_0_b2, u64::from(total_n), 256u64),
+                    3 => (&self.hc_down_q8_0_b3, u64::from(total_n), 256u64),
+                    _ => (
+                        &self.hc_down_q8_0_b8,
+                        u64::from(total_n.div_ceil(8)),
+                        128u64,
+                    ),
+                }
+            };
             enc.set_compute_pipeline_state(pso);
             enc.set_bytes(
                 0,
@@ -417,10 +421,7 @@ mod macos {
             enc.set_buffer(2, Some(xn.0), xn.1);
             enc.set_buffer(3, Some(lo_out.0), lo_out.1);
             enc.set_buffer(4, Some(inj_out.0), inj_out.1);
-            enc.dispatch_thread_groups(
-                MTLSize::new(u64::from(total_n), 1, 1),
-                MTLSize::new(256, 1, 1),
-            );
+            enc.dispatch_thread_groups(MTLSize::new(gx, 1, 1), MTLSize::new(tpg, 1, 1));
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -473,7 +474,7 @@ mod macos {
                     1 => (&self.mm_q4_k_b1, u64::from(n.div_ceil(8)), 1u64),
                     2 => (&self.mm_q4_k_nr2_b2, u64::from(n.div_ceil(8)), 1u64),
                     3 => (&self.mm_q4_k_nr2_b3, u64::from(n.div_ceil(8)), 1u64),
-                    _ => (&self.mm_q4_k_mma_b8, u64::from(n.div_ceil(16)), 1u64),
+                    _ => (&self.mm_q4_k_mma_b8, u64::from(n.div_ceil(64)), 1u64),
                 }
             } else if std::ptr::eq(pso, &self.mm_q8_0_f32) {
                 let p = match n_tok {
@@ -1862,52 +1863,49 @@ mod macos {
                 );
                 enc.memory_barrier_with_resources(&[&batch.exp_ids, &batch.exp_w, &batch.blk_out]);
 
-                // Concurrent sparse MoE gate+up+SiLU across batch
-                for b in 0..n_tok {
-                    moe.encode_gate_up_silu(
-                        enc,
-                        &MoeGateUpArgs {
-                            k: 2048,
-                            n_ff: desc.n_ff_exp,
-                            top_k: top_k_exp,
-                            dtype: desc.moe_gate_dtype,
-                            expert_bytes: desc.moe_gate_exp_bytes,
-                        },
-                        (weights, desc.ffn_gate_exps_off),
-                        (weights, desc.ffn_up_exps_off),
-                        (&batch.mixed, (b * 2048 * 4) as u64),
-                        (&batch.exp_ids, (b * 16 * 4) as u64),
-                        (&batch.moe_mid, (b * 8 * 512 * 4) as u64),
-                        32,
-                        512,
-                    );
-                }
+                // 2D-batched sparse MoE gate+up+SiLU across batch
+                moe.encode_gate_up_silu_batch(
+                    enc,
+                    &MoeGateUpArgs {
+                        k: 2048,
+                        n_ff: desc.n_ff_exp,
+                        top_k: top_k_exp,
+                        dtype: desc.moe_gate_dtype,
+                        expert_bytes: desc.moe_gate_exp_bytes,
+                    },
+                    (weights, desc.ffn_gate_exps_off),
+                    (weights, desc.ffn_up_exps_off),
+                    (&batch.mixed, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.moe_mid, 0),
+                    nt,
+                    64,
+                    256,
+                );
                 b1(enc, &batch.moe_mid);
 
-                // Concurrent sparse MoE down+merge across batch
-                for b in 0..n_tok {
-                    let bo_off = (b * 2048 * 4) as u64;
-                    moe.encode_down_merge(
-                        enc,
-                        &MoeDownMergeArgs {
-                            k: desc.n_ff_exp,
-                            n: 2048,
-                            top_k: top_k_exp,
-                            dtype: desc.moe_down_dtype,
-                            has_shexp: 1,
-                            _pad: 0,
-                            expert_bytes: desc.moe_down_exp_bytes,
-                        },
-                        (weights, desc.ffn_down_exps_off),
-                        (&batch.moe_mid, (b * 8 * 512 * 4) as u64),
-                        (&batch.exp_ids, (b * 16 * 4) as u64),
-                        (&batch.exp_w, (b * 16 * 4) as u64),
-                        (&batch.blk_out, bo_off),
-                        (&batch.blk_out, bo_off),
-                        64,
-                        256,
-                    );
-                }
+                // 2D-batched sparse MoE down+merge across batch
+                moe.encode_down_merge_batch(
+                    enc,
+                    &MoeDownMergeArgs {
+                        k: desc.n_ff_exp,
+                        n: 2048,
+                        top_k: top_k_exp,
+                        dtype: desc.moe_down_dtype,
+                        has_shexp: 1,
+                        _pad: 0,
+                        expert_bytes: desc.moe_down_exp_bytes,
+                    },
+                    (weights, desc.ffn_down_exps_off),
+                    (&batch.moe_mid, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.exp_w, 0),
+                    (&batch.blk_out, 0),
+                    (&batch.blk_out, 0),
+                    nt,
+                    128,
+                    128,
+                );
                 b1(enc, &batch.blk_out);
             }
 

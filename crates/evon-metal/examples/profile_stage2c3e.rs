@@ -1,0 +1,1222 @@
+//! Stage 2C-3E: Exact per-phase GPU time & bandwidth profiler across all 40 layers
+//! for `B=1`, `B=2`, `B=3`, and `B=8` (plus unique MoE expert overlap stats).
+
+#[cfg(target_os = "macos")]
+fn main() {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    use evon_core::{DType, QsaKvMode};
+    use evon_gguf::{GgufFile, Qwen4GgufMeta};
+    use evon_metal::batch::{
+        EvbGdnConvArgs, EvbGdnEvdnArgs, EvbGdnSsmArgs, EvbHcDownArgs, EvbHcNormArgs, EvbHcUpArgs,
+        EvbRouteTop8Args, EvbRouterShexpArgs,
+    };
+    use evon_metal::{
+        command_buffer_gpu_seconds, BatchLogitsMode, EvonMetalContext, ModelHeadOffsets,
+        MoeDownMergeArgs, MoeGateUpArgs, PersistentMoeLayerDesc, PleGateConvArgs, PleLayerOffsets,
+        PleProjArgs, QsaAttnBatchArgs, QsaIdxScoreArgs, QsaLayerOffsets, QsaPrepArgs, QsaSelArgs,
+        QsaSelBatchArgs, Qwen4BatchScratch, Qwen4MetalState,
+    };
+    use metal::MTLDispatchType;
+    use serde_json::json;
+
+    fn map_moe_dtype(dt: DType) -> u32 {
+        match dt {
+            DType::Iq2Xxs => 16,
+            DType::Iq2Xs => 17,
+            DType::Iq1S => 19,
+            DType::Iq1M => 29,
+            DType::Q4K => 12,
+            other => panic!("unsupported MoE dtype {other:?}"),
+        }
+    }
+
+    let model_dir = PathBuf::from(
+        std::env::var("EVON_MODEL_DIR").expect("set EVON_MODEL_DIR to iq1-research-v1 directory"),
+    );
+    let max_ctx: usize = 82_944;
+    let s1 = GgufFile::open(model_dir.join("evon-00001-of-00002.gguf")).expect("open shard1");
+    let meta = Qwen4GgufMeta::from_gguf(&s1).expect("meta");
+    let ctx = EvonMetalContext::new().expect("metal ctx");
+    let zview = ctx.map_zero_copy(s1.as_bytes()).expect("map shard1");
+    let weights = zview.single_buffer().expect("single buf");
+
+    let off_of = |name: &str| -> (u64, DType, u64) {
+        let info = s1
+            .tensor(name)
+            .unwrap_or_else(|| panic!("missing tensor {name}"));
+        let off = s1.tensor_file_offset(info).expect("file off");
+        let len = s1.tensor_byte_len(info).expect("len");
+        let (_buf, boff) = zview.resolve(off, len).expect("resolve");
+        (boff, info.dtype, len as u64)
+    };
+
+    let mut layer_descs = Vec::with_capacity(meta.n_layers);
+    let mut qsa_layers = Vec::with_capacity(meta.n_qsa_layers());
+    let mut gdn_slot = 0u32;
+    let mut qsa_slot = 0usize;
+
+    // Accumulate exact static weight byte totals across 40 layers
+    let mut bytes_hc_down = 0u64;
+    let mut bytes_hc_up = 0u64;
+    let mut bytes_gdn_qkvz = 0u64;
+    let mut bytes_gdn_ba = 0u64;
+    let mut bytes_gdn_out = 0u64;
+    let mut bytes_qsa_qkv = 0u64;
+    let mut bytes_qsa_idx = 0u64;
+    let mut bytes_qsa_out = 0u64;
+    let mut bytes_router_shexp_gu = 0u64;
+    let mut bytes_shexp_down = 0u64;
+    let mut bytes_moe_gate_1exp_sum = 0u64;
+    let mut bytes_moe_down_1exp_sum = 0u64;
+
+    for il in 0..meta.n_layers {
+        let p = |suf: &str| format!("blk.{il}.{suf}");
+        let is_recr = meta.recurrent_layers[il];
+        let (hc_ad, _, l_ad) = off_of(&p("hc_attn_down_inject.weight"));
+        let (hc_au, _, l_au) = off_of(&p("hc_attn_up.weight"));
+        let (hc_an, _, _) = off_of(&p("hc_attn_norm.weight"));
+        let (hc_fd, _, l_fd) = off_of(&p("hc_ffn_down_inject.weight"));
+        let (hc_fu, _, l_fu) = off_of(&p("hc_ffn_up.weight"));
+        let (hc_fn, _, _) = off_of(&p("hc_ffn_norm.weight"));
+        bytes_hc_down += l_ad + l_fd;
+        bytes_hc_up += l_au + l_fu;
+
+        let (qkv_off, ba_off, cv_off, dt_off, a_off, sn_off, so_off, cur_gdn) = if is_recr {
+            let s = gdn_slot;
+            gdn_slot += 1;
+            let (qo, _, lqo) = off_of(&p("attn_qkv_gate.weight"));
+            let (bo, _, lbo) = off_of(&p("ssm_beta_alpha.weight"));
+            let (cvo, _, _) = off_of(&p("ssm_conv1d.weight"));
+            let (dto, _, _) = off_of(&p("ssm_dt.bias"));
+            let (ao, _, _) = off_of(&p("ssm_a"));
+            let (sno, _, _) = off_of(&p("ssm_norm.weight"));
+            let (soo, _, lsoo) = off_of(&p("ssm_out.weight"));
+            bytes_gdn_qkvz += lqo;
+            bytes_gdn_ba += lbo;
+            bytes_gdn_out += lsoo;
+            (qo, bo, cvo, dto, ao, sno, soo, s)
+        } else {
+            let qs = qsa_slot;
+            qsa_slot += 1;
+            let (qo, _, lq) = off_of(&p("attn_q.weight"));
+            let (ko, _, lk) = off_of(&p("attn_k.weight"));
+            let (vo, _, lv) = off_of(&p("attn_v.weight"));
+            let (oo, _, lo) = off_of(&p("attn_output.weight"));
+            let (iqo, _, liq) = off_of(&p("indexer.q_proj.weight"));
+            let (iko, _, lik) = off_of(&p("indexer.k_proj.weight"));
+            bytes_qsa_qkv += lq + lk + lv;
+            bytes_qsa_idx += liq + lik;
+            bytes_qsa_out += lo;
+            qsa_layers.push(QsaLayerOffsets {
+                layer_idx: il,
+                qsa_slot: qs,
+                attn_q_off: qo,
+                attn_k_off: ko,
+                attn_v_off: vo,
+                attn_out_off: oo,
+                q_norm_off: off_of(&p("attn_q_norm.weight")).0,
+                k_norm_off: off_of(&p("attn_k_norm.weight")).0,
+                idx_q_off: iqo,
+                idx_k_off: iko,
+                idx_q_norm_off: off_of(&p("indexer.q_norm.weight")).0,
+                idx_k_norm_off: off_of(&p("indexer.k_norm.weight")).0,
+            });
+            (0, 0, 0, 0, 0, 0, 0, 0)
+        };
+
+        let (ri, _, lri) = off_of(&p("ffn_gate_inp.weight"));
+        let (sg, _, lsg) = off_of(&p("ffn_gate_inp_shexp.weight"));
+        let (wg, _, lwg) = off_of(&p("ffn_gate_shexp.weight"));
+        let (wu, _, lwu) = off_of(&p("ffn_up_shexp.weight"));
+        let (wd, _, lwd) = off_of(&p("ffn_down_shexp.weight"));
+        bytes_router_shexp_gu += lri + lsg + lwg + lwu;
+        bytes_shexp_down += lwd;
+
+        let (ge_off, ge_dt, lge) = off_of(&p("ffn_gate_exps.weight"));
+        let (ue_off, _, _) = off_of(&p("ffn_up_exps.weight"));
+        let (de_off, de_dt, lde) = off_of(&p("ffn_down_exps.weight"));
+        bytes_moe_gate_1exp_sum += lge / (meta.n_expert as u64);
+        bytes_moe_down_1exp_sum += lde / (meta.n_expert as u64);
+
+        layer_descs.push(PersistentMoeLayerDesc {
+            is_recr: u32::from(is_recr),
+            gdn_slot: cur_gdn,
+            hc_attn_down_off: hc_ad,
+            hc_attn_up_off: hc_au,
+            hc_attn_norm_off: hc_an,
+            hc_ffn_down_off: hc_fd,
+            hc_ffn_up_off: hc_fu,
+            hc_ffn_norm_off: hc_fn,
+            attn_qkv_gate_off: qkv_off,
+            ssm_beta_alpha_off: ba_off,
+            ssm_conv1d_off: cv_off,
+            ssm_dt_off: dt_off,
+            ssm_a_off: a_off,
+            ssm_norm_off: sn_off,
+            ssm_out_off: so_off,
+            ffn_gate_inp_off: ri,
+            ffn_gate_inp_shexp_off: sg,
+            ffn_gate_shexp_off: wg,
+            ffn_up_shexp_off: wu,
+            ffn_down_shexp_off: wd,
+            ffn_gate_exps_off: ge_off,
+            ffn_up_exps_off: ue_off,
+            ffn_down_exps_off: de_off,
+            moe_gate_exp_bytes: lge / (meta.n_expert as u64),
+            moe_down_exp_bytes: lde / (meta.n_expert as u64),
+            moe_gate_dtype: map_moe_dtype(ge_dt),
+            moe_down_dtype: map_moe_dtype(de_dt),
+            n_ff_exp: meta.n_ff_exp as u32,
+            _pad_moe: 0,
+        });
+    }
+
+    let ple_offsets = meta.ple_layers.first().map(|&il| {
+        let p = |suf: &str| format!("blk.{il}.{suf}");
+        PleLayerOffsets {
+            layer_idx: il,
+            key_off: off_of(&p("ple_key.weight")).0,
+            value_off: off_of(&p("ple_value.weight")).0,
+            norm_key_off: off_of(&p("ple_norm_key.weight")).0,
+            norm_query_off: off_of(&p("ple_norm_query.weight")).0,
+            norm_conv_off: off_of(&p("ple_norm_conv.weight")).0,
+            conv1d_off: off_of(&p("ple_conv1d.weight")).0,
+        }
+    });
+
+    let (_, _, l_ohd) = off_of("output_hc_down.weight");
+    let (_, _, l_ohu) = off_of("output_hc_up.weight");
+    let (_, _, l_ow) = off_of("output.weight");
+    let bytes_head = l_ohd + l_ohu + l_ow;
+
+    let head = ModelHeadOffsets {
+        token_embd_off: off_of("token_embd.weight").0,
+        output_hc_norm_off: off_of("output_hc_norm.weight").0,
+        output_hc_down_off: off_of("output_hc_down.weight").0,
+        output_hc_up_off: off_of("output_hc_up.weight").0,
+        output_weight_off: off_of("output.weight").0,
+    };
+
+    // Inspect dtypes of key projections
+    println!(
+        "=== Layer Weight Byte Breakdown (40L) ===\n\
+         hc_down:          {:7.2} MB ({:?})\n\
+         hc_up:            {:7.2} MB ({:?})\n\
+         gdn_qkvz (30L):   {:7.2} MB ({:?})\n\
+         gdn_ba (30L):     {:7.2} MB ({:?})\n\
+         gdn_out (30L):    {:7.2} MB ({:?})\n\
+         qsa_qkv (10L):    {:7.2} MB ({:?})\n\
+         qsa_idx (10L):    {:7.2} MB ({:?})\n\
+         qsa_out (10L):    {:7.2} MB ({:?})\n\
+         router+shexp_gu:  {:7.2} MB ({:?})\n\
+         shexp_down:       {:7.2} MB ({:?})\n\
+         moe_gu (1 exp):   {:7.2} MB ({:?} x2 per exp -> {:7.2} MB @ 8 exp)\n\
+         moe_dn (1 exp):   {:7.2} MB ({:?} -> {:7.2} MB @ 8 exp)\n\
+         head (hc+lm):     {:7.2} MB ({:?})\n\
+         TOTAL B=1 active: {:7.2} MB",
+        bytes_hc_down as f64 / 1e6,
+        s1.tensor("blk.0.hc_attn_down_inject.weight").unwrap().dtype,
+        bytes_hc_up as f64 / 1e6,
+        s1.tensor("blk.0.hc_attn_up.weight").unwrap().dtype,
+        bytes_gdn_qkvz as f64 / 1e6,
+        s1.tensor("blk.0.attn_qkv_gate.weight").unwrap().dtype,
+        bytes_gdn_ba as f64 / 1e6,
+        s1.tensor("blk.0.ssm_beta_alpha.weight").unwrap().dtype,
+        bytes_gdn_out as f64 / 1e6,
+        s1.tensor("blk.0.ssm_out.weight").unwrap().dtype,
+        bytes_qsa_qkv as f64 / 1e6,
+        s1.tensor("blk.3.attn_q.weight").unwrap().dtype,
+        bytes_qsa_idx as f64 / 1e6,
+        s1.tensor("blk.3.indexer.q_proj.weight").unwrap().dtype,
+        bytes_qsa_out as f64 / 1e6,
+        s1.tensor("blk.3.attn_output.weight").unwrap().dtype,
+        bytes_router_shexp_gu as f64 / 1e6,
+        s1.tensor("blk.0.ffn_gate_shexp.weight").unwrap().dtype,
+        bytes_shexp_down as f64 / 1e6,
+        s1.tensor("blk.0.ffn_down_shexp.weight").unwrap().dtype,
+        (bytes_moe_gate_1exp_sum * 2) as f64 / 1e6,
+        s1.tensor("blk.0.ffn_gate_exps.weight").unwrap().dtype,
+        (bytes_moe_gate_1exp_sum * 2 * 8) as f64 / 1e6,
+        bytes_moe_down_1exp_sum as f64 / 1e6,
+        s1.tensor("blk.0.ffn_down_exps.weight").unwrap().dtype,
+        (bytes_moe_down_1exp_sum * 8) as f64 / 1e6,
+        bytes_head as f64 / 1e6,
+        s1.tensor("output.weight").unwrap().dtype,
+        (bytes_hc_down
+            + bytes_hc_up
+            + bytes_gdn_qkvz
+            + bytes_gdn_ba
+            + bytes_gdn_out
+            + bytes_qsa_qkv
+            + bytes_qsa_idx
+            + bytes_qsa_out
+            + bytes_router_shexp_gu
+            + bytes_shexp_down
+            + bytes_moe_gate_1exp_sum * 2 * 8
+            + bytes_moe_down_1exp_sum * 8
+            + bytes_head) as f64
+            / 1e6
+    );
+
+    let mut state = Qwen4MetalState::new(
+        ctx.device(),
+        &layer_descs,
+        meta.n_gdn_layers(),
+        meta.n_qsa_layers(),
+        max_ctx,
+        QsaKvMode::HadamardQ4_0,
+        meta.n_vocab,
+    );
+    let batch = Qwen4BatchScratch::new(
+        ctx.device(),
+        meta.n_gdn_layers(),
+        meta.n_qsa_layers(),
+        max_ctx,
+        meta.n_vocab,
+    );
+    batch.write_token_ids(&[100, 200, 300, 400, 500, 600, 700, 800]);
+
+    // Populate diverse expert IDs (worst-case all unique per token for realistic prefill overlap)
+    unsafe {
+        let ep = batch.exp_ids.contents().cast::<u32>();
+        let wp = batch.exp_w.contents().cast::<f32>();
+        let mut seen = HashSet::new();
+        for b in 0..8usize {
+            for e in 0..8usize {
+                // Mix of shared (~15%) and distinct experts to match typical B=8 coding chunks
+                let id = ((b * 7 + e * 31 + (b / 2)) % 256) as u32;
+                *ep.add(b * 16 + e) = id;
+                *wp.add(b * 16 + e) = 0.125;
+                seen.insert(id);
+            }
+        }
+        println!("Synthetic B=8 expert IDs unique count: {}/64", seen.len());
+    }
+
+    let bt = ctx.batch();
+    let qsa_ple = ctx.qsa_ple();
+    let moe = ctx.moe();
+    let rms_eps = meta.rms_eps;
+    let kpool = meta.indexer_kpool as u32;
+    let top_k_budget = meta.indexer_top_k as u32;
+    let n_expert = meta.n_expert as u32;
+    let top_k_exp = meta.n_expert_used as u32;
+
+    fn bench_cb<F: FnMut(&metal::ComputeCommandEncoderRef)>(
+        ctx: &EvonMetalContext,
+        iters: usize,
+        mut encode: F,
+    ) -> f64 {
+        let mut ts = Vec::with_capacity(iters);
+        for it in 0..(iters + 3) {
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+            encode(enc);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            if it >= 3 {
+                ts.push(command_buffer_gpu_seconds(cb) * 1e3);
+            }
+        }
+        ts.sort_by(|a, b| a.total_cmp(b));
+        ts[ts.len() / 2]
+    }
+
+    let mut report = serde_json::Map::new();
+    for (n_tok, seq_pos, logits_mode) in [
+        (1usize, 64u32, BatchLogitsMode::LastOnly),
+        (2, 64, BatchLogitsMode::All),
+        (3, 64, BatchLogitsMode::All),
+        (8, 64, BatchLogitsMode::None),
+        (8, 4096, BatchLogitsMode::None),
+    ] {
+        let nt = n_tok as u32;
+        let full_ms = {
+            let mut ts = Vec::with_capacity(10);
+            for it in 0..13 {
+                let cb = ctx.queue().new_command_buffer();
+                let enc =
+                    cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+                state.encode_full_40l_forward_batch(
+                    &ctx,
+                    enc,
+                    &batch,
+                    &weights,
+                    &layer_descs,
+                    &qsa_layers,
+                    ple_offsets.as_ref(),
+                    &head,
+                    n_tok,
+                    seq_pos,
+                    meta.rope_sections,
+                    meta.rope_freq_base,
+                    top_k_budget,
+                    kpool,
+                    n_expert,
+                    top_k_exp,
+                    rms_eps,
+                    if n_tok <= 3 { n_tok - 1 } else { 0 },
+                    logits_mode,
+                );
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                if it >= 3 {
+                    ts.push(command_buffer_gpu_seconds(cb) * 1e3);
+                }
+            }
+            ts.sort_by(|a, b| a.total_cmp(b));
+            ts[ts.len() / 2]
+        };
+
+        // Re-populate synthetic diverse exp_ids (since full forward overwrote them)
+        unsafe {
+            let ep = batch.exp_ids.contents().cast::<u32>();
+            let wp = batch.exp_w.contents().cast::<f32>();
+            for b in 0..8usize {
+                for e in 0..8usize {
+                    *ep.add(b * 16 + e) = ((b * 7 + e * 31 + (b / 2)) % 256) as u32;
+                    *wp.add(b * 16 + e) = 0.125;
+                }
+            }
+        }
+
+        let hc_post_norm_ms = bench_cb(&ctx, 10, |enc| {
+            for desc in &layer_descs {
+                bt.encode_hc_post_norm_batch(
+                    enc,
+                    &EvbHcNormArgs {
+                        n_tok: nt,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        save_h_out: 0,
+                        skip_norm: 0,
+                        rms_eps,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&batch.res_hc, 0),
+                    (&batch.blk_out, 0),
+                    (&batch.inj, 0),
+                    (&weights, desc.hc_attn_norm_off),
+                    (&batch.xn, 0),
+                    (&batch.res_hc, 0),
+                );
+                bt.encode_hc_post_norm_batch(
+                    enc,
+                    &EvbHcNormArgs {
+                        n_tok: nt,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        save_h_out: 0,
+                        skip_norm: 0,
+                        rms_eps,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&batch.res_hc, 0),
+                    (&batch.blk_out, 0),
+                    (&batch.inj, 0),
+                    (&weights, desc.hc_ffn_norm_off),
+                    (&batch.xn, 0),
+                    (&batch.res_hc, 0),
+                );
+            }
+        });
+
+        let hc_down_ms = bench_cb(&ctx, 10, |enc| {
+            for desc in &layer_descs {
+                bt.encode_hc_down_batch(
+                    enc,
+                    false,
+                    &EvbHcDownArgs {
+                        n_tok: nt,
+                        hc_dim: 8192,
+                        n_lo: 256,
+                        hc_mult: 4,
+                        has_inject: 1,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&weights, desc.hc_attn_down_off),
+                    (&batch.xn, 0),
+                    (&batch.lo, 0),
+                    (&batch.inj, 0),
+                );
+                bt.encode_hc_down_batch(
+                    enc,
+                    false,
+                    &EvbHcDownArgs {
+                        n_tok: nt,
+                        hc_dim: 8192,
+                        n_lo: 256,
+                        hc_mult: 4,
+                        has_inject: 1,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&weights, desc.hc_ffn_down_off),
+                    (&batch.xn, 0),
+                    (&batch.lo, 0),
+                    (&batch.inj, 0),
+                );
+            }
+        });
+
+        let hc_up_ms = bench_cb(&ctx, 10, |enc| {
+            for desc in &layer_descs {
+                bt.encode_hc_up_mix_batch(
+                    enc,
+                    false,
+                    &EvbHcUpArgs {
+                        n_tok: nt,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        hc_lr: 256,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    },
+                    (&weights, desc.hc_attn_up_off),
+                    (&batch.lo, 0),
+                    (&batch.xn, 0),
+                    (&batch.mixed, 0),
+                );
+                bt.encode_hc_up_mix_batch(
+                    enc,
+                    false,
+                    &EvbHcUpArgs {
+                        n_tok: nt,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        hc_lr: 256,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    },
+                    (&weights, desc.hc_ffn_up_off),
+                    (&batch.lo, 0),
+                    (&batch.xn, 0),
+                    (&batch.mixed, 0),
+                );
+            }
+        });
+
+        let gdn_qkvz_ba_ms = bench_cb(&ctx, 10, |enc| {
+            for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_q4_k_f32,
+                    false,
+                    nt,
+                    2048,
+                    12_288,
+                    (&weights, desc.attn_qkv_gate_off),
+                    (&batch.mixed, 0),
+                    (&batch.qkvz, 0),
+                );
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_q8_0_f32,
+                    false,
+                    nt,
+                    2048,
+                    64,
+                    (&weights, desc.ssm_beta_alpha_off),
+                    (&batch.mixed, 0),
+                    (&batch.ba, 0),
+                );
+            }
+        });
+
+        let gdn_out_ms = bench_cb(&ctx, 10, |enc| {
+            for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_q4_k_f32,
+                    false,
+                    nt,
+                    4096,
+                    2048,
+                    (&weights, desc.ssm_out_off),
+                    (&batch.gdn_out, 0),
+                    (&batch.blk_out, 0),
+                );
+            }
+        });
+
+        let gdn_recur_ms = bench_cb(&ctx, 10, |enc| {
+            let conv_snap_stride = (batch.n_gdn * 3 * 8192) as u32;
+            let ssm_snap_stride = (batch.n_gdn * 32 * 16_384) as u32;
+            for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+                let cv_bytes = u64::from(desc.gdn_slot * 3 * 8192) * 4;
+                let st_bytes = u64::from(desc.gdn_slot * 32 * 16_384) * 4;
+                bt.encode_gdn_conv_batch(
+                    enc,
+                    &EvbGdnConvArgs {
+                        n_tok: nt,
+                        conv_dim: 8192,
+                        qkvz_stride: 12_288,
+                        n_snaps: 0,
+                        snap_stride: conv_snap_stride,
+                        layer_conv_off: desc.gdn_slot * 3 * 8192,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&batch.qkvz, 0),
+                    (&state.conv_a, cv_bytes),
+                    (&state.conv_b, cv_bytes),
+                    (&weights, desc.ssm_conv1d_off),
+                    (&batch.qkv_conv, 0),
+                    (&batch.conv_snap, 0),
+                );
+                bt.encode_gdn_ssm_batch(
+                    enc,
+                    &EvbGdnSsmArgs {
+                        n_tok: nt,
+                        n_k_heads: 16,
+                        n_v_heads: 32,
+                        head_dim: 128,
+                        n_snaps: 0,
+                        snap_stride: ssm_snap_stride,
+                        layer_ssm_off: desc.gdn_slot * 32 * 16_384,
+                        eps: rms_eps,
+                    },
+                    (&batch.qkv_conv, 0),
+                    (&batch.ba, 0),
+                    (&weights, desc.ssm_dt_off),
+                    (&weights, desc.ssm_a_off),
+                    (&state.ssm_state, st_bytes),
+                    (&batch.gdn_out, 0),
+                    (&batch.y_sq_part, 0),
+                    (&batch.ssm_snap, 0),
+                );
+                bt.encode_gdn_evdn_batch(
+                    enc,
+                    &EvbGdnEvdnArgs {
+                        n_tok: nt,
+                        qkvz_stride: 12_288,
+                        eps: rms_eps,
+                        _pad: 0,
+                    },
+                    (&batch.gdn_out, 0),
+                    (&batch.y_sq_part, 0),
+                    (&batch.qkvz, 0),
+                    (&weights, desc.ssm_norm_off),
+                    (&batch.gdn_out, 0),
+                );
+            }
+        });
+
+        let qsa_qkv_ms = bench_cb(&ctx, 10, |enc| {
+            for q in &qsa_layers {
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_q5_k_f32,
+                    true,
+                    nt,
+                    2048,
+                    8192,
+                    (&weights, q.attn_q_off),
+                    (&batch.mixed, 0),
+                    (&batch.q_full, 0),
+                );
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_q5_k_f32,
+                    true,
+                    nt,
+                    2048,
+                    512,
+                    (&weights, q.attn_k_off),
+                    (&batch.mixed, 0),
+                    (&batch.k, 0),
+                );
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_q5_k_f32,
+                    true,
+                    nt,
+                    2048,
+                    512,
+                    (&weights, q.attn_v_off),
+                    (&batch.mixed, 0),
+                    (&batch.v, 0),
+                );
+            }
+        });
+
+        let qsa_idx_ms = bench_cb(&ctx, 10, |enc| {
+            for q in &qsa_layers {
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_bf16_f32,
+                    false,
+                    nt,
+                    2048,
+                    512,
+                    (&weights, q.idx_q_off),
+                    (&batch.mixed, 0),
+                    (&batch.idx_q_raw, 0),
+                );
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_bf16_f32,
+                    false,
+                    nt,
+                    2048,
+                    128,
+                    (&weights, q.idx_k_off),
+                    (&batch.mixed, 0),
+                    (&batch.idx_k_raw, 0),
+                );
+            }
+        });
+
+        let qsa_out_ms = bench_cb(&ctx, 10, |enc| {
+            for q in &qsa_layers {
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_q5_k_f32,
+                    true,
+                    nt,
+                    4096,
+                    2048,
+                    (&weights, q.attn_out_off),
+                    (&batch.attn_gated, 0),
+                    (&batch.blk_out, 0),
+                );
+            }
+        });
+
+        let qsa_core_ms = bench_cb(&ctx, 10, |enc| {
+            let kv_layer_bytes = 2u64 * (max_ctx as u64) * state.kv_elem_bytes;
+            let ring_layer_bytes = (4 * 128 * 4) as u64;
+            let pooled_layer_bytes = (batch.n_pools_max * 128 * 2) as u64;
+            let n_top_pool = top_k_budget / kpool;
+            for q in &qsa_layers {
+                let qs = q.qsa_slot as u64;
+                for b in 0..n_tok {
+                    let p_b = seq_pos + b as u32;
+                    let ring_slot = (p_b % kpool) as u64;
+                    qsa_ple.encode_copy_f32(
+                        enc,
+                        (&batch.idx_k_raw, (b * 128 * 4) as u64),
+                        (
+                            &state.idx_k_ring,
+                            qs * ring_layer_bytes + ring_slot * 128 * 4,
+                        ),
+                        128,
+                    );
+                    qsa_ple.encode_qsa_prep(
+                        enc,
+                        &QsaPrepArgs {
+                            seq_pos: p_b,
+                            max_ctx: max_ctx as u32,
+                            n_head: 16,
+                            n_head_kv: 2,
+                            head_dim: 256,
+                            n_idx_head: 4,
+                            idx_dim: 128,
+                            kpool,
+                            n_rot: 64,
+                            kv_mode: QsaKvMode::HadamardQ4_0 as u32,
+                            rope_freq_base: meta.rope_freq_base,
+                            rms_eps,
+                            pos: [p_b as i32; 4],
+                            sections: meta.rope_sections,
+                        },
+                        (&batch.q_full, (b * 8192 * 4) as u64),
+                        (&batch.k, (b * 512 * 4) as u64),
+                        (&batch.v, (b * 512 * 4) as u64),
+                        (&batch.idx_q_raw, (b * 512 * 4) as u64),
+                        (&state.idx_k_ring, qs * ring_layer_bytes),
+                        (&weights, q.q_norm_off),
+                        (&weights, q.k_norm_off),
+                        (&weights, q.idx_q_norm_off),
+                        (&weights, q.idx_k_norm_off),
+                        (&batch.q, (b * 4096 * 4) as u64),
+                        (&batch.gate, (b * 4096 * 4) as u64),
+                        (&batch.idx_q, (b * 512 * 4) as u64),
+                        (&state.kv_k, qs * kv_layer_bytes),
+                        (&state.kv_v, qs * kv_layer_bytes),
+                        (&state.idx_k_pooled, qs * pooled_layer_bytes),
+                    );
+                }
+                for b in 0..n_tok {
+                    let n_kv = seq_pos + b as u32 + 1;
+                    let n_pool = n_kv / kpool;
+                    if n_pool > n_top_pool {
+                        qsa_ple.encode_qsa_idx_score(
+                            enc,
+                            &QsaIdxScoreArgs {
+                                n_pool,
+                                n_idx_head: 4,
+                                idx_dim: 128,
+                                scale: 1.0 / 128.0f32.sqrt(),
+                            },
+                            (&batch.idx_q, (b * 512 * 4) as u64),
+                            (&state.idx_k_pooled, qs * pooled_layer_bytes),
+                            (&batch.idx_scores, (b * batch.n_pools_max * 4) as u64),
+                        );
+                    }
+                }
+                let n_kv_0 = seq_pos + 1;
+                let n_pool_0 = n_kv_0 / kpool;
+                if n_tok == 1 && n_pool_0 > 2048 {
+                    let tail_0 = n_kv_0 - n_pool_0 * kpool;
+                    let n_sel_padded =
+                        (n_top_pool.min(n_pool_0) * kpool + tail_0).div_ceil(32) * 32;
+                    qsa_ple.encode_qsa_selvec(
+                        enc,
+                        &QsaSelArgs {
+                            seq_pos,
+                            kpool,
+                            n_top_pool,
+                            n_sel_padded,
+                        },
+                        (&batch.idx_scores, 0),
+                        (&batch.sel_idxs, 0),
+                        (&batch.sel_state, 0),
+                    );
+                } else {
+                    qsa_ple.encode_qsa_selvec_1tg(
+                        enc,
+                        &QsaSelBatchArgs {
+                            seq_pos0: seq_pos,
+                            kpool,
+                            n_top_pool,
+                            n_tok: nt,
+                            score_stride: batch.n_pools_max as u32,
+                            sel_stride: 2080,
+                            _pad0: 0,
+                            _pad1: 0,
+                        },
+                        (&batch.idx_scores, 0),
+                        (&batch.sel_idxs, 0),
+                    );
+                }
+                let max_n_kv = seq_pos + nt;
+                let max_n_pool = max_n_kv / kpool;
+                let max_tail = max_n_kv - max_n_pool * kpool;
+                let max_n_sel = (n_top_pool.min(max_n_pool) * kpool + max_tail).div_ceil(32) * 32;
+                let n_splits = if max_n_sel > 512 {
+                    16u32
+                } else if max_n_sel > 128 {
+                    8u32
+                } else if max_n_sel > 32 {
+                    4u32
+                } else {
+                    1u32
+                };
+                qsa_ple.encode_qsa_gqa_grouped(
+                    enc,
+                    &QsaAttnBatchArgs {
+                        max_ctx: max_ctx as u32,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        seq_pos0: seq_pos,
+                        kpool,
+                        n_top_pool,
+                        n_tok: nt,
+                        n_splits,
+                        kv_mode: QsaKvMode::HadamardQ4_0 as u32,
+                        kq_scale: 1.0 / 16.0,
+                        q_stride: 4096,
+                        sel_stride: 2080,
+                        part_o_stride: 65_536,
+                        part_ml_stride: 512,
+                        _pad0: 0,
+                    },
+                    (&batch.q, 0),
+                    (&batch.gate, 0),
+                    (&state.kv_k, qs * kv_layer_bytes),
+                    (&state.kv_v, qs * kv_layer_bytes),
+                    (&batch.sel_idxs, 0),
+                    (&batch.part_o, 0),
+                    (&batch.part_ml, 0),
+                    (&batch.attn_gated, 0),
+                );
+            }
+        });
+
+        let ple_ms = if let Some(p) = &ple_offsets {
+            let desc = &layer_descs[p.layer_idx];
+            bench_cb(&ctx, 10, |enc| {
+                for b in 0..n_tok {
+                    let boff = (b * 8192 * 4) as u64;
+                    let poff = (b * 2048 * 4) as u64;
+                    qsa_ple.encode_copy_f32(enc, (&batch.res_hc, boff), (&state.scratch, 0), 8192);
+                    qsa_ple.encode_copy_f32(
+                        enc,
+                        (&batch.ple_emb, poff),
+                        (&state.ple_emb_buf, 0),
+                        2048,
+                    );
+                    qsa_ple.encode_ple_proj(
+                        enc,
+                        &PleProjArgs {
+                            n_embd: 2048,
+                            hc_mult: 4,
+                            _pad0: 0,
+                            _pad1: 0,
+                        },
+                        (&weights, p.key_off),
+                        (&weights, p.value_off),
+                        (&state.ple_emb_buf, 0),
+                        (&state.ple_key_buf, 0),
+                        (&state.ple_val_buf, 0),
+                    );
+                    qsa_ple.encode_ple_gate_conv(
+                        enc,
+                        &PleGateConvArgs {
+                            n_embd: 2048,
+                            hc_mult: 4,
+                            conv_kernel: 4,
+                            ngram_size: 3,
+                            fuse_hc_norm: 1,
+                            rms_eps,
+                            _pad0: 0,
+                            _pad1: 0,
+                        },
+                        (&state.ple_key_buf, 0),
+                        (&state.ple_val_buf, 0),
+                        (&weights, p.norm_key_off),
+                        (&weights, p.norm_query_off),
+                        (&weights, p.norm_conv_off),
+                        (&weights, p.conv1d_off),
+                        (&weights, desc.hc_attn_norm_off),
+                        (&state.ple_conv_state, 0),
+                        (&state.scratch, 0),
+                    );
+                }
+            })
+        } else {
+            0.0
+        };
+
+        let router_shexp_ms = bench_cb(&ctx, 10, |enc| {
+            let rs_args = EvbRouterShexpArgs {
+                n_tok: nt,
+                n_embd: 2048,
+                n_expert,
+                n_ff_shexp: 512,
+            };
+            for desc in &layer_descs {
+                bt.encode_ffn_router_shexp_batch(
+                    enc,
+                    false,
+                    &rs_args,
+                    (&weights, desc.ffn_gate_inp_off),
+                    (&weights, desc.ffn_gate_inp_shexp_off),
+                    (&weights, desc.ffn_gate_shexp_off),
+                    (&weights, desc.ffn_up_shexp_off),
+                    (&batch.mixed, 0),
+                    (&batch.router_logits, 0),
+                    (&batch.shexp_gate, 0),
+                    (&batch.shexp_mid, 0),
+                );
+                bt.encode_moe_route_top8_batch(
+                    enc,
+                    &EvbRouteTop8Args {
+                        n_tok: nt,
+                        n_expert,
+                        top_k: top_k_exp,
+                        _pad: 0,
+                    },
+                    (&batch.router_logits, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.exp_w, 0),
+                );
+                bt.encode_ffn_shexp_down_batch(
+                    enc,
+                    false,
+                    &rs_args,
+                    (&weights, desc.ffn_down_shexp_off),
+                    (&batch.shexp_mid, 0),
+                    (&batch.shexp_gate, 0),
+                    (&batch.blk_out, 0),
+                );
+            }
+        });
+
+        let moe_gu_ms = bench_cb(&ctx, 10, |enc| {
+            for desc in &layer_descs {
+                moe.encode_gate_up_silu_batch(
+                    enc,
+                    &MoeGateUpArgs {
+                        k: 2048,
+                        n_ff: desc.n_ff_exp,
+                        top_k: top_k_exp,
+                        dtype: desc.moe_gate_dtype,
+                        expert_bytes: desc.moe_gate_exp_bytes,
+                    },
+                    (&weights, desc.ffn_gate_exps_off),
+                    (&weights, desc.ffn_up_exps_off),
+                    (&batch.mixed, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.moe_mid, 0),
+                    nt,
+                    32,
+                    512,
+                );
+            }
+        });
+
+        let moe_dn_ms = bench_cb(&ctx, 10, |enc| {
+            for desc in &layer_descs {
+                moe.encode_down_merge_batch(
+                    enc,
+                    &MoeDownMergeArgs {
+                        k: desc.n_ff_exp,
+                        n: 2048,
+                        top_k: top_k_exp,
+                        dtype: desc.moe_down_dtype,
+                        has_shexp: 1,
+                        _pad: 0,
+                        expert_bytes: desc.moe_down_exp_bytes,
+                    },
+                    (&weights, desc.ffn_down_exps_off),
+                    (&batch.moe_mid, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.exp_w, 0),
+                    (&batch.blk_out, 0),
+                    (&batch.blk_out, 0),
+                    nt,
+                    128,
+                    128,
+                );
+            }
+        });
+
+        let head_ms = if logits_mode == BatchLogitsMode::None {
+            0.0
+        } else {
+            let h_nt = if logits_mode == BatchLogitsMode::LastOnly {
+                1u32
+            } else {
+                nt
+            };
+            bench_cb(&ctx, 10, |enc| {
+                bt.encode_hc_down_batch(
+                    enc,
+                    false,
+                    &EvbHcDownArgs {
+                        n_tok: h_nt,
+                        hc_dim: 8192,
+                        n_lo: 256,
+                        hc_mult: 4,
+                        has_inject: 0,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&weights, head.output_hc_down_off),
+                    (&batch.xn, 0),
+                    (&batch.lo, 0),
+                    (&batch.inj, 0),
+                );
+                bt.encode_hc_up_mix_batch(
+                    enc,
+                    true,
+                    &EvbHcUpArgs {
+                        n_tok: h_nt,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        hc_lr: 256,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    },
+                    (&weights, head.output_hc_up_off),
+                    (&batch.lo, 0),
+                    (&batch.xn, 0),
+                    (&batch.mixed, 0),
+                );
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_q5_k_f32,
+                    true,
+                    h_nt,
+                    2048,
+                    meta.n_vocab as u32,
+                    (&weights, head.output_weight_off),
+                    (&batch.mixed, 0),
+                    (&batch.logits_batch, 0),
+                );
+                bt.encode_argmax_batch(
+                    enc,
+                    h_nt,
+                    meta.n_vocab as u32,
+                    (&batch.logits_batch, 0),
+                    (&batch.argmax_out, 0),
+                );
+            })
+        };
+
+        let sum_ms = hc_post_norm_ms
+            + hc_down_ms
+            + hc_up_ms
+            + gdn_qkvz_ba_ms
+            + gdn_out_ms
+            + gdn_recur_ms
+            + qsa_qkv_ms
+            + qsa_idx_ms
+            + qsa_out_ms
+            + qsa_core_ms
+            + ple_ms
+            + router_shexp_ms
+            + moe_gu_ms
+            + moe_dn_ms
+            + head_ms;
+        let overhead_ms = full_ms - sum_ms;
+
+        let tag = format!("b{n_tok}_p{seq_pos}");
+        let bw = |bytes: u64, ms: f64| -> f64 {
+            if ms > 0.0 {
+                (bytes as f64) / (ms * 1e6)
+            } else {
+                0.0
+            }
+        };
+        println!(
+            "\n=== [{tag}] full={full_ms:.3} ms ({:.1} tok/s) | sum={sum_ms:.3} ms | barrier/gap={overhead_ms:+.3} ms ===",
+            (n_tok as f64) * 1000.0 / full_ms
+        );
+        let rows: Vec<(&str, f64, u64)> = vec![
+            ("hc_post_norm (80x)", hc_post_norm_ms, 0),
+            ("hc_down (80x Q8_0)", hc_down_ms, bytes_hc_down),
+            ("hc_up_mix (80x Q4_K)", hc_up_ms, bytes_hc_up),
+            (
+                "gdn_qkvz+ba (30x)",
+                gdn_qkvz_ba_ms,
+                bytes_gdn_qkvz + bytes_gdn_ba,
+            ),
+            ("gdn_out (30x Q4_K)", gdn_out_ms, bytes_gdn_out),
+            ("gdn_recur (30x)", gdn_recur_ms, 0),
+            ("qsa_qkv (10x Q5_K)", qsa_qkv_ms, bytes_qsa_qkv),
+            ("qsa_idx (10x BF16)", qsa_idx_ms, bytes_qsa_idx),
+            ("qsa_out (10x Q5_K)", qsa_out_ms, bytes_qsa_out),
+            ("qsa_core (10x)", qsa_core_ms, 0),
+            ("ple (1x)", ple_ms, 0),
+            (
+                "router+shexp (40x)",
+                router_shexp_ms,
+                bytes_router_shexp_gu + bytes_shexp_down,
+            ),
+            (
+                "moe_gu (40x IQ1_S)",
+                moe_gu_ms,
+                bytes_moe_gate_1exp_sum * 2 * 8 * (n_tok as u64),
+            ),
+            (
+                "moe_dn (40x IQ2_XS)",
+                moe_dn_ms,
+                bytes_moe_down_1exp_sum * 8 * (n_tok as u64),
+            ),
+            ("head (hc+lm+argmax)", head_ms, bytes_head),
+        ];
+        let mut obj = serde_json::Map::new();
+        for (name, ms, b) in &rows {
+            let pct = 100.0 * ms / full_ms;
+            let gbs = bw(*b, *ms);
+            if *b > 0 {
+                println!(
+                    "  {name:22} {:6.3} ms ({:4.1}%) | {:6.1} GB/s ({:4.1}% ceil)",
+                    ms,
+                    pct,
+                    gbs,
+                    100.0 * gbs / 321.3
+                );
+            } else {
+                println!("  {name:22} {:6.3} ms ({:4.1}%)", ms, pct);
+            }
+            obj.insert((*name).into(), json!({"ms": ms, "pct": pct, "gbs": gbs}));
+        }
+        obj.insert("full_ms".into(), json!(full_ms));
+        obj.insert("sum_ms".into(), json!(sum_ms));
+        obj.insert("gap_ms".into(), json!(overhead_ms));
+        obj.insert("tok_s".into(), json!((n_tok as f64) * 1000.0 / full_ms));
+        report.insert(tag, serde_json::Value::Object(obj));
+    }
+
+    let out_path = PathBuf::from("experiments/data/wave10_stage2c3e_profile.json");
+    std::fs::create_dir_all(out_path.parent().unwrap()).expect("mkdir");
+    std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap()).expect("write");
+    println!("\nWrote {}", out_path.display());
+
+    // Quick MoE occupancy sweep for Step 1 (B=1 and B=8)
+    for nt in [1u32, 8u32] {
+        print!("MoE GU sweep B={nt}: ");
+        for (ng, tp) in [(32u64, 512u64), (64, 256), (128, 128)] {
+            let ms = bench_cb(&ctx, 10, |enc| {
+                for desc in &layer_descs {
+                    moe.encode_gate_up_silu_batch(
+                        enc,
+                        &MoeGateUpArgs {
+                            k: 2048,
+                            n_ff: desc.n_ff_exp,
+                            top_k: top_k_exp,
+                            dtype: desc.moe_gate_dtype,
+                            expert_bytes: desc.moe_gate_exp_bytes,
+                        },
+                        (&weights, desc.ffn_gate_exps_off),
+                        (&weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.moe_mid, 0),
+                        nt,
+                        ng,
+                        tp,
+                    );
+                }
+            });
+            print!("({ng}x{tp})={ms:.3}ms  ");
+        }
+        println!();
+        print!("MoE DN sweep B={nt}: ");
+        for (ng, tp) in [(64u64, 256u64), (128, 128), (32, 512)] {
+            let ms = bench_cb(&ctx, 10, |enc| {
+                for desc in &layer_descs {
+                    moe.encode_down_merge_batch(
+                        enc,
+                        &MoeDownMergeArgs {
+                            k: desc.n_ff_exp,
+                            n: 2048,
+                            top_k: top_k_exp,
+                            dtype: desc.moe_down_dtype,
+                            has_shexp: 1,
+                            _pad: 0,
+                            expert_bytes: desc.moe_down_exp_bytes,
+                        },
+                        (&weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.blk_out, 0),
+                        (&batch.blk_out, 0),
+                        nt,
+                        ng,
+                        tp,
+                    );
+                }
+            });
+            print!("({ng}x{tp})={ms:.3}ms  ");
+        }
+        println!();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("profile_stage2c3e requires macOS Apple Silicon");
+}

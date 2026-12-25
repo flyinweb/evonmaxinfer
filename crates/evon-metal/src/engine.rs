@@ -44,8 +44,10 @@ impl Default for GenerateOptions {
 pub struct PrefillStats {
     /// Next-token logits computed at the final prompt position.
     pub logits: Vec<f32>,
-    /// Number of prompt tokens processed.
+    /// Number of prompt tokens processed (total prompt length including reused prefix).
     pub n_tokens: usize,
+    /// Number of leading prompt tokens reused from the live KV/GDN prefix cache.
+    pub cached_prompt_tokens: usize,
     /// Wall-clock prefill latency in milliseconds.
     pub prefill_ms: f64,
     /// Prompt throughput in tokens per second.
@@ -61,6 +63,8 @@ pub struct GenerateOutput {
     pub text: String,
     /// Number of prompt tokens.
     pub prompt_tokens: usize,
+    /// Number of leading prompt tokens reused from the live KV/GDN prefix cache.
+    pub cached_prompt_tokens: usize,
     /// Number of generated completion tokens.
     pub completion_tokens: usize,
     /// Time to first generated token in milliseconds.
@@ -290,6 +294,9 @@ mod macos {
         mtp_sync_toks: Vec<u32>,
         /// Corresponding target `h_out` vectors (`8192` floats each) for `mtp_sync_toks`.
         mtp_sync_h: Vec<f32>,
+        /// `true` iff `batch.h_out_ring[BATCH_MAX]` holds exact `h_target[seq_pos - 1]` and
+        /// live target/MTP state matches `token_history[..seq_pos]`.
+        live_h_prev_valid: bool,
         /// Maximum context length allocated.
         max_ctx: usize,
     }
@@ -518,6 +525,7 @@ mod macos {
                 mtp_pos: 0,
                 mtp_sync_toks: Vec::new(),
                 mtp_sync_h: Vec::new(),
+                live_h_prev_valid: false,
                 max_ctx,
             })
         }
@@ -546,6 +554,51 @@ mod macos {
             self.mtp_pos = 0;
             self.mtp_sync_toks.clear();
             self.mtp_sync_h.clear();
+            self.live_h_prev_valid = false;
+        }
+
+        fn flush_mtp_sync_chunks(&mut self, max_take: usize) {
+            while !self.mtp_sync_toks.is_empty() && self.mtp_sync_toks.len() >= max_take {
+                let take = BATCH_MAX.min(self.mtp_sync_toks.len());
+                self.mtp_batch.write_token_ids(&self.mtp_sync_toks[..take]);
+                unsafe {
+                    let dst = self.mtp_batch.h_in_batch.contents().cast::<f32>();
+                    std::ptr::copy_nonoverlapping(self.mtp_sync_h.as_ptr(), dst, take * 8192);
+                }
+                let cb_f = self.ctx.queue().new_command_buffer();
+                let enc_f =
+                    cb_f.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+                self.mtp_state.encode_mtp_batch(
+                    &self.ctx,
+                    enc_f,
+                    &self.mtp_batch,
+                    &self.weights_buf,
+                    &self.mtp_offsets,
+                    &self.head,
+                    (&self.mtp_batch.token_ids, 0),
+                    (&self.mtp_batch.h_in_batch, 0),
+                    (&self.mtp_batch.argmax_out, 0),
+                    take,
+                    self.mtp_pos as u32,
+                    self.meta.rope_sections,
+                    self.meta.rope_freq_base,
+                    self.meta.indexer_top_k as u32,
+                    self.meta.indexer_kpool as u32,
+                    self.meta.n_expert as u32,
+                    self.meta.n_expert_used as u32,
+                    self.meta.n_ff_exp as u32,
+                    self.meta.rms_eps,
+                    0,
+                    false,
+                    self.meta.n_vocab,
+                );
+                enc_f.end_encoding();
+                cb_f.commit();
+                cb_f.wait_until_completed();
+                self.mtp_pos += take;
+                self.mtp_sync_toks.drain(0..take);
+                self.mtp_sync_h.drain(0..take * 8192);
+            }
         }
 
         fn gather_ple(&mut self, pos: usize) -> Result<Vec<f32>, MetalError> {
@@ -603,11 +656,30 @@ mod macos {
                     self.max_ctx
                 )));
             }
-            self.reset();
+            let can_reuse_prefix = self.live_h_prev_valid
+                && self.seq_pos > 0
+                && self.seq_pos < tokens.len()
+                && self.token_history.len() == self.seq_pos
+                && (!sync_mtp || self.mtp_pos + self.mtp_sync_toks.len() + 1 == self.seq_pos)
+                && tokens[..self.seq_pos]
+                    .iter()
+                    .zip(self.token_history.iter())
+                    .all(|(&a, &b)| a as i32 == b);
             let t0 = Instant::now();
-            self.token_history.reserve(tokens.len() + 64);
+            let cached_tokens = if can_reuse_prefix {
+                if sync_mtp && !self.mtp_sync_toks.is_empty() {
+                    self.flush_mtp_sync_chunks(1);
+                }
+                self.seq_pos
+            } else {
+                self.reset();
+                0
+            };
+            self.live_h_prev_valid = false;
+            let extra = tokens.len() - cached_tokens;
+            self.token_history.reserve(extra + 64);
 
-            let mut off = 0usize;
+            let mut off = cached_tokens;
             while off < tokens.len() {
                 let nb = (tokens.len() - off).min(BATCH_MAX);
                 let is_last = off + nb == tokens.len();
@@ -758,12 +830,14 @@ mod macos {
             }
 
             self.seq_pos = tokens.len();
+            self.live_h_prev_valid = true;
             let logits = self.batch.read_logits_slot(0);
             let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
-            let prefill_tok_s = (tokens.len() as f64) / (prefill_ms / 1e3).max(1e-9);
+            let prefill_tok_s = (extra as f64) / (prefill_ms / 1e3).max(1e-9);
             Ok(PrefillStats {
                 logits,
                 n_tokens: tokens.len(),
+                cached_prompt_tokens: cached_tokens,
                 prefill_ms,
                 prefill_tok_s,
             })
@@ -808,7 +882,9 @@ mod macos {
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
+            self.copy_h_slot_to_prev(0);
             self.seq_pos += 1;
+            self.live_h_prev_valid = true;
             Ok(self.batch.read_logits_slot(0))
         }
 
@@ -851,7 +927,9 @@ mod macos {
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
+            self.copy_h_slot_to_prev(0);
             self.seq_pos += 1;
+            self.live_h_prev_valid = true;
             Ok(self.batch.read_argmax_slot(0))
         }
 
@@ -883,47 +961,7 @@ mod macos {
             rng: &mut u64,
         ) -> Vec<(u32, Option<Vec<(u32, f32)>>)> {
             // Flush any oversized MTP sync backlog (e.g. after ReasoningBudgetSampler forced tokens).
-            while self.mtp_sync_toks.len() + 1 > BATCH_MAX {
-                let take = BATCH_MAX.min(self.mtp_sync_toks.len());
-                self.mtp_batch.write_token_ids(&self.mtp_sync_toks[..take]);
-                unsafe {
-                    let dst = self.mtp_batch.h_in_batch.contents().cast::<f32>();
-                    std::ptr::copy_nonoverlapping(self.mtp_sync_h.as_ptr(), dst, take * 8192);
-                }
-                let cb_f = self.ctx.queue().new_command_buffer();
-                let enc_f =
-                    cb_f.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                self.mtp_state.encode_mtp_batch(
-                    &self.ctx,
-                    enc_f,
-                    &self.mtp_batch,
-                    &self.weights_buf,
-                    &self.mtp_offsets,
-                    &self.head,
-                    (&self.mtp_batch.token_ids, 0),
-                    (&self.mtp_batch.h_in_batch, 0),
-                    (&self.mtp_batch.argmax_out, 0),
-                    take,
-                    self.mtp_pos as u32,
-                    self.meta.rope_sections,
-                    self.meta.rope_freq_base,
-                    self.meta.indexer_top_k as u32,
-                    self.meta.indexer_kpool as u32,
-                    self.meta.n_expert as u32,
-                    self.meta.n_expert_used as u32,
-                    self.meta.n_ff_exp as u32,
-                    self.meta.rms_eps,
-                    0,
-                    false,
-                    self.meta.n_vocab,
-                );
-                enc_f.end_encoding();
-                cb_f.commit();
-                cb_f.wait_until_completed();
-                self.mtp_pos += take;
-                self.mtp_sync_toks.drain(0..take);
-                self.mtp_sync_h.drain(0..take * 8192);
-            }
+            self.flush_mtp_sync_chunks(BATCH_MAX);
 
             let m = self.mtp_sync_toks.len();
             let n_sync = m + 1;
@@ -1284,6 +1322,7 @@ mod macos {
                     token_ids: generated,
                     text: String::new(),
                     prompt_tokens: pf.n_tokens,
+                    cached_prompt_tokens: pf.cached_prompt_tokens,
                     completion_tokens: 0,
                     ttft_ms: pf.prefill_ms,
                     prefill_tok_s: pf.prefill_tok_s,
@@ -1308,6 +1347,7 @@ mod macos {
                     token_ids: generated,
                     text: String::new(),
                     prompt_tokens: pf.n_tokens,
+                    cached_prompt_tokens: pf.cached_prompt_tokens,
                     completion_tokens: 0,
                     ttft_ms: pf.prefill_ms,
                     prefill_tok_s: pf.prefill_tok_s,
@@ -1444,6 +1484,7 @@ mod macos {
                     mtp_drafted += k_eff;
 
                     // 2. Verify `[last_tok, d_0, .., d_{k_eff-1}]` in ONE batched target forward
+                    self.live_h_prev_valid = false;
                     let p = self.seq_pos;
                     let n_ver = k_eff + 1;
                     let mut ver_toks = Vec::with_capacity(n_ver);
@@ -1561,6 +1602,23 @@ mod macos {
                     }
 
                     if hit_eos {
+                        let n_keep = n_acc.saturating_sub(1);
+                        if n_keep < k_eff {
+                            let cb_rb = self.ctx.queue().new_command_buffer();
+                            self.state
+                                .restore_batch_snapshot(cb_rb, &self.batch, n_keep);
+                            cb_rb.commit();
+                            cb_rb.wait_until_completed();
+                        }
+                        self.token_history.truncate(p + n_keep + 1);
+                        self.seq_pos = p + n_keep + 1;
+                        for (i, &(draft_tok, _)) in drafts.iter().enumerate().take(n_keep) {
+                            self.mtp_sync_toks.push(draft_tok);
+                            self.mtp_sync_h
+                                .extend_from_slice(&self.batch.read_h_out_slot(i));
+                        }
+                        self.copy_h_slot_to_prev(n_keep);
+                        self.live_h_prev_valid = true;
                         finish_reason = "stop".to_string();
                         break;
                     }
@@ -1627,6 +1685,7 @@ mod macos {
                             .extend_from_slice(&self.batch.read_h_out_slot(i));
                     }
                     self.copy_h_slot_to_prev(n_acc);
+                    self.live_h_prev_valid = true;
 
                     if self.tokenizer.is_eos(next_tok) {
                         finish_reason = "stop".to_string();
@@ -1656,6 +1715,7 @@ mod macos {
                 token_ids: generated.clone(),
                 text,
                 prompt_tokens: pf.n_tokens,
+                cached_prompt_tokens: pf.cached_prompt_tokens,
                 completion_tokens: generated.len(),
                 ttft_ms: pf.prefill_ms,
                 prefill_tok_s: pf.prefill_tok_s,
