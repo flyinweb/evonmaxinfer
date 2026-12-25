@@ -160,7 +160,12 @@ fn main() {
     ] {
         let mut ref_ids: Option<Vec<u32>> = None;
         let mut entries = serde_json::Map::new();
-        for k in [0usize, 1, 2] {
+        for (label, k, adaptive) in [
+            ("k0", 0usize, false),
+            ("k1", 1usize, false),
+            ("k2", 2usize, false),
+            ("adaptive", 2usize, true),
+        ] {
             let opts = GenerateOptions {
                 max_tokens: max_tok,
                 temperature: 0.0,
@@ -168,6 +173,8 @@ fn main() {
                 top_k: 0,
                 presence_penalty: 0.0,
                 mtp_draft_k: k,
+                adaptive_mtp: adaptive,
+                reasoning_budget: None,
                 seed: Some(42),
             };
             let out = engine
@@ -187,7 +194,7 @@ fn main() {
                 0.0
             };
             println!(
-                "[{name:20} K={k}] in={:3} out={:2} | ttft={:6.1} ms ({:5.1} tok/s) | dec={:6.1} ms ({:5.2} tok/s) | mtp={}/{} ({:.1}%) | parity={exact_match} | phys={:.3} GiB",
+                "[{name:20} {label:8}] in={:3} out={:2} | ttft={:6.1} ms ({:5.1} tok/s) | dec={:6.1} ms ({:5.2} tok/s) | mtp={}/{} ({:.1}%) | parity={exact_match} | phys={:.3} GiB",
                 out.prompt_tokens,
                 out.completion_tokens,
                 out.ttft_ms,
@@ -199,11 +206,11 @@ fn main() {
                 acc_rate * 100.0,
                 out.phys_footprint_gib,
             );
-            if k == 0 && name == "tool_call_read" {
+            if label == "k0" && name == "tool_call_read" {
                 println!("  tool_call text: {:?}", out.text);
             }
             entries.insert(
-                format!("k{k}"),
+                label.to_string(),
                 json!({
                     "prompt_tokens": out.prompt_tokens,
                     "completion_tokens": out.completion_tokens,

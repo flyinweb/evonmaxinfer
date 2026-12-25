@@ -203,6 +203,19 @@ impl NativeMetalBackend {
             })
             .unwrap_or("low");
 
+        let reasoning_budget = req
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|kw| kw.get("reasoning_budget").and_then(Value::as_u64))
+            .map(|v| v as usize)
+            .or(match effort {
+                "off" => None,
+                "low" => Some(512),
+                "medium" => Some(1024),
+                "high" => Some(2048),
+                _ => Some(1024),
+            });
+
         let prompt = render_qwen4_chat_prompt(&messages, &tools, effort, true, true);
         let opts = GenerateOptions {
             max_tokens: req.max_tokens.unwrap_or(512),
@@ -211,6 +224,8 @@ impl NativeMetalBackend {
             top_k: req.top_k.unwrap_or(20),
             presence_penalty: req.presence_penalty.unwrap_or(0.0),
             mtp_draft_k: 2,
+            adaptive_mtp: true,
+            reasoning_budget,
             seed: None,
         };
         (prompt, opts)
@@ -263,6 +278,7 @@ impl InferenceBackend for NativeMetalBackend {
             decode_tok_s = out.decode_tok_s,
             mtp_drafted = out.mtp_drafted,
             mtp_accepted = out.mtp_accepted,
+            reasoning_stop_reason = ?out.reasoning_stop_reason,
             phys_gib = out.phys_footprint_gib,
             "native-metal generation completed"
         );

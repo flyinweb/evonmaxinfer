@@ -15,6 +15,10 @@ pub struct GenerateOptions {
     pub presence_penalty: f32,
     /// Number of speculative draft tokens proposed by `blk.40` MTP (`0`, `1`, or `2`).
     pub mtp_draft_k: usize,
+    /// Dynamically adapts `mtp_draft_k` between `1` and `2` based on acceptance streaks (lossless).
+    pub adaptive_mtp: bool,
+    /// Optional `<think>` reasoning token budget enabling 8-gram loop early-exit.
+    pub reasoning_budget: Option<usize>,
     /// Optional deterministic RNG seed.
     pub seed: Option<u64>,
 }
@@ -28,6 +32,8 @@ impl Default for GenerateOptions {
             top_k: 20,
             presence_penalty: 0.0,
             mtp_draft_k: 2,
+            adaptive_mtp: false,
+            reasoning_budget: None,
             seed: None,
         }
     }
@@ -71,6 +77,8 @@ pub struct GenerateOutput {
     pub mtp_accepted: usize,
     /// OpenAI finish reason (`"stop"` or `"length"`).
     pub finish_reason: String,
+    /// Early-exit reason emitted by `ReasoningBudgetSampler`, if triggered.
+    pub reasoning_stop_reason: Option<String>,
     /// Process physical memory footprint in GiB after generation.
     pub phys_footprint_gib: f64,
 }
@@ -84,6 +92,7 @@ mod macos {
     use evon_gguf::{
         qwen4_ple_ngram_hashes, EngramPleCache, GgufFile, Qwen4GgufMeta, Qwen4Tokenizer,
     };
+    use evon_sampler::{ReasoningBudgetSampler, StopReason};
     use metal::{Buffer, MTLDispatchType};
 
     use crate::{
@@ -663,7 +672,9 @@ mod macos {
                         &self.weights_buf,
                         &self.mtp_offsets,
                         &self.head,
+                        (&self.mtp_batch.token_ids, 0),
                         (&self.mtp_batch.h_in_batch, 0),
+                        (&self.mtp_batch.argmax_out, 0),
                         m_len,
                         0,
                         self.meta.rope_sections,
@@ -709,7 +720,9 @@ mod macos {
                         &self.weights_buf,
                         &self.mtp_offsets,
                         &self.head,
+                        (&self.mtp_batch.token_ids, 0),
                         (&self.mtp_batch.h_in_batch, 0),
+                        (&self.mtp_batch.argmax_out, 0),
                         nb,
                         (off - 1) as u32,
                         self.meta.rope_sections,
@@ -756,7 +769,7 @@ mod macos {
             })
         }
 
-        /// Runs one target decode step at `self.seq_pos` (persistent `<=4K`, `fast_l1_conc >4K`).
+        /// Runs one target decode step at `self.seq_pos` via optimized `bat_b1` path.
         pub fn decode_token(&mut self, token: u32) -> Result<Vec<f32>, MetalError> {
             if self.seq_pos >= self.max_ctx {
                 return Err(MetalError::Runtime(format!(
@@ -766,66 +779,40 @@ mod macos {
             }
             let pos = self.seq_pos;
             self.token_history.push(token as i32);
+            self.batch.write_token_ids(&[token]);
             let pe = self.gather_ple(pos)?;
-            self.state.write_ple_emb(&pe);
+            self.batch.write_ple_emb(0, &pe);
             let cb = self.ctx.queue().new_command_buffer();
-            if pos > 4096 {
-                let enc =
-                    cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                self.state.encode_full_40l_forward_fast_ex(
-                    &self.ctx,
-                    enc,
-                    &self.weights_buf,
-                    &self.layer_descs,
-                    &self.qsa_layers,
-                    self.ple_offsets.as_ref(),
-                    &self.head,
-                    token,
-                    pos as u32,
-                    [pos as i32; 4],
-                    self.meta.rope_sections,
-                    self.meta.rope_freq_base,
-                    self.meta.indexer_top_k as u32,
-                    self.meta.indexer_kpool as u32,
-                    self.meta.n_expert as u32,
-                    self.meta.n_expert_used as u32,
-                    self.meta.rms_eps,
-                    true,
-                );
-                enc.end_encoding();
-            } else {
-                let enc = cb.new_compute_command_encoder();
-                self.state.encode_full_40l_forward_ex(
-                    &self.ctx,
-                    enc,
-                    &self.weights_buf,
-                    &self.layer_descs,
-                    &self.qsa_layers,
-                    self.ple_offsets.as_ref(),
-                    &self.head,
-                    token,
-                    pos as u32,
-                    [pos as i32; 4],
-                    self.meta.rope_sections,
-                    self.meta.rope_freq_base,
-                    self.meta.indexer_top_k as u32,
-                    self.meta.indexer_kpool as u32,
-                    self.meta.n_expert as u32,
-                    self.meta.n_expert_used as u32,
-                    self.meta.rms_eps,
-                    640,
-                    true,
-                    None,
-                );
-                enc.end_encoding();
-            }
+            let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+            self.state.encode_full_40l_forward_batch(
+                &self.ctx,
+                enc,
+                &self.batch,
+                &self.weights_buf,
+                &self.layer_descs,
+                &self.qsa_layers,
+                self.ple_offsets.as_ref(),
+                &self.head,
+                1,
+                pos as u32,
+                self.meta.rope_sections,
+                self.meta.rope_freq_base,
+                self.meta.indexer_top_k as u32,
+                self.meta.indexer_kpool as u32,
+                self.meta.n_expert as u32,
+                self.meta.n_expert_used as u32,
+                self.meta.rms_eps,
+                0,
+                BatchLogitsMode::LastOnly,
+            );
+            enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
             self.seq_pos += 1;
-            Ok(self.state.read_logits(self.meta.n_vocab))
+            Ok(self.batch.read_logits_slot(0))
         }
 
-        /// Greedy single-token target decode returning GPU argmax (zero 1 MB logits memcpy).
+        /// Greedy single-token target decode returning GPU argmax via `bat_b1` (zero 1 MB memcpy).
         fn decode_token_argmax(&mut self, token: u32) -> Result<u32, MetalError> {
             if self.seq_pos >= self.max_ctx {
                 return Err(MetalError::Runtime(format!(
@@ -835,74 +822,33 @@ mod macos {
             }
             let pos = self.seq_pos;
             self.token_history.push(token as i32);
+            self.batch.write_token_ids(&[token]);
             let pe = self.gather_ple(pos)?;
-            self.state.write_ple_emb(&pe);
+            self.batch.write_ple_emb(0, &pe);
             let cb = self.ctx.queue().new_command_buffer();
-            if pos > 4096 {
-                let enc =
-                    cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                self.state.encode_full_40l_forward_fast_ex(
-                    &self.ctx,
-                    enc,
-                    &self.weights_buf,
-                    &self.layer_descs,
-                    &self.qsa_layers,
-                    self.ple_offsets.as_ref(),
-                    &self.head,
-                    token,
-                    pos as u32,
-                    [pos as i32; 4],
-                    self.meta.rope_sections,
-                    self.meta.rope_freq_base,
-                    self.meta.indexer_top_k as u32,
-                    self.meta.indexer_kpool as u32,
-                    self.meta.n_expert as u32,
-                    self.meta.n_expert_used as u32,
-                    self.meta.rms_eps,
-                    true,
-                );
-                enc.memory_barrier_with_resources(&[&self.state.logits]);
-                self.ctx.batch().encode_argmax_batch(
-                    enc,
-                    1,
-                    self.meta.n_vocab as u32,
-                    (&self.state.logits, 0),
-                    (&self.batch.argmax_out, 0),
-                );
-                enc.end_encoding();
-            } else {
-                let enc = cb.new_compute_command_encoder();
-                self.state.encode_full_40l_forward_ex(
-                    &self.ctx,
-                    enc,
-                    &self.weights_buf,
-                    &self.layer_descs,
-                    &self.qsa_layers,
-                    self.ple_offsets.as_ref(),
-                    &self.head,
-                    token,
-                    pos as u32,
-                    [pos as i32; 4],
-                    self.meta.rope_sections,
-                    self.meta.rope_freq_base,
-                    self.meta.indexer_top_k as u32,
-                    self.meta.indexer_kpool as u32,
-                    self.meta.n_expert as u32,
-                    self.meta.n_expert_used as u32,
-                    self.meta.rms_eps,
-                    640,
-                    true,
-                    None,
-                );
-                self.ctx.batch().encode_argmax_batch(
-                    enc,
-                    1,
-                    self.meta.n_vocab as u32,
-                    (&self.state.logits, 0),
-                    (&self.batch.argmax_out, 0),
-                );
-                enc.end_encoding();
-            }
+            let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+            self.state.encode_full_40l_forward_batch(
+                &self.ctx,
+                enc,
+                &self.batch,
+                &self.weights_buf,
+                &self.layer_descs,
+                &self.qsa_layers,
+                self.ple_offsets.as_ref(),
+                &self.head,
+                1,
+                pos as u32,
+                self.meta.rope_sections,
+                self.meta.rope_freq_base,
+                self.meta.indexer_top_k as u32,
+                self.meta.indexer_kpool as u32,
+                self.meta.n_expert as u32,
+                self.meta.n_expert_used as u32,
+                self.meta.rms_eps,
+                0,
+                BatchLogitsMode::LastOnly,
+            );
+            enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
             self.seq_pos += 1;
@@ -936,9 +882,51 @@ mod macos {
             opts: &GenerateOptions,
             rng: &mut u64,
         ) -> Vec<(u32, Option<Vec<(u32, f32)>>)> {
+            // Flush any oversized MTP sync backlog (e.g. after ReasoningBudgetSampler forced tokens).
+            while self.mtp_sync_toks.len() + 1 > BATCH_MAX {
+                let take = BATCH_MAX.min(self.mtp_sync_toks.len());
+                self.mtp_batch.write_token_ids(&self.mtp_sync_toks[..take]);
+                unsafe {
+                    let dst = self.mtp_batch.h_in_batch.contents().cast::<f32>();
+                    std::ptr::copy_nonoverlapping(self.mtp_sync_h.as_ptr(), dst, take * 8192);
+                }
+                let cb_f = self.ctx.queue().new_command_buffer();
+                let enc_f =
+                    cb_f.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+                self.mtp_state.encode_mtp_batch(
+                    &self.ctx,
+                    enc_f,
+                    &self.mtp_batch,
+                    &self.weights_buf,
+                    &self.mtp_offsets,
+                    &self.head,
+                    (&self.mtp_batch.token_ids, 0),
+                    (&self.mtp_batch.h_in_batch, 0),
+                    (&self.mtp_batch.argmax_out, 0),
+                    take,
+                    self.mtp_pos as u32,
+                    self.meta.rope_sections,
+                    self.meta.rope_freq_base,
+                    self.meta.indexer_top_k as u32,
+                    self.meta.indexer_kpool as u32,
+                    self.meta.n_expert as u32,
+                    self.meta.n_expert_used as u32,
+                    self.meta.n_ff_exp as u32,
+                    self.meta.rms_eps,
+                    0,
+                    false,
+                    self.meta.n_vocab,
+                );
+                enc_f.end_encoding();
+                cb_f.commit();
+                cb_f.wait_until_completed();
+                self.mtp_pos += take;
+                self.mtp_sync_toks.drain(0..take);
+                self.mtp_sync_h.drain(0..take * 8192);
+            }
+
             let m = self.mtp_sync_toks.len();
             let n_sync = m + 1;
-            assert!(n_sync <= BATCH_MAX);
             let mut toks = Vec::with_capacity(n_sync);
             toks.extend_from_slice(&self.mtp_sync_toks);
             toks.push(last_tok);
@@ -957,6 +945,8 @@ mod macos {
                 std::ptr::copy_nonoverlapping(prev, dst.add(m * 8192), 8192);
             }
             let start_pos = self.mtp_pos;
+            let fuse_k2 =
+                draft_k == 2 && opts.temperature <= 0.0 && start_pos + n_sync + 1 < self.max_ctx;
             let cb = self.ctx.queue().new_command_buffer();
             let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
             self.mtp_state.encode_mtp_batch(
@@ -966,7 +956,9 @@ mod macos {
                 &self.weights_buf,
                 &self.mtp_offsets,
                 &self.head,
+                (&self.mtp_batch.token_ids, 0),
                 (&self.mtp_batch.h_in_batch, 0),
+                (&self.mtp_batch.argmax_out, 0),
                 n_sync,
                 start_pos as u32,
                 self.meta.rope_sections,
@@ -994,6 +986,38 @@ mod macos {
                 );
                 blit.end_encoding();
             }
+            // Single-CB fused greedy `d_1` draft (zero CPU-GPU sync bubble between d0 & d1!)
+            if fuse_k2 {
+                let h_off = (m * 8192 * 4) as u64;
+                let enc2 =
+                    cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+                self.mtp_state.encode_mtp_batch(
+                    &self.ctx,
+                    enc2,
+                    &self.mtp_batch,
+                    &self.weights_buf,
+                    &self.mtp_offsets,
+                    &self.head,
+                    (&self.mtp_batch.argmax_out, 0),
+                    (&self.mtp_batch.h_out_batch, h_off),
+                    (&self.mtp_batch.argmax_out, 4),
+                    1,
+                    (start_pos + n_sync) as u32,
+                    self.meta.rope_sections,
+                    self.meta.rope_freq_base,
+                    self.meta.indexer_top_k as u32,
+                    self.meta.indexer_kpool as u32,
+                    self.meta.n_expert as u32,
+                    self.meta.n_expert_used as u32,
+                    self.meta.n_ff_exp as u32,
+                    self.meta.rms_eps,
+                    0,
+                    true,
+                    self.meta.n_vocab,
+                );
+                enc2.end_encoding();
+                self.mtp_state.restore_ring_snapshot(cb, &self.mtp_batch, 0);
+            }
             cb.commit();
             cb.wait_until_completed();
 
@@ -1001,6 +1025,15 @@ mod macos {
             self.mtp_pos = start_pos + n_sync;
             self.mtp_sync_toks.clear();
             self.mtp_sync_h.clear();
+
+            if fuse_k2 {
+                let d0 = self.mtp_batch.read_argmax_slot(0);
+                if self.tokenizer.is_eos(d0) {
+                    return vec![(d0, None)];
+                }
+                let d1 = self.mtp_batch.read_argmax_slot(1);
+                return vec![(d0, None), (d1, None)];
+            }
 
             let (d0, q0) = if opts.temperature <= 0.0 {
                 (self.mtp_batch.read_argmax_slot(0), None)
@@ -1025,7 +1058,9 @@ mod macos {
                     &self.weights_buf,
                     &self.mtp_offsets,
                     &self.head,
+                    (&self.mtp_batch.token_ids, 0),
                     (&self.mtp_batch.h_out_batch, h_off),
+                    (&self.mtp_batch.argmax_out, 0),
                     1,
                     self.mtp_pos as u32,
                     self.meta.rope_sections,
@@ -1151,7 +1186,9 @@ mod macos {
                     &self.weights_buf,
                     &self.mtp_offsets,
                     &self.head,
+                    (&self.mtp_batch.token_ids, 0),
                     (&self.mtp_batch.h_in_batch, 0),
+                    (&self.mtp_batch.argmax_out, 0),
                     n_tok,
                     pos,
                     self.meta.rope_sections,
@@ -1205,6 +1242,43 @@ mod macos {
             let mut finish_reason = "length".to_string();
             let mut mtp_drafted = 0usize;
             let mut mtp_accepted = 0usize;
+            let mut reasoning_sampler = opts.reasoning_budget.map(|budget| {
+                let start_seq: Vec<i32> = self
+                    .tokenizer
+                    .encode("<think>", true)
+                    .into_iter()
+                    .map(|t| t as i32)
+                    .collect();
+                let end_seq: Vec<i32> = self
+                    .tokenizer
+                    .encode("</think>", true)
+                    .into_iter()
+                    .map(|t| t as i32)
+                    .collect();
+                let forced: Vec<i32> = self
+                    .tokenizer
+                    .encode(
+                        "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n",
+                        true,
+                    )
+                    .into_iter()
+                    .map(|t| t as i32)
+                    .collect();
+                let mut rs = ReasoningBudgetSampler::new(start_seq, end_seq, forced, budget);
+                let tail_start = prompt_tokens.len().saturating_sub(16);
+                for &pt in &prompt_tokens[tail_start..] {
+                    rs.accept(pt as i32, true);
+                }
+                rs
+            });
+            let format_stop = |rs: &Option<ReasoningBudgetSampler>| {
+                rs.as_ref().and_then(|s| {
+                    s.last_stop_reason().map(|r| match r {
+                        StopReason::BudgetExhausted => "budget_exhausted".to_string(),
+                        StopReason::RepetitionLoop8Gram => "repetition_loop_8gram".to_string(),
+                    })
+                })
+            };
             if opts.max_tokens == 0 {
                 return Ok(GenerateOutput {
                     token_ids: generated,
@@ -1218,11 +1292,17 @@ mod macos {
                     mtp_drafted: 0,
                     mtp_accepted: 0,
                     finish_reason,
+                    reasoning_stop_reason: format_stop(&reasoning_sampler),
                     phys_footprint_gib: phys_footprint_gib(),
                 });
             }
 
-            let first_tok = sample_token(&pf.logits, opts, &mut rng);
+            let mut first_tok = sample_token(&pf.logits, opts, &mut rng);
+            if let Some(rs) = reasoning_sampler.as_ref() {
+                if let Some(ft) = rs.next_forced_token() {
+                    first_tok = ft as u32;
+                }
+            }
             if self.tokenizer.is_eos(first_tok) {
                 return Ok(GenerateOutput {
                     token_ids: generated,
@@ -1236,11 +1316,16 @@ mod macos {
                     mtp_drafted: 0,
                     mtp_accepted: 0,
                     finish_reason: "stop".into(),
+                    reasoning_stop_reason: format_stop(&reasoning_sampler),
                     phys_footprint_gib: phys_footprint_gib(),
                 });
             }
             generated.push(first_tok);
             self.emit_token(first_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
+            if let Some(rs) = reasoning_sampler.as_mut() {
+                let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
+                rs.accept(first_tok as i32, utf8_ok);
+            }
             let mut last_tok = first_tok;
 
             let decode_start = Instant::now();
@@ -1249,7 +1334,14 @@ mod macos {
                 || generated.len() >= opts.max_tokens
             {
                 while generated.len() < opts.max_tokens && self.seq_pos + 1 < self.max_ctx {
-                    let next_tok = if opts.temperature <= 0.0 {
+                    let forced_tok = reasoning_sampler
+                        .as_ref()
+                        .and_then(ReasoningBudgetSampler::next_forced_token)
+                        .map(|t| t as u32);
+                    let next_tok = if let Some(ft) = forced_tok {
+                        let _ = self.decode_token_argmax(last_tok)?;
+                        ft
+                    } else if opts.temperature <= 0.0 {
                         self.decode_token_argmax(last_tok)?
                     } else {
                         let logits = self.decode_token(last_tok)?;
@@ -1261,16 +1353,30 @@ mod macos {
                     }
                     generated.push(next_tok);
                     self.emit_token(next_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
+                    if let Some(rs) = reasoning_sampler.as_mut() {
+                        let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
+                        rs.accept(next_tok as i32, utf8_ok);
+                    }
                     last_tok = next_tok;
                 }
             } else {
+                let mut cur_k = draft_k;
+                let mut low_acc_streak = 0u32;
+                let mut full_acc_streak = 0u32;
                 while generated.len() < opts.max_tokens && self.seq_pos + 1 < self.max_ctx {
                     let remaining = opts.max_tokens - generated.len();
-                    let max_k_here = draft_k
+                    let forcing_now = reasoning_sampler
+                        .as_ref()
+                        .and_then(ReasoningBudgetSampler::next_forced_token)
+                        .map(|t| t as u32);
+                    let max_k_here = cur_k
                         .min(remaining.saturating_sub(1))
                         .min(self.max_ctx.saturating_sub(self.seq_pos + 2));
 
-                    if max_k_here == 0 || self.mtp_pos == 0 && self.seq_pos < 2 {
+                    if forcing_now.is_some()
+                        || max_k_here == 0
+                        || (self.mtp_pos == 0 && self.seq_pos < 2)
+                    {
                         // Single-token target step via batch path (keeps h_out_ring[0] valid)
                         let p = self.seq_pos;
                         self.token_history.push(last_tok as i32);
@@ -1310,7 +1416,9 @@ mod macos {
                             .extend_from_slice(&self.copy_prev_h_to_slice());
                         self.copy_h_slot_to_prev(0);
                         self.seq_pos = p + 1;
-                        let next_tok = if opts.temperature <= 0.0 {
+                        let next_tok = if let Some(ft) = forcing_now {
+                            ft
+                        } else if opts.temperature <= 0.0 {
                             self.batch.read_argmax_slot(0)
                         } else {
                             let logits = self.batch.read_logits_slot(0);
@@ -1322,6 +1430,10 @@ mod macos {
                         }
                         generated.push(next_tok);
                         self.emit_token(next_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
+                        if let Some(rs) = reasoning_sampler.as_mut() {
+                            let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
+                            rs.accept(next_tok as i32, utf8_ok);
+                        }
                         last_tok = next_tok;
                         continue;
                     }
@@ -1396,6 +1508,15 @@ mod macos {
                                     &mut emitted_len,
                                     &mut on_token,
                                 );
+                                if let Some(rs) = reasoning_sampler.as_mut() {
+                                    let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
+                                    rs.accept(*draft_tok as i32, utf8_ok);
+                                    if let Some(ft) = rs.next_forced_token() {
+                                        next_tok = ft as u32;
+                                        rejected = true;
+                                        break;
+                                    }
+                                }
                             } else {
                                 next_tok = target_tok;
                                 rejected = true;
@@ -1422,6 +1543,15 @@ mod macos {
                                     &mut emitted_len,
                                     &mut on_token,
                                 );
+                                if let Some(rs) = reasoning_sampler.as_mut() {
+                                    let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
+                                    rs.accept(*draft_tok as i32, utf8_ok);
+                                    if let Some(ft) = rs.next_forced_token() {
+                                        next_tok = ft as u32;
+                                        rejected = true;
+                                        break;
+                                    }
+                                }
                             } else {
                                 next_tok = sample_residual(&p_probs, q_probs, &mut rng);
                                 rejected = true;
@@ -1443,6 +1573,11 @@ mod macos {
                             sample_token(&bonus_logits, opts, &mut rng)
                         };
                     }
+                    if let Some(rs) = reasoning_sampler.as_ref() {
+                        if let Some(ft) = rs.next_forced_token() {
+                            next_tok = ft as u32;
+                        }
+                    }
 
                     // 4. Roll back target state if any draft was rejected
                     if n_acc < k_eff {
@@ -1450,6 +1585,35 @@ mod macos {
                         self.state.restore_batch_snapshot(cb_rb, &self.batch, n_acc);
                         cb_rb.commit();
                         cb_rb.wait_until_completed();
+                    }
+
+                    // Lossless adaptive MTP draft width controller
+                    if opts.adaptive_mtp && draft_k == 2 {
+                        if k_eff == 2 {
+                            if n_acc == 0 {
+                                cur_k = 1;
+                                low_acc_streak = 0;
+                                full_acc_streak = 0;
+                            } else if n_acc == 1 {
+                                low_acc_streak += 1;
+                                if low_acc_streak >= 2 {
+                                    cur_k = 1;
+                                    low_acc_streak = 0;
+                                }
+                            } else {
+                                low_acc_streak = 0;
+                            }
+                        } else if k_eff == 1 {
+                            if n_acc == 1 {
+                                full_acc_streak += 1;
+                                if full_acc_streak >= 2 {
+                                    cur_k = 2;
+                                    full_acc_streak = 0;
+                                }
+                            } else {
+                                full_acc_streak = 0;
+                            }
+                        }
                     }
 
                     // Truncate token_history to exact committed prefix `[0 .. p + n_acc + 1]`
@@ -1471,6 +1635,10 @@ mod macos {
                     if generated.len() < opts.max_tokens {
                         generated.push(next_tok);
                         self.emit_token(next_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
+                        if let Some(rs) = reasoning_sampler.as_mut() {
+                            let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
+                            rs.accept(next_tok as i32, utf8_ok);
+                        }
                         last_tok = next_tok;
                     }
                 }
@@ -1496,6 +1664,7 @@ mod macos {
                 mtp_drafted,
                 mtp_accepted,
                 finish_reason,
+                reasoning_stop_reason: format_stop(&reasoning_sampler),
                 phys_footprint_gib: phys_footprint_gib(),
             })
         }

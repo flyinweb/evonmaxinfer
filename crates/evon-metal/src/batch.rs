@@ -236,7 +236,7 @@ mod macos {
                 hc_up_mix_q4_k_batch: p("kernel_evon_hc_up_mix_q4_k_batch")?,
                 output_hc_up_mix_q8_0_batch: p("kernel_evon_output_hc_up_mix_q8_0_batch")?,
                 mm_q4_k_f32: p("kernel_evon_mm_q4_k_f32_b4")?,
-                mm_q4_k_b1: p("kernel_evon_mm_q4_k_f32_b1")?,
+                mm_q4_k_b1: p("kernel_evon_mm_q4_k_nr2_b1")?,
                 mm_q4_k_nr2_b2: p("kernel_evon_mm_q4_k_nr2_b2")?,
                 mm_q4_k_nr2_b3: p("kernel_evon_mm_q4_k_nr2_b3")?,
                 mm_q4_k_mma_b8: p("kernel_evon_mm_q4_k_mma_b8")?,
@@ -245,7 +245,7 @@ mod macos {
                 mm_q8_0_b2: p("kernel_evon_mm_q8_0_f32_b2")?,
                 mm_q8_0_b3: p("kernel_evon_mm_q8_0_f32_b3")?,
                 mm_q5_k_f32: p("kernel_evon_mm_q5_k_f32_b4")?,
-                mm_q5_k_b1: p("kernel_evon_mm_q5_k_f32_b1")?,
+                mm_q5_k_b1: p("kernel_evon_mm_q5_k_nr2_b1")?,
                 mm_q5_k_nr2_b2: p("kernel_evon_mm_q5_k_nr2_b2")?,
                 mm_q5_k_nr2_b3: p("kernel_evon_mm_q5_k_nr2_b3")?,
                 mm_q5_k_mma_b8: p("kernel_evon_mm_q5_k_mma_b8")?,
@@ -470,7 +470,7 @@ mod macos {
         ) {
             let (chosen, gx, gy) = if std::ptr::eq(pso, &self.mm_q4_k_f32) {
                 match n_tok {
-                    1 => (&self.mm_q4_k_b1, u64::from(n.div_ceil(4)), 1u64),
+                    1 => (&self.mm_q4_k_b1, u64::from(n.div_ceil(8)), 1u64),
                     2 => (&self.mm_q4_k_nr2_b2, u64::from(n.div_ceil(8)), 1u64),
                     3 => (&self.mm_q4_k_nr2_b3, u64::from(n.div_ceil(8)), 1u64),
                     _ => (&self.mm_q4_k_mma_b8, u64::from(n.div_ceil(16)), 1u64),
@@ -2126,7 +2126,9 @@ mod macos {
             weights: &BufferRef,
             mtp: &MtpLayerOffsets,
             head: &ModelHeadOffsets,
+            token_ids: (&BufferRef, u64),
             h_in: (&BufferRef, u64),
+            argmax_out: (&BufferRef, u64),
             n_tok: usize,
             mtp_pos: u32,
             rope_sections: [i32; 4],
@@ -2163,7 +2165,7 @@ mod macos {
                     hc_mult: 4,
                     rms_eps,
                 },
-                (&mb.token_ids, 0),
+                token_ids,
                 (weights, head.token_embd_off),
                 (weights, mtp.nextn_enorm_off),
                 h_in,
@@ -2739,13 +2741,7 @@ mod macos {
                     (&self.logits, 0),
                 );
                 b1(enc, &self.logits);
-                bt.encode_argmax_batch(
-                    enc,
-                    1,
-                    n_vocab as u32,
-                    (&self.logits, 0),
-                    (&mb.argmax_out, 0),
-                );
+                bt.encode_argmax_batch(enc, 1, n_vocab as u32, (&self.logits, 0), argmax_out);
             }
         }
 
