@@ -34,6 +34,40 @@ fn check_iq_row(name: &str, src: &[u8], k: usize, block_bytes: usize) -> Result<
     Ok(nb)
 }
 
+/// Non-linear 4-bit quantization lookup table matching GGML `kvalues_iq4nl`.
+pub const KVALUES_IQ4_NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Dequantizes a single GGML `IQ4_NL` row (32 elements / 18 bytes per block).
+pub fn dequantize_iq4_nl_row(raw: &[u8], out: &mut [f32]) -> Result<(), CoreError> {
+    let k = out.len();
+    if k == 0 || !k.is_multiple_of(32) {
+        return Err(CoreError::InvalidShape(format!(
+            "IQ4_NL k={k} must be a nonzero multiple of 32"
+        )));
+    }
+    let nb = k / 32;
+    let need = nb * 18;
+    if raw.len() < need {
+        return Err(CoreError::InvalidShape(format!(
+            "IQ4_NL row bytes {} < required {need}",
+            raw.len()
+        )));
+    }
+    for ib in 0..nb {
+        let blk = &raw[ib * 18..(ib + 1) * 18];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..18];
+        let base = ib * 32;
+        for j in 0..16 {
+            out[base + j] = d * f32::from(KVALUES_IQ4_NL[usize::from(qs[j] & 0x0F)]);
+            out[base + 16 + j] = d * f32::from(KVALUES_IQ4_NL[usize::from(qs[j] >> 4)]);
+        }
+    }
+    Ok(())
+}
+
 /// Dequantizes a single GGML `IQ2_XXS` row (`k` elements, multiple of 256; 66 bytes/block).
 pub fn dequantize_iq2_xxs_row(src: &[u8], k: usize) -> Result<Vec<f32>, CoreError> {
     let nb = check_iq_row("IQ2_XXS", src, k, 66)?;

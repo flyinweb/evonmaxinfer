@@ -1,8 +1,10 @@
 //! Zero-copy GGUF v3 parser and bounded on-demand Engram/PLE cache.
 
+pub mod meta;
 pub mod parser;
 pub mod ple;
 
+pub use meta::Qwen4GgufMeta;
 pub use parser::{GgufFile, GgufMetadataValue, GgufTensorInfo};
 pub use ple::{
     qwen4_ple_ngram_hashes, qwen4_ple_ngram_hashes_multimodal, EngramPleCache, PleCacheStats,

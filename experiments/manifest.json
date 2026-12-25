@@ -66,6 +66,21 @@
     "stage2b2_5_spill_free_122d_tpg640_tps": 53.4,
     "stage2b2_chained_40l_moe_res_rel": 6.74e-5,
     "stage2b2_chained_40l_moe_logits_rel": 1.04e-5,
+    "stage2c1_full40_pos64_had_q4_0_ms": 21.823,
+    "stage2c1_full40_pos64_had_q4_0_tps": 45.82,
+    "stage2c1_full40_pos64_had_q4_0_gbs": 87.7,
+    "stage2c1_full40_ctx64k_had_q4_0_ms": 27.227,
+    "stage2c1_full40_ctx64k_had_q4_0_tps": 36.73,
+    "stage2c1_full40_ctx82k_had_q4_0_ms": 27.656,
+    "stage2c1_full40_ctx82k_had_q4_0_tps": 36.16,
+    "stage2c1_full40_ctx82k_state_mib": 572.2,
+    "stage2c1_full40_ctx82k_phys_gib": 0.575,
+    "stage2c1_tok_embd_iq4_nl_max_rel": 0.0,
+    "stage2c1_ple_blk1_max_rel": 2.28e-7,
+    "stage2c1_qsa_blk3_f16_max_rel": 5.81e-5,
+    "stage2c1_qsa_blk3_had_q4_0_max_rel": 1.45e-6,
+    "stage2c1_output_hc_max_rel": 6.15e-6,
+    "stage2c1_full40_5tok_f16_argmax_match_llama_server": true,
     "mtp_decode_tps_80k_t1": 75.75,
     "mtp_decode_tps_80k_t2_turn5": 82.47,
     "mtp_decode_tps_80k_t3_16k_out": 74.83,
@@ -117,6 +132,10 @@
     {
       "path": "experiments/data/wave10_stage2b_persistent_mega.json",
       "description": "Wave 10 Stage 2B-1 persistent single-dispatch device-barrier mega-kernel (0 encoder barriers, 2.14 us atomic_fetch_add grid barrier, 40L chained real-weight parity, +40L router & Q8_0 shexp)"
+    },
+    {
+      "path": "experiments/data/wave10_stage2c1_qwen4_full40.json",
+      "description": "Wave 10 Stage 2C-1 complete pure Rust+Metal 40-layer Qwen4-35B-A3B forward pass (IQ4_NL token_embd, blk.1 Engram PLE via shard-2 EngramPleCache, 10L QSA w/ IMRoPE + radix top-512 SelectionVector + Hadamard+Q4_0 KV, output_hc collapse), real-weight parity, llama-server greedy match, and 64K/82K sparse decode benchmark"
     },
     {
       "path": "experiments/data/wave10_stage2b_agx_isa_opt.json",

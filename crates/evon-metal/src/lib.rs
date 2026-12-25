@@ -9,6 +9,7 @@ use evon_core::CoreError;
 pub mod mega;
 pub mod moe;
 pub mod persistent;
+pub mod qwen4;
 
 /// Embedded Metal source for `HyperHadamard-256` rotation kernels.
 pub const SHADER_HYPER_HADAMARD: &str = include_str!("../shaders/hyper_hadamard_256.metal");
@@ -28,6 +29,9 @@ pub const SHADER_PERSISTENT_DECODE: &str = include_str!("../shaders/evon_persist
 /// Embedded Metal source for Stage 2B-2 zero-copy sparse MoE IQ kernels.
 pub const SHADER_MOE_IQ: &str = include_str!("../shaders/evon_moe_iq.metal");
 
+/// Embedded Metal source for Stage 2C-1 QSA attention, Engram PLE, `IQ4_NL` embedding, and `output_hc`.
+pub const SHADER_QSA_PLE: &str = include_str!("../shaders/evon_qsa_ple.metal");
+
 #[cfg(target_os = "macos")]
 pub use mega::{command_buffer_gpu_seconds, MegaPipelines, ZeroCopyMmapView};
 #[cfg(target_os = "macos")]
@@ -37,6 +41,12 @@ pub use moe::{
 };
 #[cfg(target_os = "macos")]
 pub use persistent::{PersistentDecodeArgs, PersistentLayerDesc, PersistentPipelines};
+#[cfg(target_os = "macos")]
+pub use qwen4::{
+    ModelHeadOffsets, OutputHcArgs, PleGateConvArgs, PleLayerOffsets, PleProjArgs, QsaAttnArgs,
+    QsaIdxScoreArgs, QsaLayerOffsets, QsaOutArgs, QsaPlePipelines, QsaPrepArgs, QsaProjArgs,
+    QsaSelArgs, Qwen4MetalState, TokEmbdArgs,
+};
 
 /// Errors returned by Metal initialization, shader compilation, or kernel dispatch.
 #[derive(Debug, thiserror::Error)]
@@ -69,8 +79,9 @@ mod macos_impl {
         mega::{MegaPipelines, ZeroCopyMmapView},
         moe::{build_persistent_moe_source, MoePipelines},
         persistent::{BarrierStressArgs, PersistentPipelines},
+        qwen4::QsaPlePipelines,
         MetalError, SHADER_DECODE_FUSE, SHADER_HYPER_HADAMARD, SHADER_MEGA_DECODE, SHADER_MOE_IQ,
-        SHADER_PERSISTENT_DECODE, SHADER_QSA_SELVEC,
+        SHADER_PERSISTENT_DECODE, SHADER_QSA_PLE, SHADER_QSA_SELVEC,
     };
 
     #[repr(C)]
@@ -138,6 +149,7 @@ mod macos_impl {
         mega: MegaPipelines,
         persistent: PersistentPipelines,
         moe: MoePipelines,
+        qsa_ple: QsaPlePipelines,
     }
 
     impl EvonMetalContext {
@@ -169,6 +181,9 @@ mod macos_impl {
             let lib_pmoe = device
                 .new_library_with_source(&pmoe_src, &opts)
                 .map_err(MetalError::Compile)?;
+            let lib_qsa_ple = device
+                .new_library_with_source(SHADER_QSA_PLE, &opts)
+                .map_err(MetalError::Compile)?;
 
             let make_pipe = |lib: &metal::Library, name: &str| -> Result<_, MetalError> {
                 let func = lib.get_function(name, None).map_err(MetalError::Compile)?;
@@ -180,6 +195,7 @@ mod macos_impl {
             let mega = MegaPipelines::from_library(&device, &lib_mega)?;
             let persistent = PersistentPipelines::from_library(&device, &lib_persistent)?;
             let moe = MoePipelines::from_libraries(&device, &lib_moe, &lib_pmoe)?;
+            let qsa_ple = QsaPlePipelines::from_library(&device, &lib_qsa_ple)?;
 
             Ok(Self {
                 device: device.clone(),
@@ -195,6 +211,7 @@ mod macos_impl {
                 mega,
                 persistent,
                 moe,
+                qsa_ple,
             })
         }
 
@@ -226,6 +243,12 @@ mod macos_impl {
         #[must_use]
         pub fn moe(&self) -> &MoePipelines {
             &self.moe
+        }
+
+        /// Returns the precompiled Stage 2C-1 QSA, Engram PLE, `IQ4_NL`, and `output_hc` pipelines.
+        #[must_use]
+        pub fn qsa_ple(&self) -> &QsaPlePipelines {
+            &self.qsa_ple
         }
 
         /// Runs the cross-core `evon_grid_barrier` coherence & latency stress test.
