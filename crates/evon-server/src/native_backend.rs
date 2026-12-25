@@ -210,6 +210,7 @@ impl NativeMetalBackend {
             top_p: req.top_p.unwrap_or(0.95),
             top_k: req.top_k.unwrap_or(20),
             presence_penalty: req.presence_penalty.unwrap_or(0.0),
+            mtp_draft_k: 2,
             seed: None,
         };
         (prompt, opts)
@@ -260,6 +261,8 @@ impl InferenceBackend for NativeMetalBackend {
             ttft_ms = out.ttft_ms,
             prefill_tok_s = out.prefill_tok_s,
             decode_tok_s = out.decode_tok_s,
+            mtp_drafted = out.mtp_drafted,
+            mtp_accepted = out.mtp_accepted,
             phys_gib = out.phys_footprint_gib,
             "native-metal generation completed"
         );

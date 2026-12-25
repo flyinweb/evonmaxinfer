@@ -33,19 +33,18 @@ fn main() {
     });
 
     fn current_phys_footprint_gib() -> f64 {
-        #[repr(C)]
-        struct RUsageInfoV4 {
-            data: [u64; 36],
-        }
-        extern "C" {
-            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RUsageInfoV4) -> i32;
-        }
-        // RUSAGE_INFO_V4 = 4; ri_phys_footprint is at byte offset 72 (field index 9: 16B uuid + 7*u64).
-        let mut info = RUsageInfoV4 { data: [0u64; 36] };
-        // SAFETY: `info` matches macOS `rusage_info_v4` (288 bytes) and PID is self.
-        let rc = unsafe { proc_pid_rusage(std::process::id() as i32, 4, &mut info) };
+        let mut usage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let pid = unsafe { libc::getpid() };
+        // SAFETY: `usage` is a valid zero-initialized `rusage_info_v4` matching `RUSAGE_INFO_V4`.
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                pid,
+                libc::RUSAGE_INFO_V4,
+                (&mut usage as *mut libc::rusage_info_v4).cast(),
+            )
+        };
         if rc == 0 {
-            (info.data[9] as f64) / (1024.0 * 1024.0 * 1024.0)
+            (usage.ri_phys_footprint as f64) / (1024.0 * 1024.0 * 1024.0)
         } else {
             0.0
         }

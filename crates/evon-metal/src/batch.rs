@@ -1,0 +1,2679 @@
+//! Stage 2C-3B: Unified multi-token batched forward (`1 <= n_tok <= 8`), batched prefill,
+//! snapshot rollback, and batched `blk.40` MTP draft execution.
+
+/// Maximum token batch width supported by `evon_batch.metal`.
+pub const BATCH_MAX: usize = 8;
+
+/// Maximum speculative-verify rollback snapshots retained per forward pass (`K <= 2`).
+pub const SNAP_MAX: usize = 2;
+
+/// Controls which batch positions compute `output_hc` + `lm_head` logits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchLogitsMode {
+    /// Skip `output_hc` and `lm_head` (intermediate prefill chunks).
+    None,
+    /// Compute logits only for token `n_tok - 1`, written to `logits_batch[0]`.
+    LastOnly,
+    /// Compute logits for every token `0..n_tok` (`n_tok <= 3`), written to `logits_batch[0..n_tok]`.
+    All,
+}
+
+#[cfg(target_os = "macos")]
+#[allow(missing_docs)]
+mod macos {
+    use std::mem;
+
+    use metal::{
+        Buffer, BufferRef, CommandBufferRef, ComputeCommandEncoderRef, ComputePipelineState,
+        DeviceRef, Library, MTLResourceOptions, MTLSize,
+    };
+
+    use crate::{
+        EvonMetalContext, MetalError, ModelHeadOffsets, MoeDownMergeArgs, MoeGateUpArgs,
+        MtpLayerOffsets, MtpMetalState, PersistentMoeLayerDesc, PleLayerOffsets, QsaAttnArgs,
+        QsaIdxScoreArgs, QsaLayerOffsets, QsaOutArgs, QsaPrepArgs, QsaSelArgs, Qwen4MetalState,
+    };
+
+    use super::{BatchLogitsMode, BATCH_MAX, SNAP_MAX};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbTokEmbdArgs {
+        pub n_tok: u32,
+        pub n_embd: u32,
+        pub hc_mult: u32,
+        pub fuse_hc_norm: u32,
+        pub rms_eps: f32,
+        pub _pad0: u32,
+        pub _pad1: u32,
+        pub _pad2: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbHcNormArgs {
+        pub n_tok: u32,
+        pub n_embd: u32,
+        pub hc_mult: u32,
+        pub save_h_out: u32,
+        pub skip_norm: u32,
+        pub rms_eps: f32,
+        pub _pad0: u32,
+        pub _pad1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbHcDownArgs {
+        pub n_tok: u32,
+        pub hc_dim: u32,
+        pub n_lo: u32,
+        pub hc_mult: u32,
+        pub has_inject: u32,
+        pub inv_hc: f32,
+        pub _pad0: u32,
+        pub _pad1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbHcUpArgs {
+        pub n_tok: u32,
+        pub n_embd: u32,
+        pub hc_mult: u32,
+        pub hc_lr: u32,
+        pub inv_hc: f32,
+        pub _pad0: u32,
+        pub _pad1: u32,
+        pub _pad2: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbMmArgs {
+        pub n_tok: u32,
+        pub k: u32,
+        pub n: u32,
+        pub _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbGdnConvArgs {
+        pub n_tok: u32,
+        pub conv_dim: u32,
+        pub qkvz_stride: u32,
+        pub n_snaps: u32,
+        pub snap_stride: u32,
+        pub layer_conv_off: u32,
+        pub _pad0: u32,
+        pub _pad1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbGdnSsmArgs {
+        pub n_tok: u32,
+        pub n_k_heads: u32,
+        pub n_v_heads: u32,
+        pub head_dim: u32,
+        pub n_snaps: u32,
+        pub snap_stride: u32,
+        pub layer_ssm_off: u32,
+        pub eps: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbGdnEvdnArgs {
+        pub n_tok: u32,
+        pub qkvz_stride: u32,
+        pub eps: f32,
+        pub _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbRouterShexpArgs {
+        pub n_tok: u32,
+        pub n_embd: u32,
+        pub n_expert: u32,
+        pub n_ff_shexp: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbRouteTop8Args {
+        pub n_tok: u32,
+        pub n_expert: u32,
+        pub top_k: u32,
+        pub _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbMtpEhArgs {
+        pub n_tok: u32,
+        pub n_embd: u32,
+        pub hc_mult: u32,
+        pub rms_eps: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbArgmaxArgs {
+        pub n_tok: u32,
+        pub n_vocab: u32,
+        pub _pad0: u32,
+        pub _pad1: u32,
+    }
+
+    /// Precompiled Stage 2C-3B multi-token batched Metal pipelines.
+    pub struct BatchPipelines {
+        pub token_embd_batch: ComputePipelineState,
+        pub hc_norm_batch: ComputePipelineState,
+        pub hc_post_norm_batch: ComputePipelineState,
+        pub hc_down_q8_0_b1: ComputePipelineState,
+        pub hc_down_q8_0_b2: ComputePipelineState,
+        pub hc_down_q8_0_b3: ComputePipelineState,
+        pub hc_down_q8_0_b8: ComputePipelineState,
+        pub hc_down_q4_k_batch: ComputePipelineState,
+        pub hc_up_mix_q4_k_batch: ComputePipelineState,
+        pub output_hc_up_mix_q8_0_batch: ComputePipelineState,
+        pub mm_q4_k_f32: ComputePipelineState,
+        pub mm_q4_k_b1: ComputePipelineState,
+        pub mm_q4_k_nr2_b2: ComputePipelineState,
+        pub mm_q4_k_nr2_b3: ComputePipelineState,
+        pub mm_q4_k_mma_b8: ComputePipelineState,
+        pub mm_q8_0_f32: ComputePipelineState,
+        pub mm_q8_0_b1: ComputePipelineState,
+        pub mm_q8_0_b2: ComputePipelineState,
+        pub mm_q8_0_b3: ComputePipelineState,
+        pub mm_q5_k_f32: ComputePipelineState,
+        pub mm_q5_k_b1: ComputePipelineState,
+        pub mm_q5_k_mma_b8: ComputePipelineState,
+        pub mm_bf16_f32: ComputePipelineState,
+        pub gdn_conv_batch: ComputePipelineState,
+        pub gdn_ssm_batch: ComputePipelineState,
+        pub gdn_evdn_batch: ComputePipelineState,
+        pub ffn_router_shexp_b1: ComputePipelineState,
+        pub ffn_router_shexp_b2: ComputePipelineState,
+        pub ffn_router_shexp_b3: ComputePipelineState,
+        pub ffn_router_shexp_b8: ComputePipelineState,
+        pub ffn_shexp_down_q8_0_b1: ComputePipelineState,
+        pub ffn_shexp_down_q8_0_b2: ComputePipelineState,
+        pub ffn_shexp_down_q8_0_b3: ComputePipelineState,
+        pub ffn_shexp_down_q8_0_b8: ComputePipelineState,
+        pub ffn_router_shexp_q4_k_batch: ComputePipelineState,
+        pub ffn_shexp_down_q4_k_batch: ComputePipelineState,
+        pub moe_route_top8_batch: ComputePipelineState,
+        pub mtp_eh_norm_batch: ComputePipelineState,
+        pub mtp_eh_proj_batch: ComputePipelineState,
+        pub argmax_f32_batch: ComputePipelineState,
+    }
+
+    impl BatchPipelines {
+        /// Builds all batched pipelines from the compiled `evon_batch.metal` library.
+        pub fn from_library(device: &DeviceRef, lib: &Library) -> Result<Self, MetalError> {
+            let p = |name: &str| -> Result<ComputePipelineState, MetalError> {
+                let func = lib.get_function(name, None).map_err(MetalError::Compile)?;
+                device
+                    .new_compute_pipeline_state_with_function(&func)
+                    .map_err(MetalError::Compile)
+            };
+            Ok(Self {
+                token_embd_batch: p("kernel_evon_token_embd_batch")?,
+                hc_norm_batch: p("kernel_evon_hc_norm_batch")?,
+                hc_post_norm_batch: p("kernel_evon_hc_post_norm_batch")?,
+                hc_down_q8_0_b1: p("kernel_evon_hc_down_q8_0_batch_b1")?,
+                hc_down_q8_0_b2: p("kernel_evon_hc_down_q8_0_batch_b2")?,
+                hc_down_q8_0_b3: p("kernel_evon_hc_down_q8_0_batch_b3")?,
+                hc_down_q8_0_b8: p("kernel_evon_hc_down_q8_0_batch_b8")?,
+                hc_down_q4_k_batch: p("kernel_evon_hc_down_q4_k_batch")?,
+                hc_up_mix_q4_k_batch: p("kernel_evon_hc_up_mix_q4_k_batch")?,
+                output_hc_up_mix_q8_0_batch: p("kernel_evon_output_hc_up_mix_q8_0_batch")?,
+                mm_q4_k_f32: p("kernel_evon_mm_q4_k_f32_b4")?,
+                mm_q4_k_b1: p("kernel_evon_mm_q4_k_f32_b1")?,
+                mm_q4_k_nr2_b2: p("kernel_evon_mm_q4_k_nr2_b2")?,
+                mm_q4_k_nr2_b3: p("kernel_evon_mm_q4_k_nr2_b3")?,
+                mm_q4_k_mma_b8: p("kernel_evon_mm_q4_k_mma_b8")?,
+                mm_q8_0_f32: p("kernel_evon_mm_q8_0_f32_b8")?,
+                mm_q8_0_b1: p("kernel_evon_mm_q8_0_f32_b1")?,
+                mm_q8_0_b2: p("kernel_evon_mm_q8_0_f32_b2")?,
+                mm_q8_0_b3: p("kernel_evon_mm_q8_0_f32_b3")?,
+                mm_q5_k_f32: p("kernel_evon_mm_q5_k_f32_b4")?,
+                mm_q5_k_b1: p("kernel_evon_mm_q5_k_f32_b1")?,
+                mm_q5_k_mma_b8: p("kernel_evon_mm_q5_k_mma_b8")?,
+                mm_bf16_f32: p("kernel_evon_mm_bf16_f32")?,
+                gdn_conv_batch: p("kernel_evon_gdn_conv_batch")?,
+                gdn_ssm_batch: p("kernel_evon_gdn_ssm_batch")?,
+                gdn_evdn_batch: p("kernel_evon_gdn_evdn_batch")?,
+                ffn_router_shexp_b1: p("kernel_evon_ffn_router_shexp_batch_b1")?,
+                ffn_router_shexp_b2: p("kernel_evon_ffn_router_shexp_batch_b2")?,
+                ffn_router_shexp_b3: p("kernel_evon_ffn_router_shexp_batch_b3")?,
+                ffn_router_shexp_b8: p("kernel_evon_ffn_router_shexp_batch_b8")?,
+                ffn_shexp_down_q8_0_b1: p("kernel_evon_ffn_shexp_down_q8_0_batch_b1")?,
+                ffn_shexp_down_q8_0_b2: p("kernel_evon_ffn_shexp_down_q8_0_batch_b2")?,
+                ffn_shexp_down_q8_0_b3: p("kernel_evon_ffn_shexp_down_q8_0_batch_b3")?,
+                ffn_shexp_down_q8_0_b8: p("kernel_evon_ffn_shexp_down_q8_0_batch_b8")?,
+                ffn_router_shexp_q4_k_batch: p("kernel_evon_ffn_router_shexp_q4_k_batch")?,
+                ffn_shexp_down_q4_k_batch: p("kernel_evon_ffn_shexp_down_q4_k_batch")?,
+                moe_route_top8_batch: p("kernel_evon_moe_route_top8_batch")?,
+                mtp_eh_norm_batch: p("kernel_evon_mtp_eh_norm_batch")?,
+                mtp_eh_proj_batch: p("kernel_evon_mtp_eh_proj_batch")?,
+                argmax_f32_batch: p("kernel_evon_argmax_f32_batch")?,
+            })
+        }
+
+        pub fn encode_argmax_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            n_tok: u32,
+            n_vocab: u32,
+            logits: (&BufferRef, u64),
+            argmax_out: (&BufferRef, u64),
+        ) {
+            let args = EvbArgmaxArgs {
+                n_tok,
+                n_vocab,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            enc.set_compute_pipeline_state(&self.argmax_f32_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbArgmaxArgs>() as u64,
+                (&args as *const EvbArgmaxArgs).cast(),
+            );
+            enc.set_buffer(1, Some(logits.0), logits.1);
+            enc.set_buffer(2, Some(argmax_out.0), argmax_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(1, u64::from(n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_token_embd_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            args: &EvbTokEmbdArgs,
+            token_ids: (&BufferRef, u64),
+            tok_embd: (&BufferRef, u64),
+            hc_norm_w: (&BufferRef, u64),
+            res_hc_out: (&BufferRef, u64),
+            xn_out: (&BufferRef, u64),
+        ) {
+            enc.set_compute_pipeline_state(&self.token_embd_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbTokEmbdArgs>() as u64,
+                (args as *const EvbTokEmbdArgs).cast(),
+            );
+            enc.set_buffer(1, Some(token_ids.0), token_ids.1);
+            enc.set_buffer(2, Some(tok_embd.0), tok_embd.1);
+            enc.set_buffer(3, Some(hc_norm_w.0), hc_norm_w.1);
+            enc.set_buffer(4, Some(res_hc_out.0), res_hc_out.1);
+            enc.set_buffer(5, Some(xn_out.0), xn_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(1, u64::from(args.n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_hc_norm_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            args: &EvbHcNormArgs,
+            res_hc: (&BufferRef, u64),
+            w_norm: (&BufferRef, u64),
+            xn_out: (&BufferRef, u64),
+        ) {
+            enc.set_compute_pipeline_state(&self.hc_norm_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbHcNormArgs>() as u64,
+                (args as *const EvbHcNormArgs).cast(),
+            );
+            enc.set_buffer(1, Some(res_hc.0), res_hc.1);
+            enc.set_buffer(2, Some(w_norm.0), w_norm.1);
+            enc.set_buffer(3, Some(xn_out.0), xn_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.hc_mult), u64::from(args.n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_hc_post_norm_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            args: &EvbHcNormArgs,
+            res_hc: (&BufferRef, u64),
+            blk_out: (&BufferRef, u64),
+            inj: (&BufferRef, u64),
+            w_norm: (&BufferRef, u64),
+            xn_out: (&BufferRef, u64),
+            h_out: (&BufferRef, u64),
+        ) {
+            enc.set_compute_pipeline_state(&self.hc_post_norm_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbHcNormArgs>() as u64,
+                (args as *const EvbHcNormArgs).cast(),
+            );
+            enc.set_buffer(1, Some(res_hc.0), res_hc.1);
+            enc.set_buffer(2, Some(blk_out.0), blk_out.1);
+            enc.set_buffer(3, Some(inj.0), inj.1);
+            enc.set_buffer(4, Some(w_norm.0), w_norm.1);
+            enc.set_buffer(5, Some(xn_out.0), xn_out.1);
+            enc.set_buffer(6, Some(h_out.0), h_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.hc_mult), u64::from(args.n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_hc_down_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            is_q4k: bool,
+            args: &EvbHcDownArgs,
+            w: (&BufferRef, u64),
+            xn: (&BufferRef, u64),
+            lo_out: (&BufferRef, u64),
+            inj_out: (&BufferRef, u64),
+        ) {
+            let pso = if is_q4k {
+                &self.hc_down_q4_k_batch
+            } else {
+                match args.n_tok {
+                    1 => &self.hc_down_q8_0_b1,
+                    2 => &self.hc_down_q8_0_b2,
+                    3 => &self.hc_down_q8_0_b3,
+                    _ => &self.hc_down_q8_0_b8,
+                }
+            };
+            let total_n = args.n_lo
+                + if args.has_inject != 0 {
+                    args.hc_mult
+                } else {
+                    0
+                };
+            enc.set_compute_pipeline_state(pso);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbHcDownArgs>() as u64,
+                (args as *const EvbHcDownArgs).cast(),
+            );
+            enc.set_buffer(1, Some(w.0), w.1);
+            enc.set_buffer(2, Some(xn.0), xn.1);
+            enc.set_buffer(3, Some(lo_out.0), lo_out.1);
+            enc.set_buffer(4, Some(inj_out.0), inj_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(total_n), 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_hc_up_mix_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            is_q8_0: bool,
+            args: &EvbHcUpArgs,
+            w_up: (&BufferRef, u64),
+            lo: (&BufferRef, u64),
+            xn: (&BufferRef, u64),
+            mixed_out: (&BufferRef, u64),
+        ) {
+            let pso = if is_q8_0 {
+                &self.output_hc_up_mix_q8_0_batch
+            } else {
+                &self.hc_up_mix_q4_k_batch
+            };
+            enc.set_compute_pipeline_state(pso);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbHcUpArgs>() as u64,
+                (args as *const EvbHcUpArgs).cast(),
+            );
+            enc.set_buffer(1, Some(w_up.0), w_up.1);
+            enc.set_buffer(2, Some(lo.0), lo.1);
+            enc.set_buffer(3, Some(xn.0), xn.1);
+            enc.set_buffer(4, Some(mixed_out.0), mixed_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.n_embd.div_ceil(4)), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_mm(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            pso: &ComputePipelineState,
+            is_q5k: bool,
+            n_tok: u32,
+            k: u32,
+            n: u32,
+            w: (&BufferRef, u64),
+            x: (&BufferRef, u64),
+            y: (&BufferRef, u64),
+        ) {
+            let (chosen, gx, gy) = if std::ptr::eq(pso, &self.mm_q4_k_f32) {
+                match n_tok {
+                    1 => (&self.mm_q4_k_b1, u64::from(n.div_ceil(4)), 1u64),
+                    2 => (&self.mm_q4_k_nr2_b2, u64::from(n.div_ceil(8)), 1u64),
+                    3 => (&self.mm_q4_k_nr2_b3, u64::from(n.div_ceil(8)), 1u64),
+                    _ => (&self.mm_q4_k_mma_b8, u64::from(n.div_ceil(16)), 1u64),
+                }
+            } else if std::ptr::eq(pso, &self.mm_q8_0_f32) {
+                let p = match n_tok {
+                    1 => &self.mm_q8_0_b1,
+                    2 => &self.mm_q8_0_b2,
+                    3 => &self.mm_q8_0_b3,
+                    _ => &self.mm_q8_0_f32,
+                };
+                (p, u64::from(n.div_ceil(4)), 1u64)
+            } else if is_q5k || std::ptr::eq(pso, &self.mm_q5_k_f32) {
+                if n_tok == 1 {
+                    (&self.mm_q5_k_b1, u64::from(n.div_ceil(4)), 1u64)
+                } else {
+                    (&self.mm_q5_k_mma_b8, u64::from(n.div_ceil(64)), 1u64)
+                }
+            } else {
+                (pso, u64::from(n.div_ceil(4)), 1u64)
+            };
+            let args = EvbMmArgs {
+                n_tok,
+                k,
+                n,
+                _pad: 0,
+            };
+            enc.set_compute_pipeline_state(chosen);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbMmArgs>() as u64,
+                (&args as *const EvbMmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(w.0), w.1);
+            enc.set_buffer(2, Some(x.0), x.1);
+            enc.set_buffer(3, Some(y.0), y.1);
+            enc.dispatch_thread_groups(MTLSize::new(gx, gy, 1), MTLSize::new(128, 1, 1));
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_gdn_conv_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            args: &EvbGdnConvArgs,
+            qkvz: (&BufferRef, u64),
+            conv_in: (&BufferRef, u64),
+            conv_out: (&BufferRef, u64),
+            conv_w: (&BufferRef, u64),
+            qkv_conv_out: (&BufferRef, u64),
+            conv_snap: (&BufferRef, u64),
+        ) {
+            enc.set_compute_pipeline_state(&self.gdn_conv_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbGdnConvArgs>() as u64,
+                (args as *const EvbGdnConvArgs).cast(),
+            );
+            enc.set_buffer(1, Some(qkvz.0), qkvz.1);
+            enc.set_buffer(2, Some(conv_in.0), conv_in.1);
+            enc.set_buffer(3, Some(conv_out.0), conv_out.1);
+            enc.set_buffer(4, Some(conv_w.0), conv_w.1);
+            enc.set_buffer(5, Some(qkv_conv_out.0), qkv_conv_out.1);
+            enc.set_buffer(6, Some(conv_snap.0), conv_snap.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.conv_dim.div_ceil(128)), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_gdn_ssm_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            args: &EvbGdnSsmArgs,
+            qkv_conv: (&BufferRef, u64),
+            ba: (&BufferRef, u64),
+            ssm_dt: (&BufferRef, u64),
+            ssm_a: (&BufferRef, u64),
+            state: (&BufferRef, u64),
+            y_raw_out: (&BufferRef, u64),
+            y_sq_part_out: (&BufferRef, u64),
+            ssm_snap: (&BufferRef, u64),
+        ) {
+            enc.set_compute_pipeline_state(&self.gdn_ssm_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbGdnSsmArgs>() as u64,
+                (args as *const EvbGdnSsmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(qkv_conv.0), qkv_conv.1);
+            enc.set_buffer(2, Some(ba.0), ba.1);
+            enc.set_buffer(3, Some(ssm_dt.0), ssm_dt.1);
+            enc.set_buffer(4, Some(ssm_a.0), ssm_a.1);
+            enc.set_buffer(5, Some(state.0), state.1);
+            enc.set_buffer(6, Some(y_raw_out.0), y_raw_out.1);
+            enc.set_buffer(7, Some(y_sq_part_out.0), y_sq_part_out.1);
+            enc.set_buffer(8, Some(ssm_snap.0), ssm_snap.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.n_v_heads * 4), 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_gdn_evdn_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            args: &EvbGdnEvdnArgs,
+            y_raw: (&BufferRef, u64),
+            y_sq_part: (&BufferRef, u64),
+            qkvz: (&BufferRef, u64),
+            ssm_norm: (&BufferRef, u64),
+            gdn_out: (&BufferRef, u64),
+        ) {
+            enc.set_compute_pipeline_state(&self.gdn_evdn_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbGdnEvdnArgs>() as u64,
+                (args as *const EvbGdnEvdnArgs).cast(),
+            );
+            enc.set_buffer(1, Some(y_raw.0), y_raw.1);
+            enc.set_buffer(2, Some(y_sq_part.0), y_sq_part.1);
+            enc.set_buffer(3, Some(qkvz.0), qkvz.1);
+            enc.set_buffer(4, Some(ssm_norm.0), ssm_norm.1);
+            enc.set_buffer(5, Some(gdn_out.0), gdn_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(32, u64::from(args.n_tok), 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_ffn_router_shexp_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            is_q4k: bool,
+            args: &EvbRouterShexpArgs,
+            w_router: (&BufferRef, u64),
+            w_shexp_gate: (&BufferRef, u64),
+            wg_shexp: (&BufferRef, u64),
+            wu_shexp: (&BufferRef, u64),
+            x_mixed: (&BufferRef, u64),
+            router_logits: (&BufferRef, u64),
+            shexp_gate_out: (&BufferRef, u64),
+            shexp_mid_out: (&BufferRef, u64),
+        ) {
+            let pso = if is_q4k {
+                &self.ffn_router_shexp_q4_k_batch
+            } else {
+                match args.n_tok {
+                    1 => &self.ffn_router_shexp_b1,
+                    2 => &self.ffn_router_shexp_b2,
+                    3 => &self.ffn_router_shexp_b3,
+                    _ => &self.ffn_router_shexp_b8,
+                }
+            };
+            let total_sgs = args.n_expert + args.n_ff_shexp;
+            enc.set_compute_pipeline_state(pso);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbRouterShexpArgs>() as u64,
+                (args as *const EvbRouterShexpArgs).cast(),
+            );
+            enc.set_buffer(1, Some(w_router.0), w_router.1);
+            enc.set_buffer(2, Some(w_shexp_gate.0), w_shexp_gate.1);
+            enc.set_buffer(3, Some(wg_shexp.0), wg_shexp.1);
+            enc.set_buffer(4, Some(wu_shexp.0), wu_shexp.1);
+            enc.set_buffer(5, Some(x_mixed.0), x_mixed.1);
+            enc.set_buffer(6, Some(router_logits.0), router_logits.1);
+            enc.set_buffer(7, Some(shexp_gate_out.0), shexp_gate_out.1);
+            enc.set_buffer(8, Some(shexp_mid_out.0), shexp_mid_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(total_sgs.div_ceil(4)), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_ffn_shexp_down_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            is_q4k: bool,
+            args: &EvbRouterShexpArgs,
+            wd_shexp: (&BufferRef, u64),
+            shexp_mid: (&BufferRef, u64),
+            shexp_gate: (&BufferRef, u64),
+            blk_out: (&BufferRef, u64),
+        ) {
+            let pso = if is_q4k {
+                &self.ffn_shexp_down_q4_k_batch
+            } else {
+                match args.n_tok {
+                    1 => &self.ffn_shexp_down_q8_0_b1,
+                    2 => &self.ffn_shexp_down_q8_0_b2,
+                    3 => &self.ffn_shexp_down_q8_0_b3,
+                    _ => &self.ffn_shexp_down_q8_0_b8,
+                }
+            };
+            enc.set_compute_pipeline_state(pso);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbRouterShexpArgs>() as u64,
+                (args as *const EvbRouterShexpArgs).cast(),
+            );
+            enc.set_buffer(1, Some(wd_shexp.0), wd_shexp.1);
+            enc.set_buffer(2, Some(shexp_mid.0), shexp_mid.1);
+            enc.set_buffer(3, Some(shexp_gate.0), shexp_gate.1);
+            enc.set_buffer(4, Some(blk_out.0), blk_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.n_embd.div_ceil(4)), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+
+        pub fn encode_moe_route_top8_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            args: &EvbRouteTop8Args,
+            logits: (&BufferRef, u64),
+            exp_ids_out: (&BufferRef, u64),
+            exp_w_out: (&BufferRef, u64),
+        ) {
+            enc.set_compute_pipeline_state(&self.moe_route_top8_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbRouteTop8Args>() as u64,
+                (args as *const EvbRouteTop8Args).cast(),
+            );
+            enc.set_buffer(1, Some(logits.0), logits.1);
+            enc.set_buffer(2, Some(exp_ids_out.0), exp_ids_out.1);
+            enc.set_buffer(3, Some(exp_w_out.0), exp_w_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(1, u64::from(args.n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_mtp_eh_norm_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            args: &EvbMtpEhArgs,
+            token_ids: (&BufferRef, u64),
+            tok_embd: (&BufferRef, u64),
+            w_enorm: (&BufferRef, u64),
+            h_in: (&BufferRef, u64),
+            w_hnorm: (&BufferRef, u64),
+            eh_buf: (&BufferRef, u64),
+        ) {
+            enc.set_compute_pipeline_state(&self.mtp_eh_norm_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbMtpEhArgs>() as u64,
+                (args as *const EvbMtpEhArgs).cast(),
+            );
+            enc.set_buffer(1, Some(token_ids.0), token_ids.1);
+            enc.set_buffer(2, Some(tok_embd.0), tok_embd.1);
+            enc.set_buffer(3, Some(w_enorm.0), w_enorm.1);
+            enc.set_buffer(4, Some(h_in.0), h_in.1);
+            enc.set_buffer(5, Some(w_hnorm.0), w_hnorm.1);
+            enc.set_buffer(6, Some(eh_buf.0), eh_buf.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(2, u64::from(args.n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+
+        pub fn encode_mtp_eh_proj_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            args: &EvbMtpEhArgs,
+            w_eh: (&BufferRef, u64),
+            eh_buf: (&BufferRef, u64),
+            res_hc_out: (&BufferRef, u64),
+        ) {
+            enc.set_compute_pipeline_state(&self.mtp_eh_proj_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbMtpEhArgs>() as u64,
+                (args as *const EvbMtpEhArgs).cast(),
+            );
+            enc.set_buffer(1, Some(w_eh.0), w_eh.1);
+            enc.set_buffer(2, Some(eh_buf.0), eh_buf.1);
+            enc.set_buffer(3, Some(res_hc_out.0), res_hc_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.n_embd.div_ceil(4)), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+    }
+
+    fn zero_shared(device: &DeviceRef, bytes: u64) -> Buffer {
+        let len = bytes.max(16);
+        let b = device.new_buffer(len, MTLResourceOptions::StorageModeShared);
+        // SAFETY: freshly allocated shared buffer of length `len`.
+        unsafe { std::ptr::write_bytes(b.contents().cast::<u8>(), 0, len as usize) };
+        b
+    }
+
+    /// Reusable unified-memory scratch and rollback snapshots for target 40L batched execution.
+    pub struct Qwen4BatchScratch {
+        pub token_ids: Buffer,
+        pub ple_emb: Buffer,
+        pub res_hc: Buffer,
+        pub xn: Buffer,
+        pub lo: Buffer,
+        pub inj: Buffer,
+        pub mixed: Buffer,
+        pub qkvz: Buffer,
+        pub ba: Buffer,
+        pub qkv_conv: Buffer,
+        pub gdn_out: Buffer,
+        pub y_sq_part: Buffer,
+        pub blk_out: Buffer,
+        pub shexp_mid: Buffer,
+        pub shexp_gate: Buffer,
+        pub router_logits: Buffer,
+        pub moe_mid: Buffer,
+        pub exp_ids: Buffer,
+        pub exp_w: Buffer,
+        // QSA per-token temporaries
+        pub q_full: Buffer,
+        pub k: Buffer,
+        pub v: Buffer,
+        pub idx_q_raw: Buffer,
+        pub idx_k_raw: Buffer,
+        pub q: Buffer,
+        pub gate: Buffer,
+        pub idx_q: Buffer,
+        pub attn_gated: Buffer,
+        pub part_o: Buffer,
+        pub part_ml: Buffer,
+        pub idx_scores: Buffer,
+        pub sel_idxs: Buffer,
+        pub sel_state: Buffer,
+        // Output ring: slots 0..8 = current batch h_out, slot 8 = saved h_prev
+        pub h_out_ring: Buffer,
+        pub logits_batch: Buffer,
+        pub argmax_out: Buffer,
+        // Rollback snapshots (SNAP_MAX = 2)
+        pub ssm_snap: Buffer,
+        pub conv_snap: Buffer,
+        pub ple_conv_snap: Buffer,
+        pub idx_k_ring_snap: Buffer,
+        pub n_gdn: usize,
+        pub n_qsa: usize,
+        pub n_pools_max: usize,
+        pub n_vocab: usize,
+    }
+
+    impl Qwen4BatchScratch {
+        /// Allocates target 40L batch scratch + 2-slot rollback snapshots (`~138 MiB` fixed).
+        pub fn new(
+            device: &DeviceRef,
+            n_gdn: usize,
+            n_qsa: usize,
+            max_ctx: usize,
+            n_vocab: usize,
+        ) -> Self {
+            let b = BATCH_MAX as u64;
+            let n_pools_max = (max_ctx / 4).max(1);
+            Self {
+                token_ids: zero_shared(device, b * 4),
+                ple_emb: zero_shared(device, b * 2048 * 4),
+                res_hc: zero_shared(device, b * 8192 * 4),
+                xn: zero_shared(device, b * 8192 * 4),
+                lo: zero_shared(device, b * 256 * 4),
+                inj: zero_shared(device, b * 4 * 4),
+                mixed: zero_shared(device, b * 2048 * 4),
+                qkvz: zero_shared(device, b * 12_288 * 4),
+                ba: zero_shared(device, b * 64 * 4),
+                qkv_conv: zero_shared(device, b * 8192 * 4),
+                gdn_out: zero_shared(device, b * 4096 * 4),
+                y_sq_part: zero_shared(device, b * 128 * 4),
+                blk_out: zero_shared(device, b * 2048 * 4),
+                shexp_mid: zero_shared(device, b * 512 * 4),
+                shexp_gate: zero_shared(device, b * 4),
+                router_logits: zero_shared(device, b * 256 * 4),
+                moe_mid: zero_shared(device, b * 8 * 512 * 4),
+                exp_ids: zero_shared(device, b * 16 * 4),
+                exp_w: zero_shared(device, b * 16 * 4),
+                q_full: zero_shared(device, b * 8192 * 4),
+                k: zero_shared(device, b * 512 * 4),
+                v: zero_shared(device, b * 512 * 4),
+                idx_q_raw: zero_shared(device, b * 512 * 4),
+                idx_k_raw: zero_shared(device, b * 128 * 4),
+                q: zero_shared(device, b * 4096 * 4),
+                gate: zero_shared(device, b * 4096 * 4),
+                idx_q: zero_shared(device, b * 512 * 4),
+                attn_gated: zero_shared(device, b * 4096 * 4),
+                part_o: zero_shared(device, b * 32_768 * 4),
+                part_ml: zero_shared(device, b * 512 * 4),
+                idx_scores: zero_shared(device, b * (n_pools_max as u64) * 4),
+                sel_idxs: zero_shared(device, b * 2080 * 4),
+                sel_state: zero_shared(device, b * 256 * 4),
+                h_out_ring: zero_shared(device, ((BATCH_MAX + 1) as u64) * 8192 * 4),
+                logits_batch: zero_shared(device, 3 * (n_vocab as u64) * 4),
+                argmax_out: zero_shared(device, (BATCH_MAX as u64) * 4),
+                ssm_snap: zero_shared(device, (SNAP_MAX * n_gdn * 32 * 16_384 * 4) as u64),
+                conv_snap: zero_shared(device, (SNAP_MAX * n_gdn * 3 * 8192 * 4) as u64),
+                ple_conv_snap: zero_shared(device, (SNAP_MAX * 9 * 8192 * 4) as u64),
+                idx_k_ring_snap: zero_shared(device, (SNAP_MAX * n_qsa * 4 * 128 * 4) as u64),
+                n_gdn,
+                n_qsa,
+                n_pools_max,
+                n_vocab,
+            }
+        }
+
+        /// Total allocated bytes across all batch scratch and snapshot buffers.
+        #[must_use]
+        pub fn total_bytes(&self) -> u64 {
+            self.token_ids.length()
+                + self.ple_emb.length()
+                + self.res_hc.length()
+                + self.xn.length()
+                + self.lo.length()
+                + self.inj.length()
+                + self.mixed.length()
+                + self.qkvz.length()
+                + self.ba.length()
+                + self.qkv_conv.length()
+                + self.gdn_out.length()
+                + self.y_sq_part.length()
+                + self.blk_out.length()
+                + self.shexp_mid.length()
+                + self.shexp_gate.length()
+                + self.router_logits.length()
+                + self.moe_mid.length()
+                + self.exp_ids.length()
+                + self.exp_w.length()
+                + self.q_full.length()
+                + self.k.length()
+                + self.v.length()
+                + self.idx_q_raw.length()
+                + self.idx_k_raw.length()
+                + self.q.length()
+                + self.gate.length()
+                + self.idx_q.length()
+                + self.attn_gated.length()
+                + self.part_o.length()
+                + self.part_ml.length()
+                + self.idx_scores.length()
+                + self.sel_idxs.length()
+                + self.sel_state.length()
+                + self.h_out_ring.length()
+                + self.logits_batch.length()
+                + self.ssm_snap.length()
+                + self.conv_snap.length()
+                + self.ple_conv_snap.length()
+                + self.idx_k_ring_snap.length()
+        }
+
+        /// Writes `tokens` (`1..=BATCH_MAX`) into the shared input token buffer.
+        pub fn write_token_ids(&self, tokens: &[u32]) {
+            assert!(!tokens.is_empty() && tokens.len() <= BATCH_MAX);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    tokens.as_ptr(),
+                    self.token_ids.contents().cast::<u32>(),
+                    tokens.len(),
+                );
+            }
+        }
+
+        /// Writes gathered PLE embedding row (`2048` floats) for batch slot `b`.
+        pub fn write_ple_emb(&self, b: usize, emb: &[f32]) {
+            assert!(b < BATCH_MAX && emb.len() == 2048);
+            unsafe {
+                let dst = self.ple_emb.contents().cast::<f32>().add(b * 2048);
+                std::ptr::copy_nonoverlapping(emb.as_ptr(), dst, 2048);
+            }
+        }
+
+        /// Reads logits slot `slot` (`0..3`) of length `n_vocab`.
+        #[must_use]
+        pub fn read_logits_slot(&self, slot: usize) -> Vec<f32> {
+            assert!(slot < 3);
+            unsafe {
+                let ptr = self
+                    .logits_batch
+                    .contents()
+                    .cast::<f32>()
+                    .add(slot * self.n_vocab);
+                std::slice::from_raw_parts(ptr, self.n_vocab).to_vec()
+            }
+        }
+
+        /// Reads GPU-computed argmax token ID for batch slot `slot` (`0..3`).
+        #[must_use]
+        pub fn read_argmax_slot(&self, slot: usize) -> u32 {
+            assert!(slot < 3);
+            unsafe { *self.argmax_out.contents().cast::<u32>().add(slot) }
+        }
+
+        /// Reads saved `h_out` (`8192` floats) for batch slot `slot` (`0..=BATCH_MAX`).
+        #[must_use]
+        pub fn read_h_out_slot(&self, slot: usize) -> Vec<f32> {
+            assert!(slot <= BATCH_MAX);
+            unsafe {
+                let ptr = self.h_out_ring.contents().cast::<f32>().add(slot * 8192);
+                std::slice::from_raw_parts(ptr, 8192).to_vec()
+            }
+        }
+    }
+
+    /// Reusable unified-memory scratch and ring snapshot for batched `blk.40` MTP execution.
+    pub struct MtpBatchScratch {
+        pub token_ids: Buffer,
+        pub eh_buf: Buffer,
+        pub res_hc: Buffer,
+        pub xn: Buffer,
+        pub lo: Buffer,
+        pub inj: Buffer,
+        pub mixed: Buffer,
+        pub blk_out: Buffer,
+        pub shexp_mid: Buffer,
+        pub shexp_gate: Buffer,
+        pub router_logits: Buffer,
+        pub moe_mid: Buffer,
+        pub exp_ids: Buffer,
+        pub exp_w: Buffer,
+        pub q_full: Buffer,
+        pub k: Buffer,
+        pub v: Buffer,
+        pub idx_q_raw: Buffer,
+        pub idx_k_raw: Buffer,
+        pub q: Buffer,
+        pub gate: Buffer,
+        pub idx_q: Buffer,
+        pub attn_gated: Buffer,
+        pub part_o: Buffer,
+        pub part_ml: Buffer,
+        pub idx_scores: Buffer,
+        pub sel_idxs: Buffer,
+        pub sel_state: Buffer,
+        pub h_in_batch: Buffer,
+        pub h_out_batch: Buffer,
+        pub argmax_out: Buffer,
+        pub idx_k_ring_snap: Buffer,
+        pub n_pools_max: usize,
+    }
+
+    impl MtpBatchScratch {
+        /// Allocates batched `blk.40` MTP scratch buffers (`< 20 MiB` at 82K).
+        pub fn new(device: &DeviceRef, max_ctx: usize) -> Self {
+            let b = BATCH_MAX as u64;
+            let n_pools_max = (max_ctx / 4).max(1);
+            Self {
+                token_ids: zero_shared(device, b * 4),
+                eh_buf: zero_shared(device, b * 10_240 * 4),
+                res_hc: zero_shared(device, b * 8192 * 4),
+                xn: zero_shared(device, b * 8192 * 4),
+                lo: zero_shared(device, b * 256 * 4),
+                inj: zero_shared(device, b * 4 * 4),
+                mixed: zero_shared(device, b * 2048 * 4),
+                blk_out: zero_shared(device, b * 2048 * 4),
+                shexp_mid: zero_shared(device, b * 512 * 4),
+                shexp_gate: zero_shared(device, b * 4),
+                router_logits: zero_shared(device, b * 256 * 4),
+                moe_mid: zero_shared(device, b * 8 * 512 * 4),
+                exp_ids: zero_shared(device, b * 16 * 4),
+                exp_w: zero_shared(device, b * 16 * 4),
+                q_full: zero_shared(device, b * 8192 * 4),
+                k: zero_shared(device, b * 512 * 4),
+                v: zero_shared(device, b * 512 * 4),
+                idx_q_raw: zero_shared(device, b * 512 * 4),
+                idx_k_raw: zero_shared(device, b * 128 * 4),
+                q: zero_shared(device, b * 4096 * 4),
+                gate: zero_shared(device, b * 4096 * 4),
+                idx_q: zero_shared(device, b * 512 * 4),
+                attn_gated: zero_shared(device, b * 4096 * 4),
+                part_o: zero_shared(device, b * 32_768 * 4),
+                part_ml: zero_shared(device, b * 512 * 4),
+                idx_scores: zero_shared(device, b * (n_pools_max as u64) * 4),
+                sel_idxs: zero_shared(device, b * 2080 * 4),
+                sel_state: zero_shared(device, b * 256 * 4),
+                h_in_batch: zero_shared(device, b * 8192 * 4),
+                h_out_batch: zero_shared(device, b * 8192 * 4),
+                argmax_out: zero_shared(device, 4 * 4),
+                idx_k_ring_snap: zero_shared(device, (SNAP_MAX * 4 * 128 * 4) as u64),
+                n_pools_max,
+            }
+        }
+
+        /// Total allocated bytes across MTP batch scratch buffers.
+        #[must_use]
+        pub fn total_bytes(&self) -> u64 {
+            self.token_ids.length()
+                + self.eh_buf.length()
+                + self.res_hc.length()
+                + self.xn.length()
+                + self.lo.length()
+                + self.inj.length()
+                + self.mixed.length()
+                + self.blk_out.length()
+                + self.shexp_mid.length()
+                + self.shexp_gate.length()
+                + self.router_logits.length()
+                + self.moe_mid.length()
+                + self.exp_ids.length()
+                + self.exp_w.length()
+                + self.q_full.length()
+                + self.k.length()
+                + self.v.length()
+                + self.idx_q_raw.length()
+                + self.idx_k_raw.length()
+                + self.q.length()
+                + self.gate.length()
+                + self.idx_q.length()
+                + self.attn_gated.length()
+                + self.part_o.length()
+                + self.part_ml.length()
+                + self.idx_scores.length()
+                + self.sel_idxs.length()
+                + self.sel_state.length()
+                + self.h_in_batch.length()
+                + self.h_out_batch.length()
+                + self.idx_k_ring_snap.length()
+        }
+
+        /// Reads GPU-computed argmax token ID for MTP slot `slot`.
+        #[must_use]
+        pub fn read_argmax_slot(&self, slot: usize) -> u32 {
+            assert!(slot < 4);
+            unsafe { *self.argmax_out.contents().cast::<u32>().add(slot) }
+        }
+
+        /// Writes `tokens` (`1..=BATCH_MAX`) into the MTP input token buffer.
+        pub fn write_token_ids(&self, tokens: &[u32]) {
+            assert!(!tokens.is_empty() && tokens.len() <= BATCH_MAX);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    tokens.as_ptr(),
+                    self.token_ids.contents().cast::<u32>(),
+                    tokens.len(),
+                );
+            }
+        }
+    }
+
+    impl Qwen4MetalState {
+        /// Encodes a batched 40-layer Qwen4-35B-A3B forward pass (`1 <= n_tok <= 8`) on a
+        /// concurrent encoder with explicit resource barriers.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_full_40l_forward_batch(
+            &mut self,
+            ctx: &EvonMetalContext,
+            enc: &ComputeCommandEncoderRef,
+            batch: &Qwen4BatchScratch,
+            weights: &BufferRef,
+            layer_descs: &[PersistentMoeLayerDesc],
+            qsa_layers: &[QsaLayerOffsets],
+            ple: Option<&PleLayerOffsets>,
+            head: &ModelHeadOffsets,
+            n_tok: usize,
+            seq_pos: u32,
+            rope_sections: [i32; 4],
+            rope_freq_base: f32,
+            top_k_budget: u32,
+            kpool: u32,
+            n_expert: u32,
+            top_k_exp: u32,
+            rms_eps: f32,
+            n_snaps: usize,
+            logits_mode: BatchLogitsMode,
+        ) {
+            assert!((1..=BATCH_MAX).contains(&n_tok));
+            assert!(n_snaps <= SNAP_MAX && n_snaps <= n_tok);
+            if logits_mode == BatchLogitsMode::All {
+                assert!(n_tok <= 3);
+            }
+            let bt = ctx.batch();
+            let qsa_ple = ctx.qsa_ple();
+            let moe = ctx.moe();
+            let nt = n_tok as u32;
+            let (conv_in, conv_out) = if !self.conv_flip {
+                (&self.conv_a, &self.conv_b)
+            } else {
+                (&self.conv_b, &self.conv_a)
+            };
+
+            let b1 = |e: &ComputeCommandEncoderRef, x: &BufferRef| {
+                e.memory_barrier_with_resources(&[x]);
+            };
+            let b2 = |e: &ComputeCommandEncoderRef, x: &BufferRef, y: &BufferRef| {
+                e.memory_barrier_with_resources(&[x, y]);
+            };
+
+            // 0. Batched IQ4_NL embedding + 4-stream HC init + fused blk.0 norm
+            bt.encode_token_embd_batch(
+                enc,
+                &EvbTokEmbdArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    fuse_hc_norm: 1,
+                    rms_eps,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                },
+                (&batch.token_ids, 0),
+                (weights, head.token_embd_off),
+                (weights, layer_descs[0].hc_attn_norm_off),
+                (&batch.res_hc, 0),
+                (&batch.xn, 0),
+            );
+            b2(enc, &batch.res_hc, &batch.xn);
+
+            let kv_layer_bytes = 2u64 * (self.max_ctx as u64) * self.kv_elem_bytes;
+            let ring_layer_bytes = (4 * 128 * 4) as u64;
+            let ring_snap_stride = (batch.n_qsa as u64) * ring_layer_bytes;
+            let pooled_layer_bytes = (batch.n_pools_max * 128 * 2) as u64;
+            let conv_snap_stride = (batch.n_gdn * 3 * 8192) as u32;
+            let ssm_snap_stride = (batch.n_gdn * 32 * 16_384) as u32;
+            let ple_conv_floats = 9 * 8192;
+
+            for (il, desc) in layer_descs.iter().enumerate() {
+                let is_ple = ple.is_some_and(|p| p.layer_idx == il);
+                if il > 0 {
+                    if is_ple {
+                        bt.encode_hc_post_norm_batch(
+                            enc,
+                            &EvbHcNormArgs {
+                                n_tok: nt,
+                                n_embd: 2048,
+                                hc_mult: 4,
+                                save_h_out: 0,
+                                skip_norm: 0,
+                                rms_eps,
+                                _pad0: 0,
+                                _pad1: 0,
+                            },
+                            (&batch.res_hc, 0),
+                            (&batch.blk_out, 0),
+                            (&batch.inj, 0),
+                            (weights, desc.hc_attn_norm_off),
+                            (&batch.xn, 0),
+                            (&batch.res_hc, 0),
+                        );
+                        b2(enc, &batch.res_hc, &batch.xn);
+
+                        let p = ple.unwrap();
+                        for b in 0..n_tok {
+                            let boff = (b * 8192 * 4) as u64;
+                            let poff = (b * 2048 * 4) as u64;
+                            qsa_ple.encode_copy_f32(
+                                enc,
+                                (&batch.res_hc, boff),
+                                (&self.scratch, 0),
+                                8192,
+                            );
+                            qsa_ple.encode_copy_f32(
+                                enc,
+                                (&batch.ple_emb, poff),
+                                (&self.ple_emb_buf, 0),
+                                2048,
+                            );
+                            b2(enc, &self.scratch, &self.ple_emb_buf);
+                            qsa_ple.encode_ple_proj(
+                                enc,
+                                &crate::PleProjArgs {
+                                    n_embd: 2048,
+                                    hc_mult: 4,
+                                    _pad0: 0,
+                                    _pad1: 0,
+                                },
+                                (weights, p.key_off),
+                                (weights, p.value_off),
+                                (&self.ple_emb_buf, 0),
+                                (&self.ple_key_buf, 0),
+                                (&self.ple_val_buf, 0),
+                            );
+                            b2(enc, &self.ple_key_buf, &self.ple_val_buf);
+                            qsa_ple.encode_ple_gate_conv(
+                                enc,
+                                &crate::PleGateConvArgs {
+                                    n_embd: 2048,
+                                    hc_mult: 4,
+                                    conv_kernel: 4,
+                                    ngram_size: 3,
+                                    fuse_hc_norm: 1,
+                                    rms_eps,
+                                    _pad0: 0,
+                                    _pad1: 0,
+                                },
+                                (&self.ple_key_buf, 0),
+                                (&self.ple_val_buf, 0),
+                                (weights, p.norm_key_off),
+                                (weights, p.norm_query_off),
+                                (weights, p.norm_conv_off),
+                                (weights, p.conv1d_off),
+                                (weights, desc.hc_attn_norm_off),
+                                (&self.ple_conv_state, 0),
+                                (&self.scratch, 0),
+                            );
+                            b2(enc, &self.scratch, &self.ple_conv_state);
+                            qsa_ple.encode_copy_f32(
+                                enc,
+                                (&self.scratch, 0),
+                                (&batch.res_hc, boff),
+                                8192,
+                            );
+                            qsa_ple.encode_copy_f32(
+                                enc,
+                                (&self.scratch, 8192 * 4),
+                                (&batch.xn, boff),
+                                8192,
+                            );
+                            if b < n_snaps {
+                                qsa_ple.encode_copy_f32(
+                                    enc,
+                                    (&self.ple_conv_state, 0),
+                                    (&batch.ple_conv_snap, (b * ple_conv_floats * 4) as u64),
+                                    ple_conv_floats as u32,
+                                );
+                            }
+                            enc.memory_barrier_with_resources(&[
+                                &batch.res_hc,
+                                &batch.xn,
+                                &batch.ple_conv_snap,
+                            ]);
+                        }
+                    } else {
+                        bt.encode_hc_post_norm_batch(
+                            enc,
+                            &EvbHcNormArgs {
+                                n_tok: nt,
+                                n_embd: 2048,
+                                hc_mult: 4,
+                                save_h_out: 0,
+                                skip_norm: 0,
+                                rms_eps,
+                                _pad0: 0,
+                                _pad1: 0,
+                            },
+                            (&batch.res_hc, 0),
+                            (&batch.blk_out, 0),
+                            (&batch.inj, 0),
+                            (weights, desc.hc_attn_norm_off),
+                            (&batch.xn, 0),
+                            (&batch.res_hc, 0),
+                        );
+                        b2(enc, &batch.res_hc, &batch.xn);
+                    }
+                }
+
+                // Attn HC down (Q8_0) -> up_mix (Q4_K)
+                bt.encode_hc_down_batch(
+                    enc,
+                    false,
+                    &EvbHcDownArgs {
+                        n_tok: nt,
+                        hc_dim: 8192,
+                        n_lo: 256,
+                        hc_mult: 4,
+                        has_inject: 1,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (weights, desc.hc_attn_down_off),
+                    (&batch.xn, 0),
+                    (&batch.lo, 0),
+                    (&batch.inj, 0),
+                );
+                b2(enc, &batch.lo, &batch.inj);
+                bt.encode_hc_up_mix_batch(
+                    enc,
+                    false,
+                    &EvbHcUpArgs {
+                        n_tok: nt,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        hc_lr: 256,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    },
+                    (weights, desc.hc_attn_up_off),
+                    (&batch.lo, 0),
+                    (&batch.xn, 0),
+                    (&batch.mixed, 0),
+                );
+                b1(enc, &batch.mixed);
+
+                if desc.is_recr != 0 {
+                    let layer_conv_floats = desc.gdn_slot * 3 * 8192;
+                    let layer_ssm_floats = desc.gdn_slot * 32 * 16_384;
+                    let cv_bytes = u64::from(layer_conv_floats) * 4;
+                    let st_bytes = u64::from(layer_ssm_floats) * 4;
+
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q4_k_f32,
+                        false,
+                        nt,
+                        2048,
+                        12_288,
+                        (weights, desc.attn_qkv_gate_off),
+                        (&batch.mixed, 0),
+                        (&batch.qkvz, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q8_0_f32,
+                        false,
+                        nt,
+                        2048,
+                        64,
+                        (weights, desc.ssm_beta_alpha_off),
+                        (&batch.mixed, 0),
+                        (&batch.ba, 0),
+                    );
+                    b2(enc, &batch.qkvz, &batch.ba);
+
+                    bt.encode_gdn_conv_batch(
+                        enc,
+                        &EvbGdnConvArgs {
+                            n_tok: nt,
+                            conv_dim: 8192,
+                            qkvz_stride: 12_288,
+                            n_snaps: n_snaps as u32,
+                            snap_stride: conv_snap_stride,
+                            layer_conv_off: layer_conv_floats,
+                            _pad0: 0,
+                            _pad1: 0,
+                        },
+                        (&batch.qkvz, 0),
+                        (conv_in, cv_bytes),
+                        (conv_out, cv_bytes),
+                        (weights, desc.ssm_conv1d_off),
+                        (&batch.qkv_conv, 0),
+                        (&batch.conv_snap, 0),
+                    );
+                    b1(enc, &batch.qkv_conv);
+
+                    bt.encode_gdn_ssm_batch(
+                        enc,
+                        &EvbGdnSsmArgs {
+                            n_tok: nt,
+                            n_k_heads: 16,
+                            n_v_heads: 32,
+                            head_dim: 128,
+                            n_snaps: n_snaps as u32,
+                            snap_stride: ssm_snap_stride,
+                            layer_ssm_off: layer_ssm_floats,
+                            eps: rms_eps,
+                        },
+                        (&batch.qkv_conv, 0),
+                        (&batch.ba, 0),
+                        (weights, desc.ssm_dt_off),
+                        (weights, desc.ssm_a_off),
+                        (&self.ssm_state, st_bytes),
+                        (&batch.gdn_out, 0),
+                        (&batch.y_sq_part, 0),
+                        (&batch.ssm_snap, 0),
+                    );
+                    b2(enc, &batch.gdn_out, &batch.y_sq_part);
+
+                    bt.encode_gdn_evdn_batch(
+                        enc,
+                        &EvbGdnEvdnArgs {
+                            n_tok: nt,
+                            qkvz_stride: 12_288,
+                            eps: rms_eps,
+                            _pad: 0,
+                        },
+                        (&batch.gdn_out, 0),
+                        (&batch.y_sq_part, 0),
+                        (&batch.qkvz, 0),
+                        (weights, desc.ssm_norm_off),
+                        (&batch.gdn_out, 0),
+                    );
+                    b1(enc, &batch.gdn_out);
+
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q4_k_f32,
+                        false,
+                        nt,
+                        4096,
+                        2048,
+                        (weights, desc.ssm_out_off),
+                        (&batch.gdn_out, 0),
+                        (&batch.blk_out, 0),
+                    );
+                    b1(enc, &batch.blk_out);
+                } else {
+                    let q = qsa_layers
+                        .iter()
+                        .find(|x| x.layer_idx == il)
+                        .expect("missing QSA layer offsets");
+                    let qs = q.qsa_slot as u64;
+
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        nt,
+                        2048,
+                        8192,
+                        (weights, q.attn_q_off),
+                        (&batch.mixed, 0),
+                        (&batch.q_full, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        nt,
+                        2048,
+                        512,
+                        (weights, q.attn_k_off),
+                        (&batch.mixed, 0),
+                        (&batch.k, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        nt,
+                        2048,
+                        512,
+                        (weights, q.attn_v_off),
+                        (&batch.mixed, 0),
+                        (&batch.v, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_bf16_f32,
+                        false,
+                        nt,
+                        2048,
+                        512,
+                        (weights, q.idx_q_off),
+                        (&batch.mixed, 0),
+                        (&batch.idx_q_raw, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_bf16_f32,
+                        false,
+                        nt,
+                        2048,
+                        128,
+                        (weights, q.idx_k_off),
+                        (&batch.mixed, 0),
+                        (&batch.idx_k_raw, 0),
+                    );
+                    enc.memory_barrier_with_resources(&[
+                        &batch.q_full,
+                        &batch.k,
+                        &batch.v,
+                        &batch.idx_q_raw,
+                        &batch.idx_k_raw,
+                    ]);
+
+                    // Sequential KV + ring + pool update for causal token order
+                    for b in 0..n_tok {
+                        let p_b = seq_pos + b as u32;
+                        let ring_slot = (p_b % kpool) as u64;
+                        qsa_ple.encode_copy_f32(
+                            enc,
+                            (&batch.idx_k_raw, (b * 128 * 4) as u64),
+                            (
+                                &self.idx_k_ring,
+                                qs * ring_layer_bytes + ring_slot * 128 * 4,
+                            ),
+                            128,
+                        );
+                        b1(enc, &self.idx_k_ring);
+                        if b < n_snaps {
+                            qsa_ple.encode_copy_f32(
+                                enc,
+                                (&self.idx_k_ring, qs * ring_layer_bytes),
+                                (
+                                    &batch.idx_k_ring_snap,
+                                    (b as u64) * ring_snap_stride + qs * ring_layer_bytes,
+                                ),
+                                4 * 128,
+                            );
+                        }
+                        qsa_ple.encode_qsa_prep(
+                            enc,
+                            &QsaPrepArgs {
+                                seq_pos: p_b,
+                                max_ctx: self.max_ctx as u32,
+                                n_head: 16,
+                                n_head_kv: 2,
+                                head_dim: 256,
+                                n_idx_head: 4,
+                                idx_dim: 128,
+                                kpool,
+                                n_rot: 64,
+                                kv_mode: self.kv_mode as u32,
+                                rope_freq_base,
+                                rms_eps,
+                                pos: [p_b as i32; 4],
+                                sections: rope_sections,
+                            },
+                            (&batch.q_full, (b * 8192 * 4) as u64),
+                            (&batch.k, (b * 512 * 4) as u64),
+                            (&batch.v, (b * 512 * 4) as u64),
+                            (&batch.idx_q_raw, (b * 512 * 4) as u64),
+                            (&self.idx_k_ring, qs * ring_layer_bytes),
+                            (weights, q.q_norm_off),
+                            (weights, q.k_norm_off),
+                            (weights, q.idx_q_norm_off),
+                            (weights, q.idx_k_norm_off),
+                            (&batch.q, (b * 4096 * 4) as u64),
+                            (&batch.gate, (b * 4096 * 4) as u64),
+                            (&batch.idx_q, (b * 512 * 4) as u64),
+                            (&self.kv_k, qs * kv_layer_bytes),
+                            (&self.kv_v, qs * kv_layer_bytes),
+                            (&self.idx_k_pooled, qs * pooled_layer_bytes),
+                        );
+                        enc.memory_barrier_with_resources(&[
+                            &self.kv_k,
+                            &self.kv_v,
+                            &self.idx_k_pooled,
+                            &batch.q,
+                            &batch.gate,
+                            &batch.idx_q,
+                        ]);
+                    }
+
+                    // Concurrent indexer scoring across batch
+                    let mut any_score = false;
+                    let n_top_pool = top_k_budget / kpool;
+                    for b in 0..n_tok {
+                        let n_kv = seq_pos + b as u32 + 1;
+                        let n_pool = n_kv / kpool;
+                        if n_pool > n_top_pool {
+                            any_score = true;
+                            qsa_ple.encode_qsa_idx_score(
+                                enc,
+                                &QsaIdxScoreArgs {
+                                    n_pool,
+                                    n_idx_head: 4,
+                                    idx_dim: 128,
+                                    scale: 1.0 / 128.0f32.sqrt(),
+                                },
+                                (&batch.idx_q, (b * 512 * 4) as u64),
+                                (&self.idx_k_pooled, qs * pooled_layer_bytes),
+                                (&batch.idx_scores, (b * batch.n_pools_max * 4) as u64),
+                            );
+                        }
+                    }
+                    if any_score {
+                        b1(enc, &batch.idx_scores);
+                    }
+
+                    // Serialize SelectionVector builders (each uses a 32-TG device-scope grid barrier!)
+                    for b in 0..n_tok {
+                        let p_b = seq_pos + b as u32;
+                        let n_kv = p_b + 1;
+                        let n_pool = n_kv / kpool;
+                        let tail_len = n_kv - n_pool * kpool;
+                        let n_sel_raw = n_top_pool.min(n_pool) * kpool + tail_len;
+                        let n_sel_padded = n_sel_raw.div_ceil(32) * 32;
+                        qsa_ple.encode_qsa_selvec(
+                            enc,
+                            &QsaSelArgs {
+                                seq_pos: p_b,
+                                kpool,
+                                n_top_pool,
+                                n_sel_padded,
+                            },
+                            (&batch.idx_scores, (b * batch.n_pools_max * 4) as u64),
+                            (&batch.sel_idxs, (b * 2080 * 4) as u64),
+                            (&batch.sel_state, (b * 256 * 4) as u64),
+                        );
+                        b2(enc, &batch.sel_idxs, &batch.sel_state);
+                    }
+
+                    // Concurrent GQA decode across batch
+                    for b in 0..n_tok {
+                        let n_kv = seq_pos + b as u32 + 1;
+                        let n_pool = n_kv / kpool;
+                        let tail_len = n_kv - n_pool * kpool;
+                        let n_sel_raw = n_top_pool.min(n_pool) * kpool + tail_len;
+                        let n_sel_padded = n_sel_raw.div_ceil(32) * 32;
+                        let n_splits = if n_sel_padded > 1024 {
+                            8u32
+                        } else if n_sel_padded > 128 {
+                            4u32
+                        } else {
+                            1u32
+                        };
+                        qsa_ple.encode_qsa_gqa(
+                            enc,
+                            &QsaAttnArgs {
+                                max_ctx: self.max_ctx as u32,
+                                n_head: 16,
+                                n_head_kv: 2,
+                                head_dim: 256,
+                                n_sel_padded,
+                                n_splits,
+                                kv_mode: self.kv_mode as u32,
+                                kq_scale: 1.0 / 16.0,
+                            },
+                            (&batch.q, (b * 4096 * 4) as u64),
+                            (&batch.gate, (b * 4096 * 4) as u64),
+                            (&self.kv_k, qs * kv_layer_bytes),
+                            (&self.kv_v, qs * kv_layer_bytes),
+                            (&batch.sel_idxs, (b * 2080 * 4) as u64),
+                            (&batch.part_o, (b * 32_768 * 4) as u64),
+                            (&batch.part_ml, (b * 512 * 4) as u64),
+                            (&batch.attn_gated, (b * 4096 * 4) as u64),
+                        );
+                    }
+                    b1(enc, &batch.attn_gated);
+
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        nt,
+                        4096,
+                        2048,
+                        (weights, q.attn_out_off),
+                        (&batch.attn_gated, 0),
+                        (&batch.blk_out, 0),
+                    );
+                    b1(enc, &batch.blk_out);
+                }
+
+                // Attn HC_POST + hc_ffn_norm -> FFN HC down -> up_mix
+                bt.encode_hc_post_norm_batch(
+                    enc,
+                    &EvbHcNormArgs {
+                        n_tok: nt,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        save_h_out: 0,
+                        skip_norm: 0,
+                        rms_eps,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&batch.res_hc, 0),
+                    (&batch.blk_out, 0),
+                    (&batch.inj, 0),
+                    (weights, desc.hc_ffn_norm_off),
+                    (&batch.xn, 0),
+                    (&batch.res_hc, 0),
+                );
+                b2(enc, &batch.res_hc, &batch.xn);
+
+                bt.encode_hc_down_batch(
+                    enc,
+                    false,
+                    &EvbHcDownArgs {
+                        n_tok: nt,
+                        hc_dim: 8192,
+                        n_lo: 256,
+                        hc_mult: 4,
+                        has_inject: 1,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (weights, desc.hc_ffn_down_off),
+                    (&batch.xn, 0),
+                    (&batch.lo, 0),
+                    (&batch.inj, 0),
+                );
+                b2(enc, &batch.lo, &batch.inj);
+                bt.encode_hc_up_mix_batch(
+                    enc,
+                    false,
+                    &EvbHcUpArgs {
+                        n_tok: nt,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        hc_lr: 256,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    },
+                    (weights, desc.hc_ffn_up_off),
+                    (&batch.lo, 0),
+                    (&batch.xn, 0),
+                    (&batch.mixed, 0),
+                );
+                b1(enc, &batch.mixed);
+
+                // FFN router + shared expert (Q8_0)
+                let rs_args = EvbRouterShexpArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    n_expert,
+                    n_ff_shexp: 512,
+                };
+                bt.encode_ffn_router_shexp_batch(
+                    enc,
+                    false,
+                    &rs_args,
+                    (weights, desc.ffn_gate_inp_off),
+                    (weights, desc.ffn_gate_inp_shexp_off),
+                    (weights, desc.ffn_gate_shexp_off),
+                    (weights, desc.ffn_up_shexp_off),
+                    (&batch.mixed, 0),
+                    (&batch.router_logits, 0),
+                    (&batch.shexp_gate, 0),
+                    (&batch.shexp_mid, 0),
+                );
+                enc.memory_barrier_with_resources(&[
+                    &batch.router_logits,
+                    &batch.shexp_gate,
+                    &batch.shexp_mid,
+                ]);
+
+                bt.encode_moe_route_top8_batch(
+                    enc,
+                    &EvbRouteTop8Args {
+                        n_tok: nt,
+                        n_expert,
+                        top_k: top_k_exp,
+                        _pad: 0,
+                    },
+                    (&batch.router_logits, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.exp_w, 0),
+                );
+                bt.encode_ffn_shexp_down_batch(
+                    enc,
+                    false,
+                    &rs_args,
+                    (weights, desc.ffn_down_shexp_off),
+                    (&batch.shexp_mid, 0),
+                    (&batch.shexp_gate, 0),
+                    (&batch.blk_out, 0),
+                );
+                enc.memory_barrier_with_resources(&[&batch.exp_ids, &batch.exp_w, &batch.blk_out]);
+
+                // Concurrent sparse MoE gate+up+SiLU across batch
+                for b in 0..n_tok {
+                    moe.encode_gate_up_silu(
+                        enc,
+                        &MoeGateUpArgs {
+                            k: 2048,
+                            n_ff: desc.n_ff_exp,
+                            top_k: top_k_exp,
+                            dtype: desc.moe_gate_dtype,
+                            expert_bytes: desc.moe_gate_exp_bytes,
+                        },
+                        (weights, desc.ffn_gate_exps_off),
+                        (weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, (b * 2048 * 4) as u64),
+                        (&batch.exp_ids, (b * 16 * 4) as u64),
+                        (&batch.moe_mid, (b * 8 * 512 * 4) as u64),
+                        32,
+                        512,
+                    );
+                }
+                b1(enc, &batch.moe_mid);
+
+                // Concurrent sparse MoE down+merge across batch
+                for b in 0..n_tok {
+                    let bo_off = (b * 2048 * 4) as u64;
+                    moe.encode_down_merge(
+                        enc,
+                        &MoeDownMergeArgs {
+                            k: desc.n_ff_exp,
+                            n: 2048,
+                            top_k: top_k_exp,
+                            dtype: desc.moe_down_dtype,
+                            has_shexp: 1,
+                            _pad: 0,
+                            expert_bytes: desc.moe_down_exp_bytes,
+                        },
+                        (weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, (b * 8 * 512 * 4) as u64),
+                        (&batch.exp_ids, (b * 16 * 4) as u64),
+                        (&batch.exp_w, (b * 16 * 4) as u64),
+                        (&batch.blk_out, bo_off),
+                        (&batch.blk_out, bo_off),
+                        64,
+                        256,
+                    );
+                }
+                b1(enc, &batch.blk_out);
+            }
+
+            // Final layer FFN HC_POST + save h_out[0..n_tok] + optional output_hc_norm
+            let skip_norm = u32::from(logits_mode == BatchLogitsMode::None);
+            bt.encode_hc_post_norm_batch(
+                enc,
+                &EvbHcNormArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    save_h_out: 1,
+                    skip_norm,
+                    rms_eps,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (&batch.res_hc, 0),
+                (&batch.blk_out, 0),
+                (&batch.inj, 0),
+                (weights, head.output_hc_norm_off),
+                (&batch.xn, 0),
+                (&batch.h_out_ring, 0),
+            );
+            b2(enc, &batch.xn, &batch.h_out_ring);
+
+            match logits_mode {
+                BatchLogitsMode::None => {}
+                BatchLogitsMode::LastOnly => {
+                    let last_xn = ((n_tok - 1) * 8192 * 4) as u64;
+                    bt.encode_hc_down_batch(
+                        enc,
+                        false,
+                        &EvbHcDownArgs {
+                            n_tok: 1,
+                            hc_dim: 8192,
+                            n_lo: 256,
+                            hc_mult: 4,
+                            has_inject: 0,
+                            inv_hc: 0.25,
+                            _pad0: 0,
+                            _pad1: 0,
+                        },
+                        (weights, head.output_hc_down_off),
+                        (&batch.xn, last_xn),
+                        (&batch.lo, 0),
+                        (&batch.inj, 0),
+                    );
+                    b1(enc, &batch.lo);
+                    bt.encode_hc_up_mix_batch(
+                        enc,
+                        true,
+                        &EvbHcUpArgs {
+                            n_tok: 1,
+                            n_embd: 2048,
+                            hc_mult: 4,
+                            hc_lr: 256,
+                            inv_hc: 0.25,
+                            _pad0: 0,
+                            _pad1: 0,
+                            _pad2: 0,
+                        },
+                        (weights, head.output_hc_up_off),
+                        (&batch.lo, 0),
+                        (&batch.xn, last_xn),
+                        (&batch.mixed, 0),
+                    );
+                    b1(enc, &batch.mixed);
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        1,
+                        2048,
+                        batch.n_vocab as u32,
+                        (weights, head.output_weight_off),
+                        (&batch.mixed, 0),
+                        (&batch.logits_batch, 0),
+                    );
+                    b1(enc, &batch.logits_batch);
+                    bt.encode_argmax_batch(
+                        enc,
+                        1,
+                        batch.n_vocab as u32,
+                        (&batch.logits_batch, 0),
+                        (&batch.argmax_out, 0),
+                    );
+                }
+                BatchLogitsMode::All => {
+                    bt.encode_hc_down_batch(
+                        enc,
+                        false,
+                        &EvbHcDownArgs {
+                            n_tok: nt,
+                            hc_dim: 8192,
+                            n_lo: 256,
+                            hc_mult: 4,
+                            has_inject: 0,
+                            inv_hc: 0.25,
+                            _pad0: 0,
+                            _pad1: 0,
+                        },
+                        (weights, head.output_hc_down_off),
+                        (&batch.xn, 0),
+                        (&batch.lo, 0),
+                        (&batch.inj, 0),
+                    );
+                    b1(enc, &batch.lo);
+                    bt.encode_hc_up_mix_batch(
+                        enc,
+                        true,
+                        &EvbHcUpArgs {
+                            n_tok: nt,
+                            n_embd: 2048,
+                            hc_mult: 4,
+                            hc_lr: 256,
+                            inv_hc: 0.25,
+                            _pad0: 0,
+                            _pad1: 0,
+                            _pad2: 0,
+                        },
+                        (weights, head.output_hc_up_off),
+                        (&batch.lo, 0),
+                        (&batch.xn, 0),
+                        (&batch.mixed, 0),
+                    );
+                    b1(enc, &batch.mixed);
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        nt,
+                        2048,
+                        batch.n_vocab as u32,
+                        (weights, head.output_weight_off),
+                        (&batch.mixed, 0),
+                        (&batch.logits_batch, 0),
+                    );
+                    b1(enc, &batch.logits_batch);
+                    bt.encode_argmax_batch(
+                        enc,
+                        nt,
+                        batch.n_vocab as u32,
+                        (&batch.logits_batch, 0),
+                        (&batch.argmax_out, 0),
+                    );
+                }
+            }
+
+            self.conv_flip = !self.conv_flip;
+        }
+
+        /// Restores target recurrent states to snapshot `snap_idx` (after `b = snap_idx` ran)
+        /// via a zero-copy GPU blit encoder.
+        pub fn restore_batch_snapshot(
+            &self,
+            cb: &CommandBufferRef,
+            batch: &Qwen4BatchScratch,
+            snap_idx: usize,
+        ) {
+            assert!(snap_idx < SNAP_MAX);
+            // Match the post-flip `conv_in` buffer used by the next forward call.
+            let live_conv_in = if !self.conv_flip {
+                &self.conv_a
+            } else {
+                &self.conv_b
+            };
+            let ssm_bytes = (batch.n_gdn * 32 * 16_384 * 4) as u64;
+            let conv_bytes = (batch.n_gdn * 3 * 8192 * 4) as u64;
+            let ple_bytes = (9 * 8192 * 4) as u64;
+            let ring_bytes = (batch.n_qsa * 4 * 128 * 4) as u64;
+            let s = snap_idx as u64;
+
+            let blit = cb.new_blit_command_encoder();
+            blit.copy_from_buffer(
+                &batch.ssm_snap,
+                s * ssm_bytes,
+                &self.ssm_state,
+                0,
+                ssm_bytes,
+            );
+            blit.copy_from_buffer(
+                &batch.conv_snap,
+                s * conv_bytes,
+                live_conv_in,
+                0,
+                conv_bytes,
+            );
+            blit.copy_from_buffer(
+                &batch.ple_conv_snap,
+                s * ple_bytes,
+                &self.ple_conv_state,
+                0,
+                ple_bytes,
+            );
+            blit.copy_from_buffer(
+                &batch.idx_k_ring_snap,
+                s * ring_bytes,
+                &self.idx_k_ring,
+                0,
+                ring_bytes,
+            );
+            blit.end_encoding();
+        }
+    }
+
+    impl MtpMetalState {
+        /// Encodes batched `blk.40` MTP draft steps (`1 <= n_tok <= 8`) for prefill sync or
+        /// speculative draft chaining.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_mtp_batch(
+            &mut self,
+            ctx: &EvonMetalContext,
+            enc: &ComputeCommandEncoderRef,
+            mb: &MtpBatchScratch,
+            weights: &BufferRef,
+            mtp: &MtpLayerOffsets,
+            head: &ModelHeadOffsets,
+            h_in: (&BufferRef, u64),
+            n_tok: usize,
+            mtp_pos: u32,
+            rope_sections: [i32; 4],
+            rope_freq_base: f32,
+            top_k_budget: u32,
+            kpool: u32,
+            n_expert: u32,
+            top_k_exp: u32,
+            n_ff_exp: u32,
+            rms_eps: f32,
+            n_snaps: usize,
+            compute_last_logits: bool,
+            n_vocab: usize,
+        ) {
+            assert!((1..=BATCH_MAX).contains(&n_tok));
+            assert!(n_snaps <= SNAP_MAX && n_snaps <= n_tok);
+            let bt = ctx.batch();
+            let qsa_ple = ctx.qsa_ple();
+            let moe = ctx.moe();
+            let nt = n_tok as u32;
+            let b1 = |e: &ComputeCommandEncoderRef, x: &BufferRef| {
+                e.memory_barrier_with_resources(&[x]);
+            };
+            let b2 = |e: &ComputeCommandEncoderRef, x: &BufferRef, y: &BufferRef| {
+                e.memory_barrier_with_resources(&[x, y]);
+            };
+
+            // 1. Batched enorm + FULL-8192 hnorm -> eh_proj (Q4_K) -> hc_attn_norm
+            bt.encode_mtp_eh_norm_batch(
+                enc,
+                &EvbMtpEhArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    rms_eps,
+                },
+                (&mb.token_ids, 0),
+                (weights, head.token_embd_off),
+                (weights, mtp.nextn_enorm_off),
+                h_in,
+                (weights, mtp.nextn_hnorm_off),
+                (&mb.eh_buf, 0),
+            );
+            b1(enc, &mb.eh_buf);
+            bt.encode_mtp_eh_proj_batch(
+                enc,
+                &EvbMtpEhArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    rms_eps,
+                },
+                (weights, mtp.nextn_eh_proj_off),
+                (&mb.eh_buf, 0),
+                (&mb.res_hc, 0),
+            );
+            b1(enc, &mb.res_hc);
+            bt.encode_hc_norm_batch(
+                enc,
+                &EvbHcNormArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    save_h_out: 0,
+                    skip_norm: 0,
+                    rms_eps,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (&mb.res_hc, 0),
+                (weights, mtp.hc_attn_norm_off),
+                (&mb.xn, 0),
+            );
+            b1(enc, &mb.xn);
+
+            // 2. hc_attn_mix (Q4_K)
+            bt.encode_hc_down_batch(
+                enc,
+                true,
+                &EvbHcDownArgs {
+                    n_tok: nt,
+                    hc_dim: 8192,
+                    n_lo: 256,
+                    hc_mult: 4,
+                    has_inject: 1,
+                    inv_hc: 0.25,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (weights, mtp.hc_attn_down_off),
+                (&mb.xn, 0),
+                (&mb.lo, 0),
+                (&mb.inj, 0),
+            );
+            b2(enc, &mb.lo, &mb.inj);
+            bt.encode_hc_up_mix_batch(
+                enc,
+                false,
+                &EvbHcUpArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    hc_lr: 256,
+                    inv_hc: 0.25,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                },
+                (weights, mtp.hc_attn_up_off),
+                (&mb.lo, 0),
+                (&mb.xn, 0),
+                (&mb.mixed, 0),
+            );
+            b1(enc, &mb.mixed);
+
+            // 3. QSA projections (Q4_K Q/K/V, BF16 idx_q/idx_k)
+            bt.encode_mm(
+                enc,
+                &bt.mm_q4_k_f32,
+                false,
+                nt,
+                2048,
+                8192,
+                (weights, mtp.attn_q_off),
+                (&mb.mixed, 0),
+                (&mb.q_full, 0),
+            );
+            bt.encode_mm(
+                enc,
+                &bt.mm_q4_k_f32,
+                false,
+                nt,
+                2048,
+                512,
+                (weights, mtp.attn_k_off),
+                (&mb.mixed, 0),
+                (&mb.k, 0),
+            );
+            bt.encode_mm(
+                enc,
+                &bt.mm_q4_k_f32,
+                false,
+                nt,
+                2048,
+                512,
+                (weights, mtp.attn_v_off),
+                (&mb.mixed, 0),
+                (&mb.v, 0),
+            );
+            bt.encode_mm(
+                enc,
+                &bt.mm_bf16_f32,
+                false,
+                nt,
+                2048,
+                512,
+                (weights, mtp.idx_q_off),
+                (&mb.mixed, 0),
+                (&mb.idx_q_raw, 0),
+            );
+            bt.encode_mm(
+                enc,
+                &bt.mm_bf16_f32,
+                false,
+                nt,
+                2048,
+                128,
+                (weights, mtp.idx_k_off),
+                (&mb.mixed, 0),
+                (&mb.idx_k_raw, 0),
+            );
+            enc.memory_barrier_with_resources(&[
+                &mb.q_full,
+                &mb.k,
+                &mb.v,
+                &mb.idx_q_raw,
+                &mb.idx_k_raw,
+            ]);
+
+            // Sequential KV + ring + pool update
+            let ring_bytes = (4 * 128 * 4) as u64;
+            for b in 0..n_tok {
+                let p_b = mtp_pos + b as u32;
+                let ring_slot = (p_b % kpool) as u64;
+                qsa_ple.encode_copy_f32(
+                    enc,
+                    (&mb.idx_k_raw, (b * 128 * 4) as u64),
+                    (&self.idx_k_ring, ring_slot * 128 * 4),
+                    128,
+                );
+                b1(enc, &self.idx_k_ring);
+                if b < n_snaps {
+                    qsa_ple.encode_copy_f32(
+                        enc,
+                        (&self.idx_k_ring, 0),
+                        (&mb.idx_k_ring_snap, (b as u64) * ring_bytes),
+                        4 * 128,
+                    );
+                }
+                qsa_ple.encode_qsa_prep(
+                    enc,
+                    &QsaPrepArgs {
+                        seq_pos: p_b,
+                        max_ctx: self.max_ctx as u32,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        n_idx_head: 4,
+                        idx_dim: 128,
+                        kpool,
+                        n_rot: 64,
+                        kv_mode: self.kv_mode as u32,
+                        rope_freq_base,
+                        rms_eps,
+                        pos: [p_b as i32; 4],
+                        sections: rope_sections,
+                    },
+                    (&mb.q_full, (b * 8192 * 4) as u64),
+                    (&mb.k, (b * 512 * 4) as u64),
+                    (&mb.v, (b * 512 * 4) as u64),
+                    (&mb.idx_q_raw, (b * 512 * 4) as u64),
+                    (&self.idx_k_ring, 0),
+                    (weights, mtp.q_norm_off),
+                    (weights, mtp.k_norm_off),
+                    (weights, mtp.idx_q_norm_off),
+                    (weights, mtp.idx_k_norm_off),
+                    (&mb.q, (b * 4096 * 4) as u64),
+                    (&mb.gate, (b * 4096 * 4) as u64),
+                    (&mb.idx_q, (b * 512 * 4) as u64),
+                    (&self.kv_k, 0),
+                    (&self.kv_v, 0),
+                    (&self.idx_k_pooled, 0),
+                );
+                enc.memory_barrier_with_resources(&[
+                    &self.kv_k,
+                    &self.kv_v,
+                    &self.idx_k_pooled,
+                    &mb.q,
+                    &mb.gate,
+                    &mb.idx_q,
+                ]);
+            }
+
+            let n_top_pool = top_k_budget / kpool;
+            let mut any_score = false;
+            for b in 0..n_tok {
+                let n_kv = mtp_pos + b as u32 + 1;
+                let n_pool = n_kv / kpool;
+                if n_pool > n_top_pool {
+                    any_score = true;
+                    qsa_ple.encode_qsa_idx_score(
+                        enc,
+                        &QsaIdxScoreArgs {
+                            n_pool,
+                            n_idx_head: 4,
+                            idx_dim: 128,
+                            scale: 1.0 / 128.0f32.sqrt(),
+                        },
+                        (&mb.idx_q, (b * 512 * 4) as u64),
+                        (&self.idx_k_pooled, 0),
+                        (&mb.idx_scores, (b * mb.n_pools_max * 4) as u64),
+                    );
+                }
+            }
+            if any_score {
+                b1(enc, &mb.idx_scores);
+            }
+
+            // Serialize SelectionVector builders (32-TG device-scope grid barrier!)
+            for b in 0..n_tok {
+                let p_b = mtp_pos + b as u32;
+                let n_kv = p_b + 1;
+                let n_pool = n_kv / kpool;
+                let tail_len = n_kv - n_pool * kpool;
+                let n_sel_raw = n_top_pool.min(n_pool) * kpool + tail_len;
+                let n_sel_padded = n_sel_raw.div_ceil(32) * 32;
+                qsa_ple.encode_qsa_selvec(
+                    enc,
+                    &QsaSelArgs {
+                        seq_pos: p_b,
+                        kpool,
+                        n_top_pool,
+                        n_sel_padded,
+                    },
+                    (&mb.idx_scores, (b * mb.n_pools_max * 4) as u64),
+                    (&mb.sel_idxs, (b * 2080 * 4) as u64),
+                    (&mb.sel_state, (b * 256 * 4) as u64),
+                );
+                b2(enc, &mb.sel_idxs, &mb.sel_state);
+            }
+
+            for b in 0..n_tok {
+                let n_kv = mtp_pos + b as u32 + 1;
+                let n_pool = n_kv / kpool;
+                let tail_len = n_kv - n_pool * kpool;
+                let n_sel_raw = n_top_pool.min(n_pool) * kpool + tail_len;
+                let n_sel_padded = n_sel_raw.div_ceil(32) * 32;
+                let n_splits = if n_sel_padded > 1024 {
+                    8u32
+                } else if n_sel_padded > 128 {
+                    4u32
+                } else {
+                    1u32
+                };
+                qsa_ple.encode_qsa_gqa(
+                    enc,
+                    &QsaAttnArgs {
+                        max_ctx: self.max_ctx as u32,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        n_sel_padded,
+                        n_splits,
+                        kv_mode: self.kv_mode as u32,
+                        kq_scale: 1.0 / 16.0,
+                    },
+                    (&mb.q, (b * 4096 * 4) as u64),
+                    (&mb.gate, (b * 4096 * 4) as u64),
+                    (&self.kv_k, 0),
+                    (&self.kv_v, 0),
+                    (&mb.sel_idxs, (b * 2080 * 4) as u64),
+                    (&mb.part_o, (b * 32_768 * 4) as u64),
+                    (&mb.part_ml, (b * 512 * 4) as u64),
+                    (&mb.attn_gated, (b * 4096 * 4) as u64),
+                );
+            }
+            b1(enc, &mb.attn_gated);
+
+            bt.encode_mm(
+                enc,
+                &bt.mm_q4_k_f32,
+                false,
+                nt,
+                4096,
+                2048,
+                (weights, mtp.attn_out_off),
+                (&mb.attn_gated, 0),
+                (&mb.blk_out, 0),
+            );
+            b1(enc, &mb.blk_out);
+
+            // 4. Attn HC_POST + hc_ffn_norm -> hc_ffn_mix (Q4_K)
+            bt.encode_hc_post_norm_batch(
+                enc,
+                &EvbHcNormArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    save_h_out: 0,
+                    skip_norm: 0,
+                    rms_eps,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (&mb.res_hc, 0),
+                (&mb.blk_out, 0),
+                (&mb.inj, 0),
+                (weights, mtp.hc_ffn_norm_off),
+                (&mb.xn, 0),
+                (&mb.res_hc, 0),
+            );
+            b2(enc, &mb.res_hc, &mb.xn);
+            bt.encode_hc_down_batch(
+                enc,
+                true,
+                &EvbHcDownArgs {
+                    n_tok: nt,
+                    hc_dim: 8192,
+                    n_lo: 256,
+                    hc_mult: 4,
+                    has_inject: 1,
+                    inv_hc: 0.25,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (weights, mtp.hc_ffn_down_off),
+                (&mb.xn, 0),
+                (&mb.lo, 0),
+                (&mb.inj, 0),
+            );
+            b2(enc, &mb.lo, &mb.inj);
+            bt.encode_hc_up_mix_batch(
+                enc,
+                false,
+                &EvbHcUpArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    hc_lr: 256,
+                    inv_hc: 0.25,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                },
+                (weights, mtp.hc_ffn_up_off),
+                (&mb.lo, 0),
+                (&mb.xn, 0),
+                (&mb.mixed, 0),
+            );
+            b1(enc, &mb.mixed);
+
+            // 5. Router + Q4_K shared expert + Q4_K sparse MoE
+            let rs_args = EvbRouterShexpArgs {
+                n_tok: nt,
+                n_embd: 2048,
+                n_expert,
+                n_ff_shexp: n_ff_exp,
+            };
+            bt.encode_ffn_router_shexp_batch(
+                enc,
+                true,
+                &rs_args,
+                (weights, mtp.ffn_gate_inp_off),
+                (weights, mtp.ffn_gate_inp_shexp_off),
+                (weights, mtp.ffn_gate_shexp_off),
+                (weights, mtp.ffn_up_shexp_off),
+                (&mb.mixed, 0),
+                (&mb.router_logits, 0),
+                (&mb.shexp_gate, 0),
+                (&mb.shexp_mid, 0),
+            );
+            enc.memory_barrier_with_resources(&[&mb.router_logits, &mb.shexp_gate, &mb.shexp_mid]);
+            bt.encode_moe_route_top8_batch(
+                enc,
+                &EvbRouteTop8Args {
+                    n_tok: nt,
+                    n_expert,
+                    top_k: top_k_exp,
+                    _pad: 0,
+                },
+                (&mb.router_logits, 0),
+                (&mb.exp_ids, 0),
+                (&mb.exp_w, 0),
+            );
+            bt.encode_ffn_shexp_down_batch(
+                enc,
+                true,
+                &rs_args,
+                (weights, mtp.ffn_down_shexp_off),
+                (&mb.shexp_mid, 0),
+                (&mb.shexp_gate, 0),
+                (&mb.blk_out, 0),
+            );
+            enc.memory_barrier_with_resources(&[&mb.exp_ids, &mb.exp_w, &mb.blk_out]);
+
+            for b in 0..n_tok {
+                moe.encode_gate_up_silu(
+                    enc,
+                    &MoeGateUpArgs {
+                        k: 2048,
+                        n_ff: n_ff_exp,
+                        top_k: top_k_exp,
+                        dtype: 12,
+                        expert_bytes: mtp.moe_gu_exp_bytes,
+                    },
+                    (weights, mtp.ffn_gate_exps_off),
+                    (weights, mtp.ffn_up_exps_off),
+                    (&mb.mixed, (b * 2048 * 4) as u64),
+                    (&mb.exp_ids, (b * 16 * 4) as u64),
+                    (&mb.moe_mid, (b * 8 * 512 * 4) as u64),
+                    32,
+                    512,
+                );
+            }
+            b1(enc, &mb.moe_mid);
+            for b in 0..n_tok {
+                let bo_off = (b * 2048 * 4) as u64;
+                moe.encode_down_merge(
+                    enc,
+                    &MoeDownMergeArgs {
+                        k: n_ff_exp,
+                        n: 2048,
+                        top_k: top_k_exp,
+                        dtype: 12,
+                        has_shexp: 1,
+                        _pad: 0,
+                        expert_bytes: mtp.moe_dn_exp_bytes,
+                    },
+                    (weights, mtp.ffn_down_exps_off),
+                    (&mb.moe_mid, (b * 8 * 512 * 4) as u64),
+                    (&mb.exp_ids, (b * 16 * 4) as u64),
+                    (&mb.exp_w, (b * 16 * 4) as u64),
+                    (&mb.blk_out, bo_off),
+                    (&mb.blk_out, bo_off),
+                    64,
+                    256,
+                );
+            }
+            b1(enc, &mb.blk_out);
+
+            // 6. Final FFN HC_POST + save h_out + optional hc_head + lm_head on last token
+            bt.encode_hc_post_norm_batch(
+                enc,
+                &EvbHcNormArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    save_h_out: 1,
+                    skip_norm: u32::from(!compute_last_logits),
+                    rms_eps,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (&mb.res_hc, 0),
+                (&mb.blk_out, 0),
+                (&mb.inj, 0),
+                (weights, mtp.hc_head_norm_off),
+                (&mb.xn, 0),
+                (&mb.h_out_batch, 0),
+            );
+            b2(enc, &mb.xn, &mb.h_out_batch);
+
+            if compute_last_logits {
+                let last_xn = ((n_tok - 1) * 8192 * 4) as u64;
+                bt.encode_hc_down_batch(
+                    enc,
+                    true,
+                    &EvbHcDownArgs {
+                        n_tok: 1,
+                        hc_dim: 8192,
+                        n_lo: 256,
+                        hc_mult: 4,
+                        has_inject: 0,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (weights, mtp.hc_head_down_off),
+                    (&mb.xn, last_xn),
+                    (&mb.lo, 0),
+                    (&mb.inj, 0),
+                );
+                b1(enc, &mb.lo);
+                bt.encode_hc_up_mix_batch(
+                    enc,
+                    false,
+                    &EvbHcUpArgs {
+                        n_tok: 1,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        hc_lr: 256,
+                        inv_hc: 0.25,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    },
+                    (weights, mtp.hc_head_up_off),
+                    (&mb.lo, 0),
+                    (&mb.xn, last_xn),
+                    (&mb.mixed, 0),
+                );
+                b1(enc, &mb.mixed);
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_q5_k_f32,
+                    true,
+                    1,
+                    2048,
+                    n_vocab as u32,
+                    (weights, head.output_weight_off),
+                    (&mb.mixed, 0),
+                    (&self.logits, 0),
+                );
+                b1(enc, &self.logits);
+                bt.encode_argmax_batch(
+                    enc,
+                    1,
+                    n_vocab as u32,
+                    (&self.logits, 0),
+                    (&mb.argmax_out, 0),
+                );
+            }
+        }
+
+        /// Restores `blk.40` indexer K ring from snapshot `snap_idx`.
+        pub fn restore_ring_snapshot(
+            &self,
+            cb: &CommandBufferRef,
+            mb: &MtpBatchScratch,
+            snap_idx: usize,
+        ) {
+            assert!(snap_idx < SNAP_MAX);
+            let ring_bytes = (4 * 128 * 4) as u64;
+            let blit = cb.new_blit_command_encoder();
+            blit.copy_from_buffer(
+                &mb.idx_k_ring_snap,
+                (snap_idx as u64) * ring_bytes,
+                &self.idx_k_ring,
+                0,
+                ring_bytes,
+            );
+            blit.end_encoding();
+        }
+    }
+
+    // Re-use `QsaOutArgs` warning silencer only if needed
+    #[allow(dead_code)]
+    type _KeepQsaOut = QsaOutArgs;
+}
+
+#[cfg(target_os = "macos")]
+pub use macos::{
+    BatchPipelines, EvbGdnConvArgs, EvbGdnEvdnArgs, EvbGdnSsmArgs, EvbHcDownArgs, EvbHcNormArgs,
+    EvbHcUpArgs, EvbMmArgs, EvbMtpEhArgs, EvbRouteTop8Args, EvbRouterShexpArgs, EvbTokEmbdArgs,
+    MtpBatchScratch, Qwen4BatchScratch,
+};

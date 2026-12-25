@@ -6,6 +6,7 @@
 
 use evon_core::CoreError;
 
+pub mod batch;
 pub mod engine;
 pub mod mega;
 pub mod moe;
@@ -32,6 +33,13 @@ pub const SHADER_MOE_IQ: &str = include_str!("../shaders/evon_moe_iq.metal");
 
 /// Embedded Metal source for Stage 2C-1 QSA attention, Engram PLE, `IQ4_NL` embedding, and `output_hc`.
 pub const SHADER_QSA_PLE: &str = include_str!("../shaders/evon_qsa_ple.metal");
+
+/// Embedded Metal source for Stage 2C-3B multi-token batched forward and MTP draft kernels.
+pub const SHADER_BATCH: &str = include_str!("../shaders/evon_batch.metal");
+
+pub use batch::{BatchLogitsMode, BATCH_MAX, SNAP_MAX};
+#[cfg(target_os = "macos")]
+pub use batch::{BatchPipelines, MtpBatchScratch, Qwen4BatchScratch};
 
 #[cfg(target_os = "macos")]
 pub use engine::{GenerateOptions, GenerateOutput, PrefillStats, Qwen4NativeEngine};
@@ -91,8 +99,9 @@ mod macos_impl {
         moe::{build_persistent_moe_source, MoePipelines},
         persistent::{BarrierStressArgs, PersistentPipelines},
         qwen4::QsaPlePipelines,
-        MetalError, SHADER_DECODE_FUSE, SHADER_HYPER_HADAMARD, SHADER_MEGA_DECODE, SHADER_MOE_IQ,
-        SHADER_PERSISTENT_DECODE, SHADER_QSA_PLE, SHADER_QSA_SELVEC,
+        BatchPipelines, MetalError, SHADER_BATCH, SHADER_DECODE_FUSE, SHADER_HYPER_HADAMARD,
+        SHADER_MEGA_DECODE, SHADER_MOE_IQ, SHADER_PERSISTENT_DECODE, SHADER_QSA_PLE,
+        SHADER_QSA_SELVEC,
     };
 
     #[repr(C)]
@@ -161,6 +170,7 @@ mod macos_impl {
         persistent: PersistentPipelines,
         moe: MoePipelines,
         qsa_ple: QsaPlePipelines,
+        batch: BatchPipelines,
     }
 
     impl EvonMetalContext {
@@ -195,6 +205,9 @@ mod macos_impl {
             let lib_qsa_ple = device
                 .new_library_with_source(SHADER_QSA_PLE, &opts)
                 .map_err(MetalError::Compile)?;
+            let lib_batch = device
+                .new_library_with_source(SHADER_BATCH, &opts)
+                .map_err(MetalError::Compile)?;
 
             let make_pipe = |lib: &metal::Library, name: &str| -> Result<_, MetalError> {
                 let func = lib.get_function(name, None).map_err(MetalError::Compile)?;
@@ -207,6 +220,7 @@ mod macos_impl {
             let persistent = PersistentPipelines::from_library(&device, &lib_persistent)?;
             let moe = MoePipelines::from_libraries(&device, &lib_moe, &lib_pmoe)?;
             let qsa_ple = QsaPlePipelines::from_library(&device, &lib_qsa_ple)?;
+            let batch = BatchPipelines::from_library(&device, &lib_batch)?;
 
             Ok(Self {
                 device: device.clone(),
@@ -223,6 +237,7 @@ mod macos_impl {
                 persistent,
                 moe,
                 qsa_ple,
+                batch,
             })
         }
 
@@ -260,6 +275,12 @@ mod macos_impl {
         #[must_use]
         pub fn qsa_ple(&self) -> &QsaPlePipelines {
             &self.qsa_ple
+        }
+
+        /// Returns the precompiled Stage 2C-3B multi-token batched pipelines.
+        #[must_use]
+        pub fn batch(&self) -> &BatchPipelines {
+            &self.batch
         }
 
         /// Runs the cross-core `evon_grid_barrier` coherence & latency stress test.
