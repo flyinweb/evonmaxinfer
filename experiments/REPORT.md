@@ -67,6 +67,20 @@ Category breakdown (`bounded_think`):
   - NVMe save: `0.283s` (`636.23 MiB`)
   - **Fresh-process NVMe restore**: **`0.176s` (`687.9×` faster)**, `96/96 (100.0%)` exact parity, **Active Core `10.288 GiB`**, RSS `10.329 GiB`, **Swap `0.0 MB`**
 
-## 5. Reproduction
+## 5. Wave 10 (Stage 1): Empirical M1 Max Bandwidth Ceiling & Tail Fusions (`EVDN`, `EVFM`)
+
+Hardware probe (`256 MiB` contiguous 128-bit read-only `float4`, zero compute, zero barriers) established the **real M1 Max GPU streaming ceiling = `321.3 GB/s` (`80.3%` of `400 GB/s` nominal)** — and GGUF header accounting yields **`1.920 GB` active weights/token** (`~2.00 GB/tok` w/ 64K KV/state).
+
+| Wave | Change | Target Pre (t/s) | Target Dec (t/s) | Dispatches / Barriers | Eff. BW (`GB/s`) | % of `321.3 GB/s` | Parity / Status |
+| :--- | :--- | ---: | ---: | :---: | :---: | :---: | :--- |
+| `wave7c_thin_dense` | Baseline (`EVHC` + `EVBA` + `thin-dense`) | 548.76 | 42.85 | `1,909 / 1,348` | ~85.7 | 26.7% | `192/192 (dLP=0.0)` |
+| `wave10a_kquant_exact` | Wide `uint2` `Q4_K`/`Q5_K` + `N_R0_Q5_K=2` | 595.02 | 42.70 | `1,909 / 1,348` | ~85.4 | 26.6% | **REVERTED** (no decode gain, `dLP=1.13`) |
+| `wave10b_concurrency` | Manual early `expand` in `qwen4exp.cpp` | **609.48** | 42.99 | `1,909 / 1,426` (+78!) | ~86.0 | 26.8% | **REVERTED** (hurt `ggml` auto-reorderer) |
+| `wave10d_fusions_only` | **`EVDN` (`nt<=8`, `1/sqrt`) + `EVFM` (`nt<=8`)** | **597.27** | **43.18** | **`1,769 / 1,328`** (`-140` / `-20`) | **~86.4** | **26.9%** | **KEPT** (`192/192`, `mean top1 dLP=0.00196`, `max=0.040`) |
+
+**Key Engineering Finding (Why Stage 2 Is Mandatory):**
+Even after removing `140` Metal dispatches via `EVDN` (30L DeltaNet `RMSNorm+sigmoid(z)*`) and `EVFM` (40L FFN `moe + shexp*sigmoid(sg)`), **`ggml-metal` still fires `1,328` memory barriers per token** because every small tensor (`hc_mix`, `ssm_conv`, `q_norm`, `k_norm`, `moe_router`, `moe_swiglu`) is a separate graph node bouncing through DRAM. Breaking past **`~27%` → `55%–72%` (`180–230 GB/s`, Target `90–115 t/s`)** requires **Stage 2: pure Rust + Metal layer mega-kernels** directly inside `evonmaxinfer`.
+
+## 6. Reproduction
 
 All raw sanitized datasets live under `experiments/data/` and are indexed in `experiments/manifest.json`. See `experiments/scripts/` for parameterized benchmark runners.
