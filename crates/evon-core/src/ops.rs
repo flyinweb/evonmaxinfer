@@ -234,6 +234,99 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// Converts IEEE 754 `bfloat16` bits to `f32`.
+#[inline]
+#[must_use]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+/// Converts IEEE 754 `f32` to `bfloat16` (round-to-nearest-even).
+#[inline]
+#[must_use]
+pub fn f32_to_bf16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let round = ((bits >> 16) & 1).wrapping_add(0x7FFF);
+    (bits.wrapping_add(round) >> 16) as u16
+}
+
+/// Converts IEEE 754 `f32` to `f16` bits (round-to-nearest-even).
+#[inline]
+#[must_use]
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = (bits >> 16) & 0x8000;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return if mant == 0 {
+            (sign | 0x7C00) as u16
+        } else {
+            (sign | 0x7E00) as u16
+        };
+    }
+    let exp16 = exp - 127 + 15;
+    if exp16 >= 31 {
+        return (sign | 0x7C00) as u16;
+    }
+    if exp16 <= 0 {
+        if exp16 < -10 {
+            return sign as u16;
+        }
+        let m = (mant | 0x0080_0000) >> (1 - exp16);
+        let rounded = (m + 0x1000) >> 13;
+        return (sign | rounded) as u16;
+    }
+    let half_m = (mant + 0x0FFF + ((mant >> 13) & 1)) >> 13;
+    if half_m == 0x0400 {
+        let e = (exp16 + 1) as u32;
+        if e >= 31 {
+            return (sign | 0x7C00) as u16;
+        }
+        return (sign | (e << 10)) as u16;
+    }
+    (sign | ((exp16 as u32) << 10) | half_m) as u16
+}
+
+/// CPU reference matrix-vector product `y = W * x` for row-major little-endian `BF16` weights (`[k, n]`).
+pub fn matvec_bf16_ref(
+    w: &[u8],
+    x: &[f32],
+    k: usize,
+    n: usize,
+    out: &mut [f32],
+) -> Result<(), CoreError> {
+    if k == 0 || n == 0 || x.len() != k || out.len() != n {
+        return Err(CoreError::InvalidShape(format!(
+            "matvec BF16 shape mismatch (k={k}, n={n}, x={}, out={})",
+            x.len(),
+            out.len()
+        )));
+    }
+    let row_bytes = k
+        .checked_mul(2)
+        .ok_or_else(|| CoreError::InvalidShape("BF16 row_bytes overflow".into()))?;
+    let need = row_bytes
+        .checked_mul(n)
+        .ok_or_else(|| CoreError::InvalidShape("BF16 weights overflow".into()))?;
+    if w.len() < need {
+        return Err(CoreError::InvalidShape(format!(
+            "BF16 weights {} < required {need}",
+            w.len()
+        )));
+    }
+    for (r, dst) in out.iter_mut().enumerate() {
+        let row = &w[r * row_bytes..(r + 1) * row_bytes];
+        let mut acc = 0.0f32;
+        for (j, &xv) in x.iter().enumerate() {
+            let bits = u16::from_le_bytes([row[j * 2], row[j * 2 + 1]]);
+            acc += bf16_to_f32(bits) * xv;
+        }
+        *dst = acc;
+    }
+    Ok(())
+}
+
 /// Dequantizes a single GGML `Q8_0` row (`k` elements, multiple of 32).
 pub fn dequantize_q8_0_row(src: &[u8], k: usize) -> Result<Vec<f32>, CoreError> {
     if k == 0 || !k.is_multiple_of(32) {

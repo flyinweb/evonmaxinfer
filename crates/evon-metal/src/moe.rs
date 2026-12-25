@@ -162,6 +162,13 @@ pub struct PersistentMoeLayerDesc {
     pub _pad_moe: u32,
 }
 
+/// Execution mode for `kernel_evon_persistent_layer_pre_moe`.
+pub const PHASE_FULL_LAYER: u32 = 0;
+/// Run optional previous FFN `HC_POST`, then attention `hc_down` + `hc_up_mix -> OFF_MIXED`.
+pub const PHASE_ATTN_PRE_ONLY: u32 = 1;
+/// Run QSA attention `HC_POST` + `hc_ffn_norm`, then FFN HC + router + shexp.
+pub const PHASE_ATTN_POST_AND_FFN: u32 = 2;
+
 /// Argument struct matching `EvonPersistentLayerStepArgs`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -180,8 +187,8 @@ pub struct PersistentLayerStepArgs {
     pub finalize_only: u32,
     /// RMSNorm epsilon (`1e-6`).
     pub rms_eps: f32,
-    /// Explicit padding.
-    pub _pad: u32,
+    /// Execution phase (`PHASE_FULL_LAYER`, `PHASE_ATTN_PRE_ONLY`, or `PHASE_ATTN_POST_AND_FFN`).
+    pub phase_mode: u32,
 }
 
 /// Builds the combined Metal 3.2 source for `kernel_evon_persistent_moe_trunk_pass`.
@@ -464,7 +471,7 @@ impl MoePipelines {
                 do_prev_ffn_hc_post: u32::from(il > 0),
                 finalize_only: 0,
                 rms_eps,
-                _pad: 0,
+                phase_mode: PHASE_FULL_LAYER,
             };
             self.encode_persistent_layer_pre_moe(
                 enc,
@@ -532,7 +539,7 @@ impl MoePipelines {
             do_prev_ffn_hc_post: 1,
             finalize_only: 1,
             rms_eps,
-            _pad: 0,
+            phase_mode: PHASE_FULL_LAYER,
         };
         self.encode_persistent_layer_pre_moe(
             enc,

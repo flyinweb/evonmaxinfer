@@ -50,7 +50,7 @@ struct EvonPersistentLayerStepArgs {
     uint do_prev_ffn_hc_post; // 1 for il > 0 (or finalization)
     uint finalize_only;       // 1 after last layer's moe_down_merge
     float rms_eps;
-    uint _pad;
+    uint phase_mode;          // 0=FULL_LAYER, 1=ATTN_PRE_ONLY, 2=ATTN_POST_AND_FFN
 };
 
 [[max_total_threads_per_threadgroup(640)]]
@@ -91,7 +91,7 @@ kernel void kernel_evon_persistent_layer_pre_moe(
     device const EvonPersistentMoeLayerDesc &d = descs[args.layer_idx];
 
     // 0. Fuse previous layer's FFN HC_POST (+ current layer's hc_attn_norm) at dispatch head
-    if (args.do_prev_ffn_hc_post != 0u) {
+    if (args.do_prev_ffn_hc_post != 0u && args.phase_mode != 2u) {
         if (tg_id < 4u) {
             const uint base = tg_id * 2048u;
             const float inj_s = (scratch + OFF_INJ)[tg_id];
@@ -127,18 +127,52 @@ kernel void kernel_evon_persistent_layer_pre_moe(
         evon_grid_barrier(bar_count, bar_sense, n_tgs, tid, local_sense);
     }
 
-    // 1. Attn HC down (Q8_0 [8192, 260] + EVHC)
-    evp_hc_down_tg_coop(weights + d.hc_attn_down_off, scratch + OFF_XN, scratch + OFF_LO, scratch + OFF_INJ,
-                        tg_x, tg_id, n_tgs, tid, tpg, sg, n_sg, lane);
-    evon_grid_barrier(bar_count, bar_sense, n_tgs, tid, local_sense);
+    // 1. Attn HC down (Q8_0 [8192, 260] + EVHC) & 2. Attn HC up_mix (Q4_K [256, 8192])
+    if (args.phase_mode != 2u) {
+        evp_hc_down_tg_coop(weights + d.hc_attn_down_off, scratch + OFF_XN, scratch + OFF_LO, scratch + OFF_INJ,
+                            tg_x, tg_id, n_tgs, tid, tpg, sg, n_sg, lane);
+        evon_grid_barrier(bar_count, bar_sense, n_tgs, tid, local_sense);
 
-    // 2. Attn HC up_mix (Q4_K [256, 8192])
-    evp_load_tg(tg_x, scratch + OFF_LO, 256u, tid, tpg);
-    evp_hc_up_mix(weights + d.hc_attn_up_off, tg_x, scratch + OFF_XN, scratch + OFF_MIXED, sg_global, total_sg, lane);
-    evon_grid_barrier(bar_count, bar_sense, n_tgs, tid, local_sense);
+        evp_load_tg(tg_x, scratch + OFF_LO, 256u, tid, tpg);
+        evp_hc_up_mix(weights + d.hc_attn_up_off, tg_x, scratch + OFF_XN, scratch + OFF_MIXED, sg_global, total_sg, lane);
+        if (args.phase_mode == 1u) {
+            if (tg_id == 0u && tid == 0u) {
+                atomic_store_explicit(bar_sense, 0u, memory_order_relaxed);
+            }
+            return;
+        }
+        evon_grid_barrier(bar_count, bar_sense, n_tgs, tid, local_sense);
+    }
 
-    // 3. DeltaNet linear attention (is_recr == 1)
-    if (d.is_recr != 0u) {
+    // 3. DeltaNet linear attention (is_recr == 1) OR QSA Attn HC_POST + hc_ffn_norm (phase_mode == 2)
+    if (args.phase_mode == 2u) {
+        if (tg_id < 4u) {
+            const uint base = tg_id * 2048u;
+            const float inj_s = (scratch + OFF_INJ)[tg_id];
+            coherent(device) device float4 *rr4 = (coherent(device) device float4 *)((scratch + OFF_RES_HC) + base);
+            coherent(device) device const float4 *b4 = (coherent(device) device const float4 *)(scratch + OFF_BLK_OUT);
+            device const float4 *wr4 = (device const float4 *)((device const float *)(weights + d.hc_ffn_norm_off) + base);
+            coherent(device) device float4 *yr4 = (coherent(device) device float4 *)((scratch + OFF_XN) + base);
+
+            float sum_sq = 0.0f;
+            for (uint i = tid; i < 512u; i += tpg) {
+                const float4 v = fma(b4[i], inj_s, rr4[i]);
+                rr4[i] = v;
+                sum_sq = fma(dot(v, v), 1.0f, sum_sq);
+            }
+            sum_sq = simd_sum(sum_sq);
+            if (lane == 0u) tg_red[sg] = sum_sq;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float total_sq = (sg == 0u) ? simd_sum(lane < n_sg ? tg_red[lane] : 0.0f) : 0.0f;
+            if (tid == 0u) tg_scalar[0] = 1.0f / sqrt(total_sq / 2048.0f + eps);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float inv_rms = tg_scalar[0];
+            for (uint i = tid; i < 512u; i += tpg) {
+                yr4[i] = (rr4[i] * inv_rms) * wr4[i];
+            }
+        }
+        evon_grid_barrier(bar_count, bar_sense, n_tgs, tid, local_sense);
+    } else if (d.is_recr != 0u) {
         evp_load_tg(tg_x, scratch + OFF_MIXED, 2048u, tid, tpg);
         device const uchar *w_qkv = weights + d.attn_qkv_gate_off;
         for (uint row0 = sg_global * 4u; row0 < 12288u; row0 += total_sg * 4u) {

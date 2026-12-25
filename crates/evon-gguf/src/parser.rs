@@ -38,14 +38,25 @@ pub enum GgufMetadataValue {
     Bool(bool),
     /// UTF-8 string scalar.
     String(String),
-    /// Array summary (element type ID and count) for zero-bloat header parsing.
+    /// Array summary (element type ID and count) for large or string arrays.
     ArraySummary {
         /// GGUF element type tag.
         elem_type: u32,
         /// Number of elements.
         len: u64,
     },
+    /// Small unsigned integer array (`len <= 256`, widened to `u64`).
+    UintArray(Vec<u64>),
+    /// Small signed integer array (`len <= 256`, widened to `i64`).
+    IntArray(Vec<i64>),
+    /// Small floating-point array (`len <= 256`, widened to `f64`).
+    FloatArray(Vec<f64>),
+    /// Small boolean array (`len <= 256`).
+    BoolArray(Vec<bool>),
 }
+
+/// Maximum array length parsed inline from GGUF metadata headers.
+const MAX_INLINE_ARRAY_LEN: u64 = 256;
 
 /// Memory-mapped GGUF v3 shard.
 pub struct GgufFile {
@@ -160,6 +171,63 @@ impl<'a> Cursor<'a> {
             9 => {
                 let elem_type = self.u32()?;
                 let len = self.u64()?;
+                if len <= MAX_INLINE_ARRAY_LEN {
+                    let n = len as usize;
+                    match elem_type {
+                        0 | 2 | 4 | 10 => {
+                            let mut v = Vec::with_capacity(n);
+                            for _ in 0..n {
+                                let x = match elem_type {
+                                    0 => u64::from(self.u8()?),
+                                    2 => u64::from(u16::from_le_bytes(
+                                        self.take(2)?.try_into().unwrap(),
+                                    )),
+                                    4 => u64::from(self.u32()?),
+                                    10 => self.u64()?,
+                                    _ => unreachable!(),
+                                };
+                                v.push(x);
+                            }
+                            return Ok(GgufMetadataValue::UintArray(v));
+                        }
+                        1 | 3 | 5 | 11 => {
+                            let mut v = Vec::with_capacity(n);
+                            for _ in 0..n {
+                                let x = match elem_type {
+                                    1 => i64::from(self.u8()? as i8),
+                                    3 => i64::from(i16::from_le_bytes(
+                                        self.take(2)?.try_into().unwrap(),
+                                    )),
+                                    5 => i64::from(self.u32()? as i32),
+                                    11 => self.i64()?,
+                                    _ => unreachable!(),
+                                };
+                                v.push(x);
+                            }
+                            return Ok(GgufMetadataValue::IntArray(v));
+                        }
+                        6 | 12 => {
+                            let mut v = Vec::with_capacity(n);
+                            for _ in 0..n {
+                                let x = match elem_type {
+                                    6 => f64::from(self.f32()?),
+                                    12 => self.f64()?,
+                                    _ => unreachable!(),
+                                };
+                                v.push(x);
+                            }
+                            return Ok(GgufMetadataValue::FloatArray(v));
+                        }
+                        7 => {
+                            let mut v = Vec::with_capacity(n);
+                            for _ in 0..n {
+                                v.push(self.u8()? != 0);
+                            }
+                            return Ok(GgufMetadataValue::BoolArray(v));
+                        }
+                        _ => {}
+                    }
+                }
                 for _ in 0..len {
                     self.skip_scalar(elem_type)?;
                 }
@@ -304,6 +372,54 @@ impl GgufFile {
     pub fn file_len(&self) -> usize {
         self.mmap.len()
     }
+
+    /// Reads an unsigned integer metadata value (`Uint` or non-negative `Int`).
+    #[must_use]
+    pub fn meta_u64(&self, key: &str) -> Option<u64> {
+        match self.metadata.get(key)? {
+            GgufMetadataValue::Uint(v) => Some(*v),
+            GgufMetadataValue::Int(v) if *v >= 0 => Some(*v as u64),
+            _ => None,
+        }
+    }
+
+    /// Reads a floating-point metadata value.
+    #[must_use]
+    pub fn meta_f64(&self, key: &str) -> Option<f64> {
+        match self.metadata.get(key)? {
+            GgufMetadataValue::Float(v) => Some(*v),
+            GgufMetadataValue::Uint(v) => Some(*v as f64),
+            GgufMetadataValue::Int(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
+
+    /// Reads an inline unsigned integer array metadata value (`len <= 256`).
+    #[must_use]
+    pub fn meta_u64_array(&self, key: &str) -> Option<&[u64]> {
+        match self.metadata.get(key)? {
+            GgufMetadataValue::UintArray(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Reads an inline signed integer array metadata value (`len <= 256`).
+    #[must_use]
+    pub fn meta_i64_array(&self, key: &str) -> Option<&[i64]> {
+        match self.metadata.get(key)? {
+            GgufMetadataValue::IntArray(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Reads an inline boolean array metadata value (`len <= 256`).
+    #[must_use]
+    pub fn meta_bool_array(&self, key: &str) -> Option<&[bool]> {
+        match self.metadata.get(key)? {
+            GgufMetadataValue::BoolArray(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +479,66 @@ mod tests {
         assert_eq!(g.tensor_exact_bytes(t).unwrap(), bytes);
         let off = g.tensor_file_offset(t).unwrap();
         assert_eq!(&g.as_bytes()[off as usize..off as usize + 16], bytes);
+    }
+
+    #[test]
+    fn parses_inline_small_arrays_and_summarizes_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arrays.gguf");
+        let mut f = File::create(&path).unwrap();
+        f.write_all(GGUF_MAGIC).unwrap();
+        f.write_all(&3u32.to_le_bytes()).unwrap();
+        f.write_all(&0u64.to_le_bytes()).unwrap(); // n_tensors
+        f.write_all(&4u64.to_le_bytes()).unwrap(); // n_kv
+
+        let write_key = |f: &mut File, k: &str| {
+            f.write_all(&(k.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(k.as_bytes()).unwrap();
+        };
+
+        // UintArray [1, 3, 5] (type 4 = u32)
+        write_key(&mut f, "u_arr");
+        f.write_all(&9u32.to_le_bytes()).unwrap();
+        f.write_all(&4u32.to_le_bytes()).unwrap();
+        f.write_all(&3u64.to_le_bytes()).unwrap();
+        for v in [1u32, 3, 5] {
+            f.write_all(&v.to_le_bytes()).unwrap();
+        }
+
+        // IntArray [-2, 0, 11] (type 5 = i32)
+        write_key(&mut f, "i_arr");
+        f.write_all(&9u32.to_le_bytes()).unwrap();
+        f.write_all(&5u32.to_le_bytes()).unwrap();
+        f.write_all(&3u64.to_le_bytes()).unwrap();
+        for v in [-2i32, 0, 11] {
+            f.write_all(&v.to_le_bytes()).unwrap();
+        }
+
+        // BoolArray [true, false, true] (type 7 = bool)
+        write_key(&mut f, "b_arr");
+        f.write_all(&9u32.to_le_bytes()).unwrap();
+        f.write_all(&7u32.to_le_bytes()).unwrap();
+        f.write_all(&3u64.to_le_bytes()).unwrap();
+        f.write_all(&[1u8, 0, 1]).unwrap();
+
+        // Large array (len = 300 > 256) falls back to ArraySummary
+        write_key(&mut f, "big_arr");
+        f.write_all(&9u32.to_le_bytes()).unwrap();
+        f.write_all(&4u32.to_le_bytes()).unwrap();
+        f.write_all(&300u64.to_le_bytes()).unwrap();
+        f.write_all(&vec![0u8; 300 * 4]).unwrap();
+
+        let g = GgufFile::open(&path).unwrap();
+        assert_eq!(g.meta_u64_array("u_arr"), Some(&[1u64, 3, 5][..]));
+        assert_eq!(g.meta_i64_array("i_arr"), Some(&[-2i64, 0, 11][..]));
+        assert_eq!(g.meta_bool_array("b_arr"), Some(&[true, false, true][..]));
+        assert!(matches!(
+            g.metadata.get("big_arr"),
+            Some(GgufMetadataValue::ArraySummary {
+                elem_type: 4,
+                len: 300
+            })
+        ));
     }
 
     #[test]

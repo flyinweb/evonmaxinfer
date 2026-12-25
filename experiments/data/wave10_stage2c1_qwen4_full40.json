@@ -1,0 +1,81 @@
+{
+  "benchmarks": [
+    {
+      "active_bytes_per_tok": 1913118720,
+      "bw_gbs": 87.66575066598722,
+      "kv_mode": "HadamardQ4_0",
+      "label": "pos64_had_q4_0",
+      "max_ctx": 128,
+      "median_ms": 21.822875016368926,
+      "pct_ceil_321_3": 27.28470297727582,
+      "pct_nom_400_0": 21.916437666496805,
+      "phys_footprint_gib": 0.08091816306114197,
+      "seq_pos": 63,
+      "state_mib": 66.70703125,
+      "tok_per_s": 45.823476478233
+    },
+    {
+      "active_bytes_per_tok": 1966506880,
+      "bw_gbs": 72.22513586528139,
+      "kv_mode": "HadamardQ4_0",
+      "label": "ctx64k_sparse_had_q4_0",
+      "max_ctx": 65536,
+      "median_ms": 27.227458369452506,
+      "pct_ceil_321_3": 22.479033882751754,
+      "pct_nom_400_0": 18.056283966320347,
+      "phys_footprint_gib": 0.47103991359472275,
+      "seq_pos": 65535,
+      "state_mib": 465.92578125,
+      "tok_per_s": 36.72762938173976
+    },
+    {
+      "active_bytes_per_tok": 1977648000,
+      "bw_gbs": 71.5093613624146,
+      "kv_mode": "HadamardQ4_0",
+      "label": "ctx82k_sparse_had_q4_0",
+      "max_ctx": 82944,
+      "median_ms": 27.655791665893048,
+      "pct_ceil_321_3": 22.256259372055585,
+      "pct_nom_400_0": 17.87734034060365,
+      "phys_footprint_gib": 0.5749523565173149,
+      "seq_pos": 82943,
+      "state_mib": 572.17578125,
+      "tok_per_s": 36.158791333146546
+    }
+  ],
+  "device": "Apple M1 Max",
+  "model_layers": 40,
+  "n_gdn_layers": 30,
+  "n_qsa_layers": 10,
+  "parity": {
+    "full40_5tok_f16_vs_had_q4_0": {
+      "argmax_f16": 264,
+      "argmax_had_q4_0": 11,
+      "argmax_match": false,
+      "cosine_sim": 0.9896227574347557,
+      "kld": 0.0572789664765017,
+      "llama_server_f16_ref_top1_id": 264,
+      "llama_server_f16_ref_top1_logprob": -3.6149,
+      "llama_server_f16_ref_top2_id": 11,
+      "llama_server_f16_ref_top2_logprob": -3.8347,
+      "llama_server_f16_top1_match": true
+    },
+    "output_hc_max_rel": 6.1513696891779546e-6,
+    "ple_blk1_max_rel": 2.2754518624878983e-7,
+    "qsa_blk3_6step_max_rel": {
+      "F16": 0.00005811242590425536,
+      "HadamardQ4_0": 1.4489681916529662e-6
+    },
+    "token_embd_iq4_nl_max_rel": 0.0
+  },
+  "ple_cache_stats": {
+    "cached_bytes": 5760,
+    "evictions": 0,
+    "hits": 144,
+    "misses": 80
+  },
+  "ple_layers": [
+    1
+  ],
+  "stage": "wave10_stage2c1_qwen4_full40"
+}
