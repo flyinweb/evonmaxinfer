@@ -7,6 +7,7 @@
 use evon_core::CoreError;
 
 pub mod mega;
+pub mod moe;
 pub mod persistent;
 
 /// Embedded Metal source for `HyperHadamard-256` rotation kernels.
@@ -24,8 +25,16 @@ pub const SHADER_MEGA_DECODE: &str = include_str!("../shaders/evon_mega_decode.m
 /// Embedded Metal source for Stage 2B-1 persistent single-dispatch device-barrier decode mega-kernel.
 pub const SHADER_PERSISTENT_DECODE: &str = include_str!("../shaders/evon_persistent_decode.metal");
 
+/// Embedded Metal source for Stage 2B-2 zero-copy sparse MoE IQ kernels.
+pub const SHADER_MOE_IQ: &str = include_str!("../shaders/evon_moe_iq.metal");
+
 #[cfg(target_os = "macos")]
 pub use mega::{command_buffer_gpu_seconds, MegaPipelines, ZeroCopyMmapView};
+#[cfg(target_os = "macos")]
+pub use moe::{
+    build_persistent_moe_source, moe_scratch_layout, MoeDownMergeArgs, MoeGateUpArgs, MoePipelines,
+    MoeRouteArgs, PersistentLayerStepArgs, PersistentMoeLayerDesc,
+};
 #[cfg(target_os = "macos")]
 pub use persistent::{PersistentDecodeArgs, PersistentLayerDesc, PersistentPipelines};
 
@@ -58,8 +67,9 @@ mod macos_impl {
 
     use super::{
         mega::{MegaPipelines, ZeroCopyMmapView},
+        moe::{build_persistent_moe_source, MoePipelines},
         persistent::{BarrierStressArgs, PersistentPipelines},
-        MetalError, SHADER_DECODE_FUSE, SHADER_HYPER_HADAMARD, SHADER_MEGA_DECODE,
+        MetalError, SHADER_DECODE_FUSE, SHADER_HYPER_HADAMARD, SHADER_MEGA_DECODE, SHADER_MOE_IQ,
         SHADER_PERSISTENT_DECODE, SHADER_QSA_SELVEC,
     };
 
@@ -127,6 +137,7 @@ mod macos_impl {
         p_selvec: ComputePipelineState,
         mega: MegaPipelines,
         persistent: PersistentPipelines,
+        moe: MoePipelines,
     }
 
     impl EvonMetalContext {
@@ -151,6 +162,13 @@ mod macos_impl {
             let lib_persistent = device
                 .new_library_with_source(SHADER_PERSISTENT_DECODE, &opts)
                 .map_err(MetalError::Compile)?;
+            let lib_moe = device
+                .new_library_with_source(SHADER_MOE_IQ, &opts)
+                .map_err(MetalError::Compile)?;
+            let pmoe_src = build_persistent_moe_source(SHADER_PERSISTENT_DECODE, SHADER_MOE_IQ);
+            let lib_pmoe = device
+                .new_library_with_source(&pmoe_src, &opts)
+                .map_err(MetalError::Compile)?;
 
             let make_pipe = |lib: &metal::Library, name: &str| -> Result<_, MetalError> {
                 let func = lib.get_function(name, None).map_err(MetalError::Compile)?;
@@ -161,6 +179,7 @@ mod macos_impl {
 
             let mega = MegaPipelines::from_library(&device, &lib_mega)?;
             let persistent = PersistentPipelines::from_library(&device, &lib_persistent)?;
+            let moe = MoePipelines::from_libraries(&device, &lib_moe, &lib_pmoe)?;
 
             Ok(Self {
                 device: device.clone(),
@@ -175,6 +194,7 @@ mod macos_impl {
                 p_selvec: make_pipe(&lib_qsa, "kernel_evon_qsa_selvec")?,
                 mega,
                 persistent,
+                moe,
             })
         }
 
@@ -200,6 +220,12 @@ mod macos_impl {
         #[must_use]
         pub fn persistent(&self) -> &PersistentPipelines {
             &self.persistent
+        }
+
+        /// Returns the precompiled Stage 2B-2 sparse MoE IQ and persistent MoE trunk pipelines.
+        #[must_use]
+        pub fn moe(&self) -> &MoePipelines {
+            &self.moe
         }
 
         /// Runs the cross-core `evon_grid_barrier` coherence & latency stress test.

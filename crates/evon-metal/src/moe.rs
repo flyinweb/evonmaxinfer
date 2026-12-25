@@ -1,0 +1,751 @@
+//! Wave 10 Stage 2B-2 zero-copy sparse MoE IQ Metal pipelines (`IQ2_XXS`/`IQ2_XS`/`IQ1_S`/`IQ1_M`)
+//! and persistent single-dispatch MoE trunk integration.
+
+#[cfg(target_os = "macos")]
+use std::mem;
+
+#[cfg(target_os = "macos")]
+use evon_core::DType;
+#[cfg(target_os = "macos")]
+use metal::{
+    BufferRef, ComputeCommandEncoderRef, ComputePipelineState, DeviceRef, Library, MTLSize,
+};
+
+#[cfg(target_os = "macos")]
+use crate::MetalError;
+
+/// Embedded Metal source fragment appended to `SHADER_PERSISTENT_DECODE` + stripped `SHADER_MOE_IQ`.
+pub const SHADER_PERSISTENT_MOE_ENTRY: &str = include_str!("persistent_moe_entry.metal.inc");
+
+/// Extended scratch layout (`f32` elements, total `43_008` floats ≈ `168 KiB`) for persistent MoE.
+pub mod moe_scratch_layout {
+    pub use crate::persistent::scratch_layout::*;
+    /// Sparse MoE intermediate SwiGLU activations `[8 * 512 = 4096]`.
+    pub const OFF_MOE_MID: usize = 38_400;
+    /// Selected expert IDs `[8]` (padded to `16` `u32` slots).
+    pub const OFF_MOE_EXP_IDS: usize = 42_496;
+    /// Selected normalized expert weights `[8]` (padded to `16` `f32` slots).
+    pub const OFF_MOE_EXP_W: usize = 42_512;
+    /// Total scratch buffer length in `f32` elements (`168 KiB`).
+    pub const TOTAL_MOE_FLOATS: usize = 43_008;
+}
+
+/// Argument struct matching `EvonIqMvArgs` in `evon_moe_iq.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IqMvArgs {
+    /// Input vector length (multiple of 256).
+    pub k: u32,
+    /// Output row count.
+    pub n: u32,
+    /// Expert index inside a 3D GGML `*_exps` tensor (`0` for 2D matrices).
+    pub expert_id: u32,
+    /// Low 32 bits of byte stride per expert slice.
+    pub expert_stride_bytes_lo: u32,
+    /// High 32 bits of byte stride per expert slice.
+    pub expert_stride_bytes_hi: u32,
+    /// Explicit padding.
+    pub _pad: u32,
+}
+
+/// Argument struct matching `EvonMoeRouteArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeRouteArgs {
+    /// Total number of experts (`256`).
+    pub n_expert: u32,
+    /// Active top-K experts (`8`).
+    pub top_k: u32,
+    /// Explicit padding.
+    pub _pad0: u32,
+    /// Explicit padding.
+    pub _pad1: u32,
+}
+
+/// Argument struct matching `EvonMoeGateUpArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeGateUpArgs {
+    /// Input embedding width (`2048`).
+    pub k: u32,
+    /// Per-expert intermediate FFN width (`512`).
+    pub n_ff: u32,
+    /// Active top-K experts (`8`).
+    pub top_k: u32,
+    /// GGML dtype ID (`16=IQ2_XXS`, `19=IQ1_S`, `29=IQ1_M`, `12=Q4_K`).
+    pub dtype: u32,
+    /// Byte stride between adjacent experts in `gate_exps` / `up_exps`.
+    pub expert_bytes: u64,
+}
+
+/// Argument struct matching `EvonMoeDownMergeArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeDownMergeArgs {
+    /// Per-expert intermediate FFN width (`512`).
+    pub k: u32,
+    /// Output embedding width (`2048`).
+    pub n: u32,
+    /// Active top-K experts (`8`).
+    pub top_k: u32,
+    /// GGML dtype ID (`16=IQ2_XXS`, `17=IQ2_XS`, `12=Q4_K`).
+    pub dtype: u32,
+    /// `1` to add `shexp_in[row]` into `blk_out[row]`, `0` otherwise.
+    pub has_shexp: u32,
+    /// Explicit padding.
+    pub _pad: u32,
+    /// Byte stride between adjacent experts in `down_exps`.
+    pub expert_bytes: u64,
+}
+
+/// Per-layer descriptor matching `EvonPersistentMoeLayerDesc` in `persistent_moe_entry.metal.inc`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PersistentMoeLayerDesc {
+    /// `1` for DeltaNet linear-attention layers, `0` for QSA layers.
+    pub is_recr: u32,
+    /// Dense slot index (`0..29`) into DeltaNet state / conv buffers.
+    pub gdn_slot: u32,
+    /// `hc_attn_down_inject.weight` (`Q8_0 [8192, 260]`).
+    pub hc_attn_down_off: u64,
+    /// `hc_attn_up.weight` (`Q4_K [256, 8192]`).
+    pub hc_attn_up_off: u64,
+    /// `hc_attn_norm.weight` (`F32 [8192]`).
+    pub hc_attn_norm_off: u64,
+    /// `hc_ffn_down_inject.weight` (`Q8_0 [8192, 260]`).
+    pub hc_ffn_down_off: u64,
+    /// `hc_ffn_up.weight` (`Q4_K [256, 8192]`).
+    pub hc_ffn_up_off: u64,
+    /// `hc_ffn_norm.weight` (`F32 [8192]`).
+    pub hc_ffn_norm_off: u64,
+    /// `attn_qkv_gate.weight` (`Q4_K [2048, 12288]`).
+    pub attn_qkv_gate_off: u64,
+    /// `ssm_beta_alpha.weight` (`Q8_0 [2048, 64]`).
+    pub ssm_beta_alpha_off: u64,
+    /// `ssm_conv1d.weight` (`F32 [4, 8192]`).
+    pub ssm_conv1d_off: u64,
+    /// `ssm_dt.bias` (`F32 [32]`).
+    pub ssm_dt_off: u64,
+    /// `ssm_a` (`F32 [32]`).
+    pub ssm_a_off: u64,
+    /// `ssm_norm.weight` (`F32 [128]`).
+    pub ssm_norm_off: u64,
+    /// `ssm_out.weight` (`Q4_K [4096, 2048]`).
+    pub ssm_out_off: u64,
+    /// `ffn_gate_inp.weight` (`F32 [2048, 256]`).
+    pub ffn_gate_inp_off: u64,
+    /// `ffn_gate_inp_shexp.weight` (`F32 [2048]`).
+    pub ffn_gate_inp_shexp_off: u64,
+    /// `ffn_gate_shexp.weight` (`Q8_0 [2048, 512]`).
+    pub ffn_gate_shexp_off: u64,
+    /// `ffn_up_shexp.weight` (`Q8_0 [2048, 512]`).
+    pub ffn_up_shexp_off: u64,
+    /// `ffn_down_shexp.weight` (`Q8_0 [512, 2048]`).
+    pub ffn_down_shexp_off: u64,
+    /// `ffn_gate_exps.weight` (`[2048, 512, 256]`).
+    pub ffn_gate_exps_off: u64,
+    /// `ffn_up_exps.weight` (`[2048, 512, 256]`).
+    pub ffn_up_exps_off: u64,
+    /// `ffn_down_exps.weight` (`[512, 2048, 256]`).
+    pub ffn_down_exps_off: u64,
+    /// Byte stride per expert in `ffn_gate_exps` / `ffn_up_exps`.
+    pub moe_gate_exp_bytes: u64,
+    /// Byte stride per expert in `ffn_down_exps`.
+    pub moe_down_exp_bytes: u64,
+    /// GGML dtype ID for `ffn_gate_exps` / `ffn_up_exps`.
+    pub moe_gate_dtype: u32,
+    /// GGML dtype ID for `ffn_down_exps`.
+    pub moe_down_dtype: u32,
+    /// Per-expert FFN intermediate width (`512`).
+    pub n_ff_exp: u32,
+    /// Explicit padding.
+    pub _pad_moe: u32,
+}
+
+/// Argument struct matching `EvonPersistentLayerStepArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PersistentLayerStepArgs {
+    /// Current trunk layer index (`0..39`).
+    pub layer_idx: u32,
+    /// Resident persistent threadgroup count (`32` on M1 Max).
+    pub n_tgs: u32,
+    /// Total MoE experts (`256`).
+    pub n_expert: u32,
+    /// Active experts per token (`8`).
+    pub top_k: u32,
+    /// `1` to fuse previous layer's FFN `HC_POST` (+ current `hc_attn_norm`).
+    pub do_prev_ffn_hc_post: u32,
+    /// `1` after the final layer's `moe_down_merge` to apply final FFN `HC_POST` only.
+    pub finalize_only: u32,
+    /// RMSNorm epsilon (`1e-6`).
+    pub rms_eps: f32,
+    /// Explicit padding.
+    pub _pad: u32,
+}
+
+/// Builds the combined Metal 3.2 source for `kernel_evon_persistent_moe_trunk_pass`.
+#[must_use]
+pub fn build_persistent_moe_source(persistent_decode_src: &str, moe_iq_src: &str) -> String {
+    let stripped_moe: String = moe_iq_src
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t != "#include <metal_stdlib>" && t != "using namespace metal;"
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{persistent_decode_src}\n{stripped_moe}\n{SHADER_PERSISTENT_MOE_ENTRY}")
+}
+
+/// Precompiled standalone IQ matvec & sparse MoE pipelines.
+#[cfg(target_os = "macos")]
+pub struct MoePipelines {
+    /// `IQ2_XXS` matvec (halfwarp for `K=512`, full warp NR0=2 for `K>=1024`).
+    pub mv_iq2_xxs: ComputePipelineState,
+    /// `IQ2_XS` matvec (halfwarp for `K=512`, full warp NR0=2 for `K>=1024`).
+    pub mv_iq2_xs: ComputePipelineState,
+    /// `IQ1_S` matvec (halfwarp for `K=512`, full warp NR0=2 for `K>=1024`).
+    pub mv_iq1_s: ComputePipelineState,
+    /// `IQ1_M` matvec (halfwarp for `K=512`, full warp NR0=2 for `K>=1024`).
+    pub mv_iq1_m: ComputePipelineState,
+    /// Deterministic `softmax(256) -> top-8 -> normalize` router.
+    pub route_top8: ComputePipelineState,
+    /// Fused top-8 sparse MoE `gate + up + SiLU`.
+    pub gate_up_silu: ComputePipelineState,
+    /// Fused top-8 sparse MoE `down + weighted sum + EVFM merge`.
+    pub down_merge: ComputePipelineState,
+    /// Spill-free single-layer persistent dense core + router (`STKL=0, STKS=0`).
+    pub persistent_layer_pre_moe: ComputePipelineState,
+}
+
+#[cfg(target_os = "macos")]
+impl MoePipelines {
+    /// Compiles Stage 2B-2 MoE pipelines from `evon_moe_iq.metal` and combined persistent MoE source.
+    pub fn from_libraries(
+        device: &DeviceRef,
+        lib_moe: &Library,
+        lib_pmoe: &Library,
+    ) -> Result<Self, MetalError> {
+        let make = |lib: &Library, name: &str| -> Result<ComputePipelineState, MetalError> {
+            let f = lib.get_function(name, None).map_err(MetalError::Compile)?;
+            device
+                .new_compute_pipeline_state_with_function(&f)
+                .map_err(MetalError::Compile)
+        };
+        Ok(Self {
+            mv_iq2_xxs: make(lib_moe, "kernel_evon_mv_iq2_xxs_f32")?,
+            mv_iq2_xs: make(lib_moe, "kernel_evon_mv_iq2_xs_f32")?,
+            mv_iq1_s: make(lib_moe, "kernel_evon_mv_iq1_s_f32")?,
+            mv_iq1_m: make(lib_moe, "kernel_evon_mv_iq1_m_f32")?,
+            route_top8: make(lib_moe, "kernel_evon_moe_route_top8")?,
+            gate_up_silu: make(lib_moe, "kernel_evon_moe_gate_up_silu")?,
+            down_merge: make(lib_moe, "kernel_evon_moe_down_merge")?,
+            persistent_layer_pre_moe: make(lib_pmoe, "kernel_evon_persistent_layer_pre_moe")?,
+        })
+    }
+
+    /// Selects the compiled IQ matvec pipeline for `dtype`.
+    #[must_use]
+    pub fn mv_pipeline(&self, dtype: DType) -> Option<&ComputePipelineState> {
+        match dtype {
+            DType::Iq2Xxs => Some(&self.mv_iq2_xxs),
+            DType::Iq2Xs => Some(&self.mv_iq2_xs),
+            DType::Iq1S => Some(&self.mv_iq1_s),
+            DType::Iq1M => Some(&self.mv_iq1_m),
+            _ => None,
+        }
+    }
+
+    /// Encodes a zero-copy IQ matvec dispatch (`expert_id = 0` for 2D tensors).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_mv_iq(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        dtype: DType,
+        weights: (&BufferRef, u64),
+        x: (&BufferRef, u64),
+        y: (&BufferRef, u64),
+        k: u32,
+        n: u32,
+        expert_id: u32,
+        expert_stride_bytes: u64,
+        n_tgs: u64,
+        threads_per_tg: u64,
+    ) -> Result<(), MetalError> {
+        let pipe = self
+            .mv_pipeline(dtype)
+            .ok_or_else(|| MetalError::Compile(format!("unsupported IQ dtype {dtype:?}")))?;
+        let args = IqMvArgs {
+            k,
+            n,
+            expert_id,
+            expert_stride_bytes_lo: expert_stride_bytes as u32,
+            expert_stride_bytes_hi: (expert_stride_bytes >> 32) as u32,
+            _pad: 0,
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_bytes(
+            0,
+            mem::size_of::<IqMvArgs>() as u64,
+            (&args as *const IqMvArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights.0), weights.1);
+        enc.set_buffer(2, Some(x.0), x.1);
+        enc.set_buffer(3, Some(y.0), y.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs, 1, 1),
+            MTLSize::new(threads_per_tg, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Encodes deterministic `softmax(n_expert) -> top_k -> normalize`.
+    pub fn encode_route_top8(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        logits: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        exp_w: (&BufferRef, u64),
+        n_expert: u32,
+        top_k: u32,
+    ) {
+        let args = MoeRouteArgs {
+            n_expert,
+            top_k,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        enc.set_compute_pipeline_state(&self.route_top8);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeRouteArgs>() as u64,
+            (&args as *const MoeRouteArgs).cast(),
+        );
+        enc.set_buffer(1, Some(logits.0), logits.1);
+        enc.set_buffer(2, Some(exp_ids.0), exp_ids.1);
+        enc.set_buffer(3, Some(exp_w.0), exp_w.1);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(32, 1, 1));
+    }
+
+    /// Encodes fused top-K sparse MoE `gate + up + SiLU`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gate_up_silu(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeGateUpArgs,
+        w_gate: (&BufferRef, u64),
+        w_up: (&BufferRef, u64),
+        mixed: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        moe_mid: (&BufferRef, u64),
+        n_tgs: u64,
+        threads_per_tg: u64,
+    ) {
+        enc.set_compute_pipeline_state(&self.gate_up_silu);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeGateUpArgs>() as u64,
+            (args as *const MoeGateUpArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_gate.0), w_gate.1);
+        enc.set_buffer(2, Some(w_up.0), w_up.1);
+        enc.set_buffer(3, Some(mixed.0), mixed.1);
+        enc.set_buffer(4, Some(exp_ids.0), exp_ids.1);
+        enc.set_buffer(5, Some(moe_mid.0), moe_mid.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs, 1, 1),
+            MTLSize::new(threads_per_tg, 1, 1),
+        );
+    }
+
+    /// Encodes fused top-K sparse MoE `down + weighted sum + EVFM merge`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_down_merge(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeDownMergeArgs,
+        w_down: (&BufferRef, u64),
+        moe_mid: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        exp_w: (&BufferRef, u64),
+        shexp_in: (&BufferRef, u64),
+        blk_out: (&BufferRef, u64),
+        n_tgs: u64,
+        threads_per_tg: u64,
+    ) {
+        enc.set_compute_pipeline_state(&self.down_merge);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeDownMergeArgs>() as u64,
+            (args as *const MoeDownMergeArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_down.0), w_down.1);
+        enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
+        enc.set_buffer(3, Some(exp_ids.0), exp_ids.1);
+        enc.set_buffer(4, Some(exp_w.0), exp_w.1);
+        enc.set_buffer(5, Some(shexp_in.0), shexp_in.1);
+        enc.set_buffer(6, Some(blk_out.0), blk_out.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs, 1, 1),
+            MTLSize::new(threads_per_tg, 1, 1),
+        );
+    }
+
+    /// Encodes one spill-free persistent dense-core + top-8 router step (or final `HC_POST`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_persistent_layer_pre_moe(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &PersistentLayerStepArgs,
+        descs: (&BufferRef, u64),
+        weights: (&BufferRef, u64),
+        scratch: (&BufferRef, u64),
+        conv_in: (&BufferRef, u64),
+        conv_out: (&BufferRef, u64),
+        ssm_state: (&BufferRef, u64),
+        bar_state: (&BufferRef, u64),
+        threads_per_tg: u64,
+    ) {
+        enc.set_compute_pipeline_state(&self.persistent_layer_pre_moe);
+        enc.set_bytes(
+            0,
+            mem::size_of::<PersistentLayerStepArgs>() as u64,
+            (args as *const PersistentLayerStepArgs).cast(),
+        );
+        enc.set_buffer(1, Some(descs.0), descs.1);
+        enc.set_buffer(2, Some(weights.0), weights.1);
+        enc.set_buffer(3, Some(scratch.0), scratch.1);
+        enc.set_buffer(4, Some(conv_in.0), conv_in.1);
+        enc.set_buffer(5, Some(conv_out.0), conv_out.1);
+        enc.set_buffer(6, Some(ssm_state.0), ssm_state.1);
+        enc.set_buffer(7, Some(bar_state.0), bar_state.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(args.n_tgs), 1, 1),
+            MTLSize::new(threads_per_tg, 1, 1),
+        );
+    }
+
+    /// Encodes the full 40L spill-free persistent-core + sparse MoE + `lm_head` decode graph
+    /// inside a single `ComputeCommandEncoder` (3 dispatches/layer + final `HC_POST` + `lm_head`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_40l_moe_decode(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        mega: &crate::MegaPipelines,
+        layer_descs: &[PersistentMoeLayerDesc],
+        descs_buf: (&BufferRef, u64),
+        weights: (&BufferRef, u64),
+        scratch: (&BufferRef, u64),
+        conv_in: (&BufferRef, u64),
+        conv_out: (&BufferRef, u64),
+        ssm_state: (&BufferRef, u64),
+        bar_state: (&BufferRef, u64),
+        logits_out: (&BufferRef, u64),
+        output_weight_off: u64,
+        n_expert: u32,
+        top_k: u32,
+        rms_eps: f32,
+        pre_moe_tpg: u64,
+    ) {
+        let scratch_buf = scratch.0;
+        let off_mixed = (moe_scratch_layout::OFF_MIXED * 4) as u64 + scratch.1;
+        let off_blk_out = (moe_scratch_layout::OFF_BLK_OUT * 4) as u64 + scratch.1;
+        let off_moe_mid = (moe_scratch_layout::OFF_MOE_MID * 4) as u64 + scratch.1;
+        let off_exp_ids = (moe_scratch_layout::OFF_MOE_EXP_IDS * 4) as u64 + scratch.1;
+        let off_exp_w = (moe_scratch_layout::OFF_MOE_EXP_W * 4) as u64 + scratch.1;
+
+        for (il, desc) in layer_descs.iter().enumerate() {
+            let step = PersistentLayerStepArgs {
+                layer_idx: il as u32,
+                n_tgs: 32,
+                n_expert,
+                top_k,
+                do_prev_ffn_hc_post: u32::from(il > 0),
+                finalize_only: 0,
+                rms_eps,
+                _pad: 0,
+            };
+            self.encode_persistent_layer_pre_moe(
+                enc,
+                &step,
+                descs_buf,
+                weights,
+                scratch,
+                conv_in,
+                conv_out,
+                ssm_state,
+                bar_state,
+                pre_moe_tpg,
+            );
+            enc.memory_barrier_with_resources(&[scratch_buf]);
+
+            let gu_args = MoeGateUpArgs {
+                k: 2048,
+                n_ff: desc.n_ff_exp,
+                top_k,
+                dtype: desc.moe_gate_dtype,
+                expert_bytes: desc.moe_gate_exp_bytes,
+            };
+            self.encode_gate_up_silu(
+                enc,
+                &gu_args,
+                (weights.0, weights.1 + desc.ffn_gate_exps_off),
+                (weights.0, weights.1 + desc.ffn_up_exps_off),
+                (scratch_buf, off_mixed),
+                (scratch_buf, off_exp_ids),
+                (scratch_buf, off_moe_mid),
+                32,
+                512,
+            );
+            enc.memory_barrier_with_resources(&[scratch_buf]);
+
+            let dn_args = MoeDownMergeArgs {
+                k: desc.n_ff_exp,
+                n: 2048,
+                top_k,
+                dtype: desc.moe_down_dtype,
+                has_shexp: 1,
+                _pad: 0,
+                expert_bytes: desc.moe_down_exp_bytes,
+            };
+            self.encode_down_merge(
+                enc,
+                &dn_args,
+                (weights.0, weights.1 + desc.ffn_down_exps_off),
+                (scratch_buf, off_moe_mid),
+                (scratch_buf, off_exp_ids),
+                (scratch_buf, off_exp_w),
+                (scratch_buf, off_blk_out),
+                (scratch_buf, off_blk_out),
+                64,
+                256,
+            );
+            enc.memory_barrier_with_resources(&[scratch_buf]);
+        }
+
+        let fin = PersistentLayerStepArgs {
+            layer_idx: (layer_descs.len() - 1) as u32,
+            n_tgs: 32,
+            n_expert,
+            top_k,
+            do_prev_ffn_hc_post: 1,
+            finalize_only: 1,
+            rms_eps,
+            _pad: 0,
+        };
+        self.encode_persistent_layer_pre_moe(
+            enc,
+            &fin,
+            descs_buf,
+            weights,
+            scratch,
+            conv_in,
+            conv_out,
+            ssm_state,
+            bar_state,
+            pre_moe_tpg,
+        );
+        enc.memory_barrier_with_resources(&[scratch_buf]);
+
+        mega.encode_mv_q5_k(
+            enc,
+            (weights.0, weights.1 + output_weight_off),
+            (scratch_buf, off_mixed),
+            logits_out,
+            2048,
+            248_320,
+            true,
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::EvonMetalContext;
+    use evon_core::{
+        matvec_iq1_m_ref, matvec_iq1_s_ref, matvec_iq2_xs_ref, matvec_iq2_xxs_ref,
+        moe_layer_ffn_ref, moe_route_top8_ref,
+    };
+    use metal::MTLResourceOptions;
+
+    fn max_rel(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| (x - y).abs() / (1.0 + x.abs()))
+            .fold(0.0f32, f32::max)
+    }
+
+    fn make_iq_matrix(dtype: DType, k: usize, n: usize, seed: u32) -> Vec<u8> {
+        let bb = dtype.block_bytes().unwrap();
+        let nb = k / 256;
+        let mut out = vec![0u8; n * nb * bb];
+        let mut s = seed;
+        let mut next_u8 = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 24) as u8
+        };
+        for r in 0..n {
+            for ib in 0..nb {
+                let blk = &mut out[(r * nb + ib) * bb..(r * nb + ib + 1) * bb];
+                for byte in blk.iter_mut() {
+                    *byte = next_u8();
+                }
+                match dtype {
+                    DType::Iq2Xxs | DType::Iq2Xs | DType::Iq1S => {
+                        // Safe moderate f16 scale = 0.25 (0x3400)
+                        blk[0..2].copy_from_slice(&0x3400u16.to_le_bytes());
+                    }
+                    DType::Iq1M => {
+                        // Assemble f16 scale = 0.25 (0x3400) into top nibbles of sc[0..4]
+                        for i in 0..4 {
+                            let nib = (0x3400u16 >> (i * 4)) & 0xF;
+                            let lo = u16::from(next_u8()) & 0x0FFF;
+                            let w = lo | (nib << 12);
+                            blk[48 + i * 2..50 + i * 2].copy_from_slice(&w.to_le_bytes());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        out
+    }
+
+    fn run_mv(
+        ctx: &EvonMetalContext,
+        dtype: DType,
+        w: &[u8],
+        x: &[f32],
+        k: usize,
+        n: usize,
+    ) -> Vec<f32> {
+        let opts = MTLResourceOptions::StorageModeShared;
+        let bw = ctx
+            .device()
+            .new_buffer_with_data(w.as_ptr().cast(), w.len() as u64, opts);
+        let bx = ctx
+            .device()
+            .new_buffer_with_data(x.as_ptr().cast(), (x.len() * 4) as u64, opts);
+        let by = ctx.device().new_buffer((n * 4) as u64, opts);
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        ctx.moe()
+            .encode_mv_iq(
+                enc,
+                dtype,
+                (&bw, 0),
+                (&bx, 0),
+                (&by, 0),
+                k as u32,
+                n as u32,
+                0,
+                0,
+                16,
+                256,
+            )
+            .unwrap();
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        // SAFETY: Command buffer finished; buffer holds `n` f32 values.
+        unsafe { std::slice::from_raw_parts(by.contents().cast::<f32>(), n).to_vec() }
+    }
+
+    #[test]
+    fn moe_iq_synthetic_gpu_cpu_parity() {
+        let ctx = match EvonMetalContext::new() {
+            Ok(c) => c,
+            Err(MetalError::NoDevice) => return,
+            Err(e) => panic!("Metal init failed: {e}"),
+        };
+
+        let x_2048: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.017).sin() * 0.3).collect();
+        let x_512: Vec<f32> = (0..512).map(|i| (i as f32 * 0.029).cos() * 0.3).collect();
+
+        for &(dtype, seed) in &[
+            (DType::Iq2Xxs, 1u32),
+            (DType::Iq2Xs, 2u32),
+            (DType::Iq1S, 3u32),
+            (DType::Iq1M, 4u32),
+        ] {
+            for &(k, n, x) in &[(2048usize, 64usize, &x_2048[..]), (512, 64, &x_512[..])] {
+                let w = make_iq_matrix(dtype, k, n, seed + k as u32);
+                let cpu = match dtype {
+                    DType::Iq2Xxs => matvec_iq2_xxs_ref(&w, x, k, n).unwrap(),
+                    DType::Iq2Xs => matvec_iq2_xs_ref(&w, x, k, n).unwrap(),
+                    DType::Iq1S => matvec_iq1_s_ref(&w, x, k, n).unwrap(),
+                    DType::Iq1M => matvec_iq1_m_ref(&w, x, k, n).unwrap(),
+                    _ => unreachable!(),
+                };
+                let gpu = run_mv(&ctx, dtype, &w, x, k, n);
+                let err = max_rel(&cpu, &gpu);
+                assert!(
+                    cpu.iter().any(|v| v.abs() > 1e-3),
+                    "synthetic {dtype:?} K={k} unexpectedly near-zero"
+                );
+                assert!(err < 1e-4, "{dtype:?} K={k} N={n} max_rel={err:.3e}");
+            }
+        }
+
+        // Route top-8 parity
+        let logits: Vec<f32> = (0..256).map(|i| ((i as f32 * 0.37).sin()) * 3.0).collect();
+        let (cpu_ids, cpu_w) = moe_route_top8_ref(&logits, 8).unwrap();
+        let opts = MTLResourceOptions::StorageModeShared;
+        let bl = ctx
+            .device()
+            .new_buffer_with_data(logits.as_ptr().cast(), (256 * 4) as u64, opts);
+        let bi = ctx.device().new_buffer(32, opts);
+        let bw = ctx.device().new_buffer(32, opts);
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        ctx.moe()
+            .encode_route_top8(enc, (&bl, 0), (&bi, 0), (&bw, 0), 256, 8);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let gpu_ids: Vec<usize> = unsafe {
+            std::slice::from_raw_parts(bi.contents().cast::<u32>(), 8)
+                .iter()
+                .map(|&v| v as usize)
+                .collect()
+        };
+        let gpu_w = unsafe { std::slice::from_raw_parts(bw.contents().cast::<f32>(), 8).to_vec() };
+        assert_eq!(cpu_ids, gpu_ids);
+        assert!(max_rel(&cpu_w, &gpu_w) < 1e-5);
+
+        // Smoke full moe_layer_ffn_ref on small synthetic layer
+        let n_embd = 256;
+        let n_ff = 256;
+        let n_exp = 16;
+        let x_s: Vec<f32> = (0..n_embd).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+        let wr = vec![0.05f32; n_embd * n_exp];
+        let wsg = vec![0.0f32; n_embd];
+        let q8 = vec![0u8; n_ff * (n_embd / 32) * 34];
+        let wg = make_iq_matrix(DType::Iq2Xxs, n_embd, n_ff * n_exp, 11);
+        let wu = make_iq_matrix(DType::Iq2Xxs, n_embd, n_ff * n_exp, 12);
+        let wd = make_iq_matrix(DType::Iq2Xs, n_ff, n_embd * n_exp, 13);
+        let out = moe_layer_ffn_ref(
+            &x_s,
+            &wr,
+            &wsg,
+            &q8,
+            &q8,
+            &q8,
+            DType::Iq2Xxs,
+            &wg,
+            &wu,
+            DType::Iq2Xs,
+            &wd,
+            n_embd,
+            n_exp,
+            8,
+            n_ff,
+            n_ff,
+        )
+        .unwrap();
+        assert_eq!(out.len(), n_embd);
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+}
