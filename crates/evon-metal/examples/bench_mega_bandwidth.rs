@@ -1226,7 +1226,7 @@ fn main() {
             (&buf_state_p, 0),
             (&buf_logits_p, 0),
             (&buf_bar_state, 0),
-            256,
+            640,
         );
         enc.end_encoding();
         cb.commit();
@@ -1252,7 +1252,11 @@ fn main() {
     let (ra, rr) = max_abs_rel(&res_2a, &res_2b);
     let (la, lr) = max_abs_rel(&log_2a, &log_2b);
     println!(
-        "  40L chained REAL parity (2A 311-disp vs 2B 1-disp): res_hc abs={ra:.2e} rel={rr:.2e} | logits abs={la:.2e} rel={lr:.2e}"
+        "  40L chained REAL parity (2A 311-disp vs 2B 1-disp @ 640): res_hc abs={ra:.2e} rel={rr:.2e} | logits abs={la:.2e} rel={lr:.2e}"
+    );
+    assert!(
+        res_2a.iter().any(|v| v.abs() > 1e-6) && log_2a.iter().any(|v| v.abs() > 1e-6),
+        "reference outputs unexpectedly zero"
     );
     assert!(
         rr < 1e-4 && lr < 1e-4,

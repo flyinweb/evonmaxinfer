@@ -47,6 +47,15 @@
     "stage2b_persistent_dispatches": 1,
     "stage2b_persistent_encoder_barriers": 0,
     "stage2b_chained_40l_parity_rel": 9.69e-6,
+    "stage2b_isa_opt_max_tpg": 640,
+    "stage2b_isa_opt_persistent_1d_ms": 7.128,
+    "stage2b_isa_opt_persistent_1d_gbs": 185.4,
+    "stage2b_isa_opt_trunk_lm_2d_ms": 6.881,
+    "stage2b_isa_opt_trunk_lm_2d_gbs": 192.0,
+    "stage2b_isa_opt_shexp_2d_ms": 8.398,
+    "stage2b_isa_opt_shexp_2d_gbs": 183.3,
+    "stage2b_isa_opt_q5_k_lm_head_gbs": 255.1,
+    "stage2b_isa_opt_chained_40l_640_parity_rel": 8.33e-6,
     "mtp_decode_tps_80k_t1": 75.75,
     "mtp_decode_tps_80k_t2_turn5": 82.47,
     "mtp_decode_tps_80k_t3_16k_out": 74.83,
@@ -98,6 +107,10 @@
     {
       "path": "experiments/data/wave10_stage2b_persistent_mega.json",
       "description": "Wave 10 Stage 2B-1 persistent single-dispatch device-barrier mega-kernel (0 encoder barriers, 2.14 us atomic_fetch_add grid barrier, 40L chained real-weight parity, +40L router & Q8_0 shexp)"
+    },
+    {
+      "path": "experiments/data/wave10_stage2b_agx_isa_opt.json",
+      "description": "Wave 10 Stage 2B-1.5 Apple M1 Max AGX GPU ISA disassembly audit and instruction-level persistent mega-kernel optimization (Q5_K rcp 4->0, exact 1.000-wave hc_down SPLIT=10 @ 32x640, unified q1+q2 NR0=4, balanced 128+512 router/shexp, 192.0 GB/s 2d / 185.4 GB/s 1d peak)"
     }
   ]
 }
