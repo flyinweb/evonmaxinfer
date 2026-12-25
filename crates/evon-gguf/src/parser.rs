@@ -247,11 +247,7 @@ impl GgufFile {
 
     /// Returns a zero-copy byte slice covering `tensor`'s raw payload bytes.
     pub fn tensor_bytes(&self, tensor: &GgufTensorInfo, len: usize) -> Result<&[u8], GgufError> {
-        let start = self
-            .data_section_offset
-            .checked_add(tensor.data_offset)
-            .ok_or_else(|| GgufError::Format("tensor offset overflow".into()))?
-            as usize;
+        let start = self.tensor_file_offset(tensor)? as usize;
         let end = start
             .checked_add(len)
             .ok_or_else(|| GgufError::Format("tensor len overflow".into()))?;
@@ -263,6 +259,44 @@ impl GgufFile {
             )));
         }
         Ok(&self.mmap[start..end])
+    }
+
+    /// Returns the absolute file offset of `tensor`'s payload bytes inside the mapped shard.
+    pub fn tensor_file_offset(&self, tensor: &GgufTensorInfo) -> Result<u64, GgufError> {
+        let off = self
+            .data_section_offset
+            .checked_add(tensor.data_offset)
+            .ok_or_else(|| GgufError::Format("tensor offset overflow".into()))?;
+        if off as usize > self.mmap.len() {
+            return Err(GgufError::Format(format!(
+                "tensor {} offset exceeds file bounds ({off} > {})",
+                tensor.name,
+                self.mmap.len()
+            )));
+        }
+        Ok(off)
+    }
+
+    /// Returns the exact encoded payload length in bytes for `tensor`.
+    pub fn tensor_byte_len(&self, tensor: &GgufTensorInfo) -> Result<usize, GgufError> {
+        tensor.dtype.tensor_nbytes(&tensor.dims).ok_or_else(|| {
+            GgufError::Format(format!(
+                "cannot compute byte length for {} (dtype={:?}, dims={:?})",
+                tensor.name, tensor.dtype, tensor.dims
+            ))
+        })
+    }
+
+    /// Returns a zero-copy slice covering exactly `tensor`'s encoded payload bytes.
+    pub fn tensor_exact_bytes(&self, tensor: &GgufTensorInfo) -> Result<&[u8], GgufError> {
+        let len = self.tensor_byte_len(tensor)?;
+        self.tensor_bytes(tensor, len)
+    }
+
+    /// Returns the full read-only memory-mapped file backing slice for zero-copy GPU wrapping.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.mmap
     }
 
     /// Total mapped file length in bytes.
@@ -325,6 +359,10 @@ mod tests {
         let bytes = g.tensor_bytes(t, 16).unwrap();
         assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 1.0);
         assert_eq!(f32::from_le_bytes(bytes[12..16].try_into().unwrap()), 4.0);
+        assert_eq!(g.tensor_byte_len(t).unwrap(), 16);
+        assert_eq!(g.tensor_exact_bytes(t).unwrap(), bytes);
+        let off = g.tensor_file_offset(t).unwrap();
+        assert_eq!(&g.as_bytes()[off as usize..off as usize + 16], bytes);
     }
 
     #[test]

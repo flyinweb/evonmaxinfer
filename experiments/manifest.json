@@ -23,6 +23,20 @@
     "decode_dispatches_per_token": 1769,
     "decode_barriers_per_token": 1328,
     "active_weights_gb_per_token": 1.92,
+    "stage2a_zero_copy_load_s": 0.177,
+    "stage2a_phys_footprint_gib": 0.079,
+    "stage2a_q4_k_qkv_gbs": 328.7,
+    "stage2a_q4_k_ssm_out_gbs": 325.0,
+    "stage2a_q8_0_hc_down_gbs": 350.3,
+    "stage2a_q5_k_lm_head_gbs": 246.0,
+    "stage2a_hc_up_mix_q4_k_gbs": 256.9,
+    "stage2a_gdn_step_gbs": 320.2,
+    "stage2a_sum_kernel_ms_1321mb": 4.442,
+    "stage2a_sum_kernel_gbs": 297.5,
+    "stage2a_single_cb_pipeline_ms": 9.549,
+    "stage2a_single_cb_pipeline_gbs": 138.4,
+    "stage2a_single_cb_dispatches": 311,
+    "stage2a_single_cb_barriers": 280,
     "mtp_decode_tps_80k_t1": 75.75,
     "mtp_decode_tps_80k_t2_turn5": 82.47,
     "mtp_decode_tps_80k_t3_16k_out": 74.83,
@@ -66,6 +80,10 @@
     {
       "path": "experiments/data/concurrency_multikey_eval.json",
       "description": "6/6 live bounded queue burst (4->3 FIFO 200 + 1 fast 429) and multi-user/multi-key auth verification on real Qwen4-35B-A3B"
+    },
+    {
+      "path": "experiments/data/wave10_stage2a_mega_bandwidth.json",
+      "description": "Wave 10 Stage 2A pure Rust+Metal zero-copy GGUF mega-kernels (Q8_0/Q4_K/Q5_K + HC + DeltaNet) real-weight parity and M1 Max DRAM bandwidth benchmark"
     }
   ]
 }

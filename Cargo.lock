@@ -330,8 +330,11 @@ name = "evon-metal"
 version = "0.1.0"
 dependencies = [
  "evon-core",
+ "evon-gguf",
+ "libc",
  "metal",
  "objc",
+ "serde_json",
  "thiserror",
 ]
 

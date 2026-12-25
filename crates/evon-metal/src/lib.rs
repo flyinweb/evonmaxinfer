@@ -6,6 +6,8 @@
 
 use evon_core::CoreError;
 
+pub mod mega;
+
 /// Embedded Metal source for `HyperHadamard-256` rotation kernels.
 pub const SHADER_HYPER_HADAMARD: &str = include_str!("../shaders/hyper_hadamard_256.metal");
 
@@ -14,6 +16,12 @@ pub const SHADER_DECODE_FUSE: &str = include_str!("../shaders/evon_decode_fuse.m
 
 /// Embedded Metal source for QSA `SelectionVector` late-materialization kernel.
 pub const SHADER_QSA_SELVEC: &str = include_str!("../shaders/qsa_selvec.metal");
+
+/// Embedded Metal source for Stage 2A zero-copy mega-kernels (`Q8_0`/`Q4_K`/`Q5_K` + HC + DeltaNet).
+pub const SHADER_MEGA_DECODE: &str = include_str!("../shaders/evon_mega_decode.metal");
+
+#[cfg(target_os = "macos")]
+pub use mega::{command_buffer_gpu_seconds, MegaPipelines, ZeroCopyMmapView};
 
 /// Errors returned by Metal initialization, shader compilation, or kernel dispatch.
 #[derive(Debug, thiserror::Error)]
@@ -38,10 +46,15 @@ mod macos_impl {
 
     use evon_core::{CoreError, HADAMARD_DIM};
     use metal::{
-        CommandQueue, CompileOptions, ComputePipelineState, Device, MTLResourceOptions, MTLSize,
+        CommandQueue, CompileOptions, ComputePipelineState, Device, DeviceRef, MTLResourceOptions,
+        MTLSize,
     };
 
-    use super::{MetalError, SHADER_DECODE_FUSE, SHADER_HYPER_HADAMARD, SHADER_QSA_SELVEC};
+    use super::{
+        mega::{MegaPipelines, ZeroCopyMmapView},
+        MetalError, SHADER_DECODE_FUSE, SHADER_HYPER_HADAMARD, SHADER_MEGA_DECODE,
+        SHADER_QSA_SELVEC,
+    };
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -105,6 +118,7 @@ mod macos_impl {
         p_evdn: ComputePipelineState,
         p_evfm: ComputePipelineState,
         p_selvec: ComputePipelineState,
+        mega: MegaPipelines,
     }
 
     impl EvonMetalContext {
@@ -123,6 +137,9 @@ mod macos_impl {
             let lib_qsa = device
                 .new_library_with_source(SHADER_QSA_SELVEC, &opts)
                 .map_err(MetalError::Compile)?;
+            let lib_mega = device
+                .new_library_with_source(SHADER_MEGA_DECODE, &opts)
+                .map_err(MetalError::Compile)?;
 
             let make_pipe = |lib: &metal::Library, name: &str| -> Result<_, MetalError> {
                 let func = lib.get_function(name, None).map_err(MetalError::Compile)?;
@@ -130,6 +147,8 @@ mod macos_impl {
                     .new_compute_pipeline_state_with_function(&func)
                     .map_err(MetalError::Compile)
             };
+
+            let mega = MegaPipelines::from_library(&device, &lib_mega)?;
 
             Ok(Self {
                 device: device.clone(),
@@ -142,7 +161,34 @@ mod macos_impl {
                 p_evdn: make_pipe(&lib_fuse, "kernel_evon_rms_norm_sigmoid_mul")?,
                 p_evfm: make_pipe(&lib_fuse, "kernel_evon_ffn_merge_gated")?,
                 p_selvec: make_pipe(&lib_qsa, "kernel_evon_qsa_selvec")?,
+                mega,
             })
+        }
+
+        /// Returns a borrowed handle to the underlying Metal device.
+        #[must_use]
+        pub fn device(&self) -> &DeviceRef {
+            &self.device
+        }
+
+        /// Returns a borrowed handle to the Metal command queue.
+        #[must_use]
+        pub fn queue(&self) -> &CommandQueue {
+            &self.queue
+        }
+
+        /// Returns the precompiled Stage 2A mega-kernel pipelines.
+        #[must_use]
+        pub fn mega(&self) -> &MegaPipelines {
+            &self.mega
+        }
+
+        /// Wraps a page-aligned read-only slice (e.g. `GgufFile::as_bytes()`) with zero copies.
+        pub fn map_zero_copy<'a>(
+            &self,
+            bytes: &'a [u8],
+        ) -> Result<ZeroCopyMmapView<'a>, MetalError> {
+            ZeroCopyMmapView::from_slice(&self.device, bytes)
         }
 
         /// Returns the active Metal GPU device name.
@@ -604,6 +650,416 @@ mod macos_impl {
             }
             Ok(out)
         }
+
+        fn copy_f32_buf(buf: &metal::BufferRef, len: usize) -> Vec<f32> {
+            let mut out = vec![0.0f32; len];
+            // SAFETY: Callers wait for command buffer completion before reading `buf`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(buf.contents().cast::<f32>(), out.as_mut_ptr(), len);
+            }
+            out
+        }
+
+        /// Runs native `Q8_0` matrix-vector multiply on the GPU.
+        pub fn mv_q8_0_f32(
+            &self,
+            weights: &[u8],
+            x: &[f32],
+            k: usize,
+            n: usize,
+            nr2: bool,
+        ) -> Result<Vec<f32>, MetalError> {
+            let opts = MTLResourceOptions::StorageModeShared;
+            let bw = self.device.new_buffer_with_data(
+                weights.as_ptr().cast(),
+                weights.len() as u64,
+                opts,
+            );
+            let bx = self.device.new_buffer_with_data(
+                x.as_ptr().cast(),
+                mem::size_of_val(x) as u64,
+                opts,
+            );
+            let by = self
+                .device
+                .new_buffer((n * mem::size_of::<f32>()) as u64, opts);
+            let cb = self.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            self.mega
+                .encode_mv_q8_0(enc, (&bw, 0), (&bx, 0), (&by, 0), k as u32, n as u32, nr2);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            Ok(Self::copy_f32_buf(&by, n))
+        }
+
+        /// Runs native `Q4_K` matrix-vector multiply on the GPU.
+        pub fn mv_q4_k_f32(
+            &self,
+            weights: &[u8],
+            x: &[f32],
+            k: usize,
+            n: usize,
+            nr2: bool,
+        ) -> Result<Vec<f32>, MetalError> {
+            let opts = MTLResourceOptions::StorageModeShared;
+            let bw = self.device.new_buffer_with_data(
+                weights.as_ptr().cast(),
+                weights.len() as u64,
+                opts,
+            );
+            let bx = self.device.new_buffer_with_data(
+                x.as_ptr().cast(),
+                mem::size_of_val(x) as u64,
+                opts,
+            );
+            let by = self
+                .device
+                .new_buffer((n * mem::size_of::<f32>()) as u64, opts);
+            let cb = self.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            self.mega
+                .encode_mv_q4_k(enc, (&bw, 0), (&bx, 0), (&by, 0), k as u32, n as u32, nr2);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            Ok(Self::copy_f32_buf(&by, n))
+        }
+
+        /// Runs native `Q5_K` matrix-vector multiply on the GPU.
+        pub fn mv_q5_k_f32(
+            &self,
+            weights: &[u8],
+            x: &[f32],
+            k: usize,
+            n: usize,
+            nr2: bool,
+        ) -> Result<Vec<f32>, MetalError> {
+            let opts = MTLResourceOptions::StorageModeShared;
+            let bw = self.device.new_buffer_with_data(
+                weights.as_ptr().cast(),
+                weights.len() as u64,
+                opts,
+            );
+            let bx = self.device.new_buffer_with_data(
+                x.as_ptr().cast(),
+                mem::size_of_val(x) as u64,
+                opts,
+            );
+            let by = self
+                .device
+                .new_buffer((n * mem::size_of::<f32>()) as u64, opts);
+            let cb = self.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            self.mega
+                .encode_mv_q5_k(enc, (&bw, 0), (&bx, 0), (&by, 0), k as u32, n as u32, nr2);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            Ok(Self::copy_f32_buf(&by, n))
+        }
+
+        /// Runs grouped HC RMSNorm on the GPU.
+        pub fn mega_hc_norm(
+            &self,
+            res_hc: &[f32],
+            w_norm: &[f32],
+            n_embd: usize,
+            hc: usize,
+            eps: f32,
+        ) -> Result<Vec<f32>, MetalError> {
+            let total = n_embd * hc;
+            let opts = MTLResourceOptions::StorageModeShared;
+            let br = self.device.new_buffer_with_data(
+                res_hc.as_ptr().cast(),
+                mem::size_of_val(res_hc) as u64,
+                opts,
+            );
+            let bw = self.device.new_buffer_with_data(
+                w_norm.as_ptr().cast(),
+                mem::size_of_val(w_norm) as u64,
+                opts,
+            );
+            let bo = self
+                .device
+                .new_buffer((total * mem::size_of::<f32>()) as u64, opts);
+            let cb = self.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            self.mega.encode_mega_hc_norm(
+                enc,
+                (&br, 0),
+                (&bw, 0),
+                (&bo, 0),
+                n_embd as u32,
+                hc as u32,
+                eps,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            Ok(Self::copy_f32_buf(&bo, total))
+        }
+
+        /// Runs fused `HC_POST + RMSNorm(next)` on the GPU, updating `res_hc` in place.
+        #[allow(clippy::too_many_arguments)]
+        pub fn mega_hc_post_norm(
+            &self,
+            res_hc: &mut [f32],
+            block_out: &[f32],
+            inject: &[f32],
+            w_norm_next: &[f32],
+            n_embd: usize,
+            hc: usize,
+            eps: f32,
+        ) -> Result<Vec<f32>, MetalError> {
+            let total = n_embd * hc;
+            let opts = MTLResourceOptions::StorageModeShared;
+            let br = self.device.new_buffer_with_data(
+                res_hc.as_ptr().cast(),
+                mem::size_of_val(res_hc) as u64,
+                opts,
+            );
+            let bb = self.device.new_buffer_with_data(
+                block_out.as_ptr().cast(),
+                mem::size_of_val(block_out) as u64,
+                opts,
+            );
+            let bi = self.device.new_buffer_with_data(
+                inject.as_ptr().cast(),
+                mem::size_of_val(inject) as u64,
+                opts,
+            );
+            let bw = self.device.new_buffer_with_data(
+                w_norm_next.as_ptr().cast(),
+                mem::size_of_val(w_norm_next) as u64,
+                opts,
+            );
+            let bo = self
+                .device
+                .new_buffer((total * mem::size_of::<f32>()) as u64, opts);
+            let cb = self.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            self.mega.encode_mega_hc_post_norm(
+                enc,
+                (&br, 0),
+                (&bb, 0),
+                (&bi, 0),
+                (&bw, 0),
+                (&bo, 0),
+                n_embd as u32,
+                hc as u32,
+                eps,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            // SAFETY: Command buffer completed and `br` holds `total` f32 values.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    br.contents().cast::<f32>(),
+                    res_hc.as_mut_ptr(),
+                    total,
+                );
+            }
+            Ok(Self::copy_f32_buf(&bo, total))
+        }
+
+        /// Runs fused `mega_hc_down_q8_0` (`Q8_0 matvec + EVHC`) on the GPU.
+        pub fn mega_hc_down_q8_0(
+            &self,
+            w_down_inject: &[u8],
+            xn: &[f32],
+            hc_dim: usize,
+            n_lo: usize,
+            hc: usize,
+        ) -> Result<(Vec<f32>, Vec<f32>), MetalError> {
+            let opts = MTLResourceOptions::StorageModeShared;
+            let bw = self.device.new_buffer_with_data(
+                w_down_inject.as_ptr().cast(),
+                w_down_inject.len() as u64,
+                opts,
+            );
+            let bx = self.device.new_buffer_with_data(
+                xn.as_ptr().cast(),
+                mem::size_of_val(xn) as u64,
+                opts,
+            );
+            let blo = self
+                .device
+                .new_buffer((n_lo * mem::size_of::<f32>()) as u64, opts);
+            let binj = self
+                .device
+                .new_buffer((hc * mem::size_of::<f32>()) as u64, opts);
+            let cb = self.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            self.mega.encode_mega_hc_down_q8_0(
+                enc,
+                (&bw, 0),
+                (&bx, 0),
+                (&blo, 0),
+                (&binj, 0),
+                hc_dim as u32,
+                n_lo as u32,
+                hc as u32,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            Ok((
+                Self::copy_f32_buf(&blo, n_lo),
+                Self::copy_f32_buf(&binj, hc),
+            ))
+        }
+
+        /// Runs fused `mega_hc_up_mix_q4_k` (`Q4_K matvec + sigmoid * xn + mean(hc)`) on the GPU.
+        pub fn mega_hc_up_mix_q4_k(
+            &self,
+            w_up: &[u8],
+            lo: &[f32],
+            xn: &[f32],
+            n_lo: usize,
+            n_embd: usize,
+            hc: usize,
+        ) -> Result<Vec<f32>, MetalError> {
+            let opts = MTLResourceOptions::StorageModeShared;
+            let bw =
+                self.device
+                    .new_buffer_with_data(w_up.as_ptr().cast(), w_up.len() as u64, opts);
+            let bl = self.device.new_buffer_with_data(
+                lo.as_ptr().cast(),
+                mem::size_of_val(lo) as u64,
+                opts,
+            );
+            let bx = self.device.new_buffer_with_data(
+                xn.as_ptr().cast(),
+                mem::size_of_val(xn) as u64,
+                opts,
+            );
+            let bm = self
+                .device
+                .new_buffer((n_embd * mem::size_of::<f32>()) as u64, opts);
+            let cb = self.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            self.mega.encode_mega_hc_up_mix_q4_k(
+                enc,
+                (&bw, 0),
+                (&bl, 0),
+                (&bx, 0),
+                (&bm, 0),
+                n_lo as u32,
+                n_embd as u32,
+                hc as u32,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            Ok(Self::copy_f32_buf(&bm, n_embd))
+        }
+
+        /// Runs fused single-token DeltaNet step on the GPU, updating `conv_state` and `state`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn mega_gdn_step(
+            &self,
+            qkvz: &[f32],
+            ba: &[f32],
+            conv_state: &mut [f32],
+            conv_w: &[f32],
+            ssm_dt: &[f32],
+            ssm_a: &[f32],
+            ssm_norm: &[f32],
+            state: &mut [f32],
+            n_k_heads: usize,
+            n_v_heads: usize,
+            head_dim: usize,
+            eps: f32,
+        ) -> Result<Vec<f32>, MetalError> {
+            let value_dim = n_v_heads * head_dim;
+            let opts = MTLResourceOptions::StorageModeShared;
+            let b_qkvz = self.device.new_buffer_with_data(
+                qkvz.as_ptr().cast(),
+                mem::size_of_val(qkvz) as u64,
+                opts,
+            );
+            let b_ba = self.device.new_buffer_with_data(
+                ba.as_ptr().cast(),
+                mem::size_of_val(ba) as u64,
+                opts,
+            );
+            let b_cin = self.device.new_buffer_with_data(
+                conv_state.as_ptr().cast(),
+                mem::size_of_val(conv_state) as u64,
+                opts,
+            );
+            let b_cout = self
+                .device
+                .new_buffer(mem::size_of_val(conv_state) as u64, opts);
+            let b_cw = self.device.new_buffer_with_data(
+                conv_w.as_ptr().cast(),
+                mem::size_of_val(conv_w) as u64,
+                opts,
+            );
+            let b_dt = self.device.new_buffer_with_data(
+                ssm_dt.as_ptr().cast(),
+                mem::size_of_val(ssm_dt) as u64,
+                opts,
+            );
+            let b_a = self.device.new_buffer_with_data(
+                ssm_a.as_ptr().cast(),
+                mem::size_of_val(ssm_a) as u64,
+                opts,
+            );
+            let b_sn = self.device.new_buffer_with_data(
+                ssm_norm.as_ptr().cast(),
+                mem::size_of_val(ssm_norm) as u64,
+                opts,
+            );
+            let b_st = self.device.new_buffer_with_data(
+                state.as_ptr().cast(),
+                mem::size_of_val(state) as u64,
+                opts,
+            );
+            let b_out = self
+                .device
+                .new_buffer((value_dim * mem::size_of::<f32>()) as u64, opts);
+
+            let cb = self.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            self.mega.encode_mega_gdn_step(
+                enc,
+                (&b_qkvz, 0),
+                (&b_ba, 0),
+                (&b_cin, 0),
+                (&b_cout, 0),
+                (&b_cw, 0),
+                (&b_dt, 0),
+                (&b_a, 0),
+                (&b_sn, 0),
+                (&b_st, 0),
+                (&b_out, 0),
+                n_k_heads as u32,
+                n_v_heads as u32,
+                head_dim as u32,
+                eps,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+
+            // SAFETY: Command buffer completed and buffers hold the exact element counts.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    b_cout.contents().cast::<f32>(),
+                    conv_state.as_mut_ptr(),
+                    conv_state.len(),
+                );
+                std::ptr::copy_nonoverlapping(
+                    b_st.contents().cast::<f32>(),
+                    state.as_mut_ptr(),
+                    state.len(),
+                );
+            }
+            Ok(Self::copy_f32_buf(&b_out, value_dim))
+        }
     }
 }
 
@@ -645,6 +1101,9 @@ mod tests {
         assert!(SHADER_DECODE_FUSE.contains("kernel_evon_rms_norm_sigmoid_mul"));
         assert!(SHADER_DECODE_FUSE.contains("kernel_evon_ffn_merge_gated"));
         assert!(SHADER_QSA_SELVEC.contains("kernel_evon_qsa_selvec"));
+        assert!(SHADER_MEGA_DECODE.contains("kernel_evon_mega_gdn_step"));
+        assert!(SHADER_MEGA_DECODE.contains("kernel_evon_mega_hc_down_q8_0"));
+        assert!(SHADER_MEGA_DECODE.contains("kernel_evon_mega_hc_up_mix_q4_k"));
     }
 
     #[cfg(target_os = "macos")]
@@ -758,5 +1217,247 @@ mod tests {
             .evon_ffn_merge_gated(&moe, &shexp, &sg, fm_d, fm_nt)
             .unwrap();
         assert!(max_err(&cpu_fm, &gpu_fm) < 1e-5);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mega_kernels_match_cpu_reference() {
+        use evon_core::{
+            matvec_q4_k_ref, matvec_q5_k_ref, matvec_q8_0_ref, mega_gdn_step_ref,
+            mega_hc_down_q8_0_ref, mega_hc_norm_ref, mega_hc_post_norm_ref,
+            mega_hc_up_mix_q4_k_ref,
+        };
+
+        let ctx = match EvonMetalContext::new() {
+            Ok(c) => c,
+            Err(MetalError::NoDevice) => return,
+            Err(e) => panic!("unexpected Metal init error: {e}"),
+        };
+        let max_err = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let max_rel_err = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs() / (1.0 + x.abs()))
+                .fold(0.0f32, f32::max)
+        };
+
+        // Build deterministic non-trivial quantized weights with non-zero scales/mins/high bits.
+        let make_q8 = |k: usize, n: usize| -> Vec<u8> {
+            let nb = k / 32;
+            let mut w = vec![0u8; nb * 34 * n];
+            let scales = [0x2C00u16, 0x3000, 0x2E00, 0xB000]; // 0.0625, 0.125, 0.09375, -0.125
+            for r in 0..n {
+                for ib in 0..nb {
+                    let off = (r * nb + ib) * 34;
+                    let d = scales[(r + ib) % scales.len()];
+                    w[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                    for j in 0..32 {
+                        let q = (((r * 13 + ib * 7 + j * 5) % 41) as i32 - 20) as i8;
+                        w[off + 2 + j] = q as u8;
+                    }
+                }
+            }
+            w
+        };
+        let make_qk = |k: usize, n: usize, block_bytes: usize, is_q5: bool| -> Vec<u8> {
+            let nb = k / 256;
+            let mut w = vec![0u8; nb * block_bytes * n];
+            let ds = [0x2800u16, 0x2C00, 0x3000, 0x2900];
+            let dmins = [0x2400u16, 0x2800, 0x2000, 0x2600];
+            for r in 0..n {
+                for ib in 0..nb {
+                    let off = (r * nb + ib) * block_bytes;
+                    w[off..off + 2].copy_from_slice(&ds[(r + ib) % ds.len()].to_le_bytes());
+                    w[off + 2..off + 4]
+                        .copy_from_slice(&dmins[(r * 3 + ib) % dmins.len()].to_le_bytes());
+                    for s in 0..12 {
+                        w[off + 4 + s] = (((r * 7 + ib * 11 + s * 19) % 251) as u8) | 0x01;
+                    }
+                    if is_q5 {
+                        for j in 0..32 {
+                            w[off + 16 + j] = ((r * 17 + ib * 29 + j * 37) & 0xFF) as u8;
+                        }
+                        for j in 0..128 {
+                            w[off + 48 + j] = ((r * 31 + ib * 13 + j * 23) & 0xFF) as u8;
+                        }
+                    } else {
+                        for j in 0..128 {
+                            w[off + 16 + j] = ((r * 31 + ib * 13 + j * 23) & 0xFF) as u8;
+                        }
+                    }
+                }
+            }
+            w
+        };
+
+        // 1) Q8_0 matvec (NR0=4 and NR0=2) & mega_hc_down_q8_0
+        let k8 = 512usize;
+        let n_lo = 32usize;
+        let hc = 4usize;
+        let n8 = n_lo + hc;
+        let w8 = make_q8(k8, n8);
+        let x8: Vec<f32> = (0..k8).map(|i| (i as f32 * 0.031).sin() * 0.5).collect();
+        let cpu_q8 = matvec_q8_0_ref(&w8, &x8, k8, n8).unwrap();
+        assert!(max_err(&cpu_q8, &ctx.mv_q8_0_f32(&w8, &x8, k8, n8, false).unwrap()) < 1e-4);
+        assert!(max_err(&cpu_q8, &ctx.mv_q8_0_f32(&w8, &x8, k8, n8, true).unwrap()) < 1e-4);
+        let (cpu_lo, cpu_inj) = mega_hc_down_q8_0_ref(&w8, &x8, k8, n_lo, hc).unwrap();
+        let (gpu_lo, gpu_inj) = ctx.mega_hc_down_q8_0(&w8, &x8, k8, n_lo, hc).unwrap();
+        assert!(max_err(&cpu_lo, &gpu_lo) < 1e-4);
+        assert!(max_err(&cpu_inj, &gpu_inj) < 1e-4);
+
+        // 2) Q4_K matvec (NR0=4 and NR0=2) & mega_hc_up_mix_q4_k (hc=4, n_lo=256 fast path)
+        let k4 = 512usize;
+        let n4 = 37usize;
+        let w4 = make_qk(k4, n4, 144, false);
+        let x4: Vec<f32> = (0..k4).map(|i| (i as f32 * 0.043).cos() * 0.4).collect();
+        let cpu_q4 = matvec_q4_k_ref(&w4, &x4, k4, n4).unwrap();
+        let gpu_q4_4 = ctx.mv_q4_k_f32(&w4, &x4, k4, n4, false).unwrap();
+        let gpu_q4_2 = ctx.mv_q4_k_f32(&w4, &x4, k4, n4, true).unwrap();
+        assert!(max_rel_err(&cpu_q4, &gpu_q4_4) < 1e-5);
+        assert!(max_rel_err(&cpu_q4, &gpu_q4_2) < 1e-5);
+
+        let n_embd = 64usize;
+        let w_up = make_qk(256, n_embd * hc, 144, false);
+        let lo_in: Vec<f32> = (0..256).map(|i| (i as f32 * 0.07).sin() * 0.3).collect();
+        let xn_in: Vec<f32> = (0..n_embd * hc).map(|i| (i as f32 * 0.11).cos()).collect();
+        let cpu_mix = mega_hc_up_mix_q4_k_ref(&w_up, &lo_in, &xn_in, 256, n_embd, hc).unwrap();
+        let gpu_mix = ctx
+            .mega_hc_up_mix_q4_k(&w_up, &lo_in, &xn_in, 256, n_embd, hc)
+            .unwrap();
+        assert!(max_rel_err(&cpu_mix, &gpu_mix) < 1e-5);
+
+        // 3) Q5_K matvec (NR0=4 and NR0=2)
+        let k5 = 512usize;
+        let n5 = 37usize;
+        let w5 = make_qk(k5, n5, 176, true);
+        let x5: Vec<f32> = (0..k5).map(|i| (i as f32 * 0.053).sin() * 0.3).collect();
+        let cpu_q5 = matvec_q5_k_ref(&w5, &x5, k5, n5).unwrap();
+        let gpu_q5_4 = ctx.mv_q5_k_f32(&w5, &x5, k5, n5, false).unwrap();
+        let gpu_q5_2 = ctx.mv_q5_k_f32(&w5, &x5, k5, n5, true).unwrap();
+        assert!(max_rel_err(&cpu_q5, &gpu_q5_4) < 1e-5);
+        assert!(max_rel_err(&cpu_q5, &gpu_q5_2) < 1e-5);
+
+        // 4) HC norm & fused HC_POST + RMSNorm(next)
+        let mut res_cpu: Vec<f32> = (0..n_embd * hc).map(|i| (i as f32 * 0.09).sin()).collect();
+        let mut res_gpu = res_cpu.clone();
+        let w_norm: Vec<f32> = (0..n_embd * hc).map(|i| 0.8 + (i as f32 * 0.002)).collect();
+        let blk_out: Vec<f32> = (0..n_embd).map(|i| (i as f32 * 0.13).cos() * 0.2).collect();
+        let inj = [0.9f32, 1.1, 0.8, 1.2];
+        let cpu_xn0 = mega_hc_norm_ref(&res_cpu, &w_norm, n_embd, hc, 1e-6).unwrap();
+        let gpu_xn0 = ctx
+            .mega_hc_norm(&res_gpu, &w_norm, n_embd, hc, 1e-6)
+            .unwrap();
+        assert!(max_err(&cpu_xn0, &gpu_xn0) < 1e-5);
+        let cpu_xn1 =
+            mega_hc_post_norm_ref(&mut res_cpu, &blk_out, &inj, &w_norm, n_embd, hc, 1e-6).unwrap();
+        let gpu_xn1 = ctx
+            .mega_hc_post_norm(&mut res_gpu, &blk_out, &inj, &w_norm, n_embd, hc, 1e-6)
+            .unwrap();
+        assert!(max_err(&res_cpu, &res_gpu) < 1e-5);
+        assert!(max_err(&cpu_xn1, &gpu_xn1) < 1e-5);
+
+        // 5) Full DeltaNet mega-kernel (real head_dim=128, nk=16, nv=32)
+        let nk = 16usize;
+        let nv = 32usize;
+        let d = 128usize;
+        let conv_dim = 2 * nk * d + nv * d;
+        let value_dim = nv * d;
+        let qkvz: Vec<f32> = (0..conv_dim + value_dim)
+            .map(|i| (i as f32 * 0.017).sin() * 0.5)
+            .collect();
+        let ba: Vec<f32> = (0..2 * nv).map(|i| (i as f32 * 0.21).cos()).collect();
+        let mut cs_cpu: Vec<f32> = (0..3 * conv_dim)
+            .map(|i| (i as f32 * 0.013).cos() * 0.2)
+            .collect();
+        let mut cs_gpu = cs_cpu.clone();
+        let cw: Vec<f32> = (0..4 * conv_dim)
+            .map(|i| (i as f32 * 0.023).sin() * 0.3)
+            .collect();
+        let dt: Vec<f32> = (0..nv).map(|i| (i as f32 * 0.07) - 1.0).collect();
+        let a: Vec<f32> = (0..nv).map(|i| -0.05 * ((i % 7) as f32 + 1.0)).collect();
+        let sn: Vec<f32> = (0..d).map(|i| 0.7 + (i as f32 * 0.005)).collect();
+        let mut st_cpu: Vec<f32> = (0..nv * d * d)
+            .map(|i| (i as f32 * 0.003).sin() * 0.05)
+            .collect();
+        let mut st_gpu = st_cpu.clone();
+
+        let cpu_gdn = mega_gdn_step_ref(
+            &qkvz,
+            &ba,
+            &mut cs_cpu,
+            &cw,
+            &dt,
+            &a,
+            &sn,
+            &mut st_cpu,
+            nk,
+            nv,
+            d,
+            1e-6,
+        )
+        .unwrap();
+        let gpu_gdn = ctx
+            .mega_gdn_step(
+                &qkvz,
+                &ba,
+                &mut cs_gpu,
+                &cw,
+                &dt,
+                &a,
+                &sn,
+                &mut st_gpu,
+                nk,
+                nv,
+                d,
+                1e-6,
+            )
+            .unwrap();
+        assert!(
+            max_err(&cpu_gdn, &gpu_gdn) < 1e-4,
+            "gdn out err {}",
+            max_err(&cpu_gdn, &gpu_gdn)
+        );
+        assert!(max_err(&cs_cpu, &cs_gpu) < 1e-5, "conv_state err");
+        assert!(max_err(&st_cpu, &st_gpu) < 1e-5, "ssm_state err");
+
+        // 6) Verify direct objc_msgSend GPU timing helper returns a positive finite duration.
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        let bx = ctx.device().new_buffer_with_data(
+            x8.as_ptr().cast(),
+            (x8.len() * std::mem::size_of::<f32>()) as u64,
+            metal::MTLResourceOptions::StorageModeShared,
+        );
+        let bw = ctx.device().new_buffer_with_data(
+            w8.as_ptr().cast(),
+            w8.len() as u64,
+            metal::MTLResourceOptions::StorageModeShared,
+        );
+        let by = ctx.device().new_buffer(
+            (n8 * std::mem::size_of::<f32>()) as u64,
+            metal::MTLResourceOptions::StorageModeShared,
+        );
+        ctx.mega().encode_mv_q8_0(
+            enc,
+            (&bw, 0),
+            (&bx, 0),
+            (&by, 0),
+            k8 as u32,
+            n8 as u32,
+            false,
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let dt = command_buffer_gpu_seconds(cb);
+        assert!(
+            dt.is_finite() && dt > 0.0,
+            "expected positive GPU duration, got {dt}"
+        );
     }
 }
