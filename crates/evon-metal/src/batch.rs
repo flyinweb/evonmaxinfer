@@ -31,7 +31,8 @@ mod macos {
     use crate::{
         EvonMetalContext, MetalError, ModelHeadOffsets, MoeDownMergeArgs, MoeGateUpArgs,
         MtpLayerOffsets, MtpMetalState, PersistentMoeLayerDesc, PleLayerOffsets, QsaAttnArgs,
-        QsaIdxScoreArgs, QsaLayerOffsets, QsaOutArgs, QsaPrepArgs, QsaSelArgs, Qwen4MetalState,
+        QsaAttnBatchArgs, QsaIdxScoreArgs, QsaLayerOffsets, QsaPrepArgs, QsaSelArgs,
+        QsaSelBatchArgs, Qwen4MetalState,
     };
 
     use super::{BatchLogitsMode, BATCH_MAX, SNAP_MAX};
@@ -191,6 +192,8 @@ mod macos {
         pub mm_q8_0_b3: ComputePipelineState,
         pub mm_q5_k_f32: ComputePipelineState,
         pub mm_q5_k_b1: ComputePipelineState,
+        pub mm_q5_k_nr2_b2: ComputePipelineState,
+        pub mm_q5_k_nr2_b3: ComputePipelineState,
         pub mm_q5_k_mma_b8: ComputePipelineState,
         pub mm_bf16_f32: ComputePipelineState,
         pub gdn_conv_batch: ComputePipelineState,
@@ -243,6 +246,8 @@ mod macos {
                 mm_q8_0_b3: p("kernel_evon_mm_q8_0_f32_b3")?,
                 mm_q5_k_f32: p("kernel_evon_mm_q5_k_f32_b4")?,
                 mm_q5_k_b1: p("kernel_evon_mm_q5_k_f32_b1")?,
+                mm_q5_k_nr2_b2: p("kernel_evon_mm_q5_k_nr2_b2")?,
+                mm_q5_k_nr2_b3: p("kernel_evon_mm_q5_k_nr2_b3")?,
                 mm_q5_k_mma_b8: p("kernel_evon_mm_q5_k_mma_b8")?,
                 mm_bf16_f32: p("kernel_evon_mm_bf16_f32")?,
                 gdn_conv_batch: p("kernel_evon_gdn_conv_batch")?,
@@ -479,10 +484,11 @@ mod macos {
                 };
                 (p, u64::from(n.div_ceil(4)), 1u64)
             } else if is_q5k || std::ptr::eq(pso, &self.mm_q5_k_f32) {
-                if n_tok == 1 {
-                    (&self.mm_q5_k_b1, u64::from(n.div_ceil(4)), 1u64)
-                } else {
-                    (&self.mm_q5_k_mma_b8, u64::from(n.div_ceil(64)), 1u64)
+                match n_tok {
+                    1 => (&self.mm_q5_k_b1, u64::from(n.div_ceil(4)), 1u64),
+                    2 => (&self.mm_q5_k_nr2_b2, u64::from(n.div_ceil(4)), 1u64),
+                    3 => (&self.mm_q5_k_nr2_b3, u64::from(n.div_ceil(4)), 1u64),
+                    _ => (&self.mm_q5_k_mma_b8, u64::from(n.div_ceil(64)), 1u64),
                 }
             } else {
                 (pso, u64::from(n.div_ceil(4)), 1u64)
@@ -856,7 +862,7 @@ mod macos {
                 gate: zero_shared(device, b * 4096 * 4),
                 idx_q: zero_shared(device, b * 512 * 4),
                 attn_gated: zero_shared(device, b * 4096 * 4),
-                part_o: zero_shared(device, b * 32_768 * 4),
+                part_o: zero_shared(device, b * 65_536 * 4),
                 part_ml: zero_shared(device, b * 512 * 4),
                 idx_scores: zero_shared(device, b * (n_pools_max as u64) * 4),
                 sel_idxs: zero_shared(device, b * 2080 * 4),
@@ -1038,7 +1044,7 @@ mod macos {
                 gate: zero_shared(device, b * 4096 * 4),
                 idx_q: zero_shared(device, b * 512 * 4),
                 attn_gated: zero_shared(device, b * 4096 * 4),
-                part_o: zero_shared(device, b * 32_768 * 4),
+                part_o: zero_shared(device, b * 65_536 * 4),
                 part_ml: zero_shared(device, b * 512 * 4),
                 idx_scores: zero_shared(device, b * (n_pools_max as u64) * 4),
                 sel_idxs: zero_shared(device, b * 2080 * 4),
@@ -1621,43 +1627,54 @@ mod macos {
                         b1(enc, &batch.idx_scores);
                     }
 
-                    // Serialize SelectionVector builders (each uses a 32-TG device-scope grid barrier!)
-                    for b in 0..n_tok {
-                        let p_b = seq_pos + b as u32;
-                        let n_kv = p_b + 1;
-                        let n_pool = n_kv / kpool;
-                        let tail_len = n_kv - n_pool * kpool;
-                        let n_sel_raw = n_top_pool.min(n_pool) * kpool + tail_len;
-                        let n_sel_padded = n_sel_raw.div_ceil(32) * 32;
+                    // Hybrid SelectionVector: 32-TG parallel for single-token long ctx (>8K),
+                    // 1-TG zero-spin-wait for short ctx or batched n_tok >= 2 (zero deadlock!)
+                    let n_kv_0 = seq_pos + 1;
+                    let n_pool_0 = n_kv_0 / kpool;
+                    if n_tok == 1 && n_pool_0 > 2048 {
+                        let tail_0 = n_kv_0 - n_pool_0 * kpool;
+                        let n_sel_padded =
+                            (n_top_pool.min(n_pool_0) * kpool + tail_0).div_ceil(32) * 32;
                         qsa_ple.encode_qsa_selvec(
                             enc,
                             &QsaSelArgs {
-                                seq_pos: p_b,
+                                seq_pos,
                                 kpool,
                                 n_top_pool,
                                 n_sel_padded,
                             },
-                            (&batch.idx_scores, (b * batch.n_pools_max * 4) as u64),
-                            (&batch.sel_idxs, (b * 2080 * 4) as u64),
-                            (&batch.sel_state, (b * 256 * 4) as u64),
+                            (&batch.idx_scores, 0),
+                            (&batch.sel_idxs, 0),
+                            (&batch.sel_state, 0),
                         );
                         b2(enc, &batch.sel_idxs, &batch.sel_state);
+                    } else {
+                        qsa_ple.encode_qsa_selvec_1tg(
+                            enc,
+                            &QsaSelBatchArgs {
+                                seq_pos0: seq_pos,
+                                kpool,
+                                n_top_pool,
+                                n_tok: nt,
+                                score_stride: batch.n_pools_max as u32,
+                                sel_stride: 2080,
+                                _pad0: 0,
+                                _pad1: 0,
+                            },
+                            (&batch.idx_scores, 0),
+                            (&batch.sel_idxs, 0),
+                        );
+                        b1(enc, &batch.sel_idxs);
                     }
 
-                    // Concurrent GQA decode across batch
-                    for b in 0..n_tok {
-                        let n_kv = seq_pos + b as u32 + 1;
-                        let n_pool = n_kv / kpool;
-                        let tail_len = n_kv - n_pool * kpool;
-                        let n_sel_raw = n_top_pool.min(n_pool) * kpool + tail_len;
-                        let n_sel_padded = n_sel_raw.div_ceil(32) * 32;
-                        let n_splits = if n_sel_padded > 1024 {
-                            8u32
-                        } else if n_sel_padded > 128 {
-                            4u32
-                        } else {
-                            1u32
-                        };
+                    // Shared-KV grouped GQA decode (or 16-head decode for short single-token ctx <= 256)
+                    let max_n_kv = seq_pos + nt;
+                    let max_n_pool = max_n_kv / kpool;
+                    let max_tail = max_n_kv - max_n_pool * kpool;
+                    let max_n_sel =
+                        (n_top_pool.min(max_n_pool) * kpool + max_tail).div_ceil(32) * 32;
+                    if n_tok == 1 && max_n_sel <= 256 {
+                        let n_splits = if max_n_sel > 128 { 4u32 } else { 1u32 };
                         qsa_ple.encode_qsa_gqa(
                             enc,
                             &QsaAttnArgs {
@@ -1665,19 +1682,58 @@ mod macos {
                                 n_head: 16,
                                 n_head_kv: 2,
                                 head_dim: 256,
-                                n_sel_padded,
+                                n_sel_padded: max_n_sel,
                                 n_splits,
                                 kv_mode: self.kv_mode as u32,
                                 kq_scale: 1.0 / 16.0,
                             },
-                            (&batch.q, (b * 4096 * 4) as u64),
-                            (&batch.gate, (b * 4096 * 4) as u64),
+                            (&batch.q, 0),
+                            (&batch.gate, 0),
                             (&self.kv_k, qs * kv_layer_bytes),
                             (&self.kv_v, qs * kv_layer_bytes),
-                            (&batch.sel_idxs, (b * 2080 * 4) as u64),
-                            (&batch.part_o, (b * 32_768 * 4) as u64),
-                            (&batch.part_ml, (b * 512 * 4) as u64),
-                            (&batch.attn_gated, (b * 4096 * 4) as u64),
+                            (&batch.sel_idxs, 0),
+                            (&batch.part_o, 0),
+                            (&batch.part_ml, 0),
+                            (&batch.attn_gated, 0),
+                        );
+                    } else {
+                        let n_splits = if max_n_sel > 512 {
+                            16u32
+                        } else if max_n_sel > 128 {
+                            8u32
+                        } else if max_n_sel > 32 {
+                            4u32
+                        } else {
+                            1u32
+                        };
+                        qsa_ple.encode_qsa_gqa_grouped(
+                            enc,
+                            &QsaAttnBatchArgs {
+                                max_ctx: self.max_ctx as u32,
+                                n_head: 16,
+                                n_head_kv: 2,
+                                head_dim: 256,
+                                seq_pos0: seq_pos,
+                                kpool,
+                                n_top_pool,
+                                n_tok: nt,
+                                n_splits,
+                                kv_mode: self.kv_mode as u32,
+                                kq_scale: 1.0 / 16.0,
+                                q_stride: 4096,
+                                sel_stride: 2080,
+                                part_o_stride: 65_536,
+                                part_ml_stride: 512,
+                                _pad0: 0,
+                            },
+                            (&batch.q, 0),
+                            (&batch.gate, 0),
+                            (&self.kv_k, qs * kv_layer_bytes),
+                            (&self.kv_v, qs * kv_layer_bytes),
+                            (&batch.sel_idxs, 0),
+                            (&batch.part_o, 0),
+                            (&batch.part_ml, 0),
+                            (&batch.attn_gated, 0),
                         );
                     }
                     b1(enc, &batch.attn_gated);
@@ -2339,42 +2395,51 @@ mod macos {
                 b1(enc, &mb.idx_scores);
             }
 
-            // Serialize SelectionVector builders (32-TG device-scope grid barrier!)
-            for b in 0..n_tok {
-                let p_b = mtp_pos + b as u32;
-                let n_kv = p_b + 1;
-                let n_pool = n_kv / kpool;
-                let tail_len = n_kv - n_pool * kpool;
-                let n_sel_raw = n_top_pool.min(n_pool) * kpool + tail_len;
-                let n_sel_padded = n_sel_raw.div_ceil(32) * 32;
+            // Hybrid SelectionVector: 32-TG parallel for single-token long ctx (>8K),
+            // 1-TG zero-spin-wait for short ctx or batched n_tok >= 2
+            let n_kv_0 = mtp_pos + 1;
+            let n_pool_0 = n_kv_0 / kpool;
+            if n_tok == 1 && n_pool_0 > 2048 {
+                let tail_0 = n_kv_0 - n_pool_0 * kpool;
+                let n_sel_padded = (n_top_pool.min(n_pool_0) * kpool + tail_0).div_ceil(32) * 32;
                 qsa_ple.encode_qsa_selvec(
                     enc,
                     &QsaSelArgs {
-                        seq_pos: p_b,
+                        seq_pos: mtp_pos,
                         kpool,
                         n_top_pool,
                         n_sel_padded,
                     },
-                    (&mb.idx_scores, (b * mb.n_pools_max * 4) as u64),
-                    (&mb.sel_idxs, (b * 2080 * 4) as u64),
-                    (&mb.sel_state, (b * 256 * 4) as u64),
+                    (&mb.idx_scores, 0),
+                    (&mb.sel_idxs, 0),
+                    (&mb.sel_state, 0),
                 );
                 b2(enc, &mb.sel_idxs, &mb.sel_state);
+            } else {
+                qsa_ple.encode_qsa_selvec_1tg(
+                    enc,
+                    &QsaSelBatchArgs {
+                        seq_pos0: mtp_pos,
+                        kpool,
+                        n_top_pool,
+                        n_tok: nt,
+                        score_stride: mb.n_pools_max as u32,
+                        sel_stride: 2080,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&mb.idx_scores, 0),
+                    (&mb.sel_idxs, 0),
+                );
+                b1(enc, &mb.sel_idxs);
             }
 
-            for b in 0..n_tok {
-                let n_kv = mtp_pos + b as u32 + 1;
-                let n_pool = n_kv / kpool;
-                let tail_len = n_kv - n_pool * kpool;
-                let n_sel_raw = n_top_pool.min(n_pool) * kpool + tail_len;
-                let n_sel_padded = n_sel_raw.div_ceil(32) * 32;
-                let n_splits = if n_sel_padded > 1024 {
-                    8u32
-                } else if n_sel_padded > 128 {
-                    4u32
-                } else {
-                    1u32
-                };
+            let max_n_kv = mtp_pos + nt;
+            let max_n_pool = max_n_kv / kpool;
+            let max_tail = max_n_kv - max_n_pool * kpool;
+            let max_n_sel = (n_top_pool.min(max_n_pool) * kpool + max_tail).div_ceil(32) * 32;
+            if n_tok == 1 && max_n_sel <= 256 {
+                let n_splits = if max_n_sel > 128 { 4u32 } else { 1u32 };
                 qsa_ple.encode_qsa_gqa(
                     enc,
                     &QsaAttnArgs {
@@ -2382,19 +2447,58 @@ mod macos {
                         n_head: 16,
                         n_head_kv: 2,
                         head_dim: 256,
-                        n_sel_padded,
+                        n_sel_padded: max_n_sel,
                         n_splits,
                         kv_mode: self.kv_mode as u32,
                         kq_scale: 1.0 / 16.0,
                     },
-                    (&mb.q, (b * 4096 * 4) as u64),
-                    (&mb.gate, (b * 4096 * 4) as u64),
+                    (&mb.q, 0),
+                    (&mb.gate, 0),
                     (&self.kv_k, 0),
                     (&self.kv_v, 0),
-                    (&mb.sel_idxs, (b * 2080 * 4) as u64),
-                    (&mb.part_o, (b * 32_768 * 4) as u64),
-                    (&mb.part_ml, (b * 512 * 4) as u64),
-                    (&mb.attn_gated, (b * 4096 * 4) as u64),
+                    (&mb.sel_idxs, 0),
+                    (&mb.part_o, 0),
+                    (&mb.part_ml, 0),
+                    (&mb.attn_gated, 0),
+                );
+            } else {
+                let n_splits = if max_n_sel > 512 {
+                    16u32
+                } else if max_n_sel > 128 {
+                    8u32
+                } else if max_n_sel > 32 {
+                    4u32
+                } else {
+                    1u32
+                };
+                qsa_ple.encode_qsa_gqa_grouped(
+                    enc,
+                    &QsaAttnBatchArgs {
+                        max_ctx: self.max_ctx as u32,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        seq_pos0: mtp_pos,
+                        kpool,
+                        n_top_pool,
+                        n_tok: nt,
+                        n_splits,
+                        kv_mode: self.kv_mode as u32,
+                        kq_scale: 1.0 / 16.0,
+                        q_stride: 4096,
+                        sel_stride: 2080,
+                        part_o_stride: 65_536,
+                        part_ml_stride: 512,
+                        _pad0: 0,
+                    },
+                    (&mb.q, 0),
+                    (&mb.gate, 0),
+                    (&self.kv_k, 0),
+                    (&self.kv_v, 0),
+                    (&mb.sel_idxs, 0),
+                    (&mb.part_o, 0),
+                    (&mb.part_ml, 0),
+                    (&mb.attn_gated, 0),
                 );
             }
             b1(enc, &mb.attn_gated);
@@ -2665,10 +2769,6 @@ mod macos {
             blit.end_encoding();
         }
     }
-
-    // Re-use `QsaOutArgs` warning silencer only if needed
-    #[allow(dead_code)]
-    type _KeepQsaOut = QsaOutArgs;
 }
 
 #[cfg(target_os = "macos")]

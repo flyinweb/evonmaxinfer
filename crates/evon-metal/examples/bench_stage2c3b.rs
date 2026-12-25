@@ -297,8 +297,10 @@ fn main() {
         "\n=== Memory Gates ===\nshard1={shard1_gib:.3} GiB | peak_phys={peak_phys_gib:.3} GiB | active_core={active_core_gib:.3} GiB (limit 12.0 GiB) | swap_delta={swap_delta_mb:.2} MB"
     );
 
+    let stage_name =
+        std::env::var("EVON_BENCH_STAGE").unwrap_or_else(|_| "wave10_stage2c3b_e2e".into());
     let report = json!({
-        "stage": "wave10_stage2c3b_e2e",
+        "stage": stage_name,
         "kv_mode": "HadamardQ4_0",
         "max_ctx_allocated": 82_944,
         "measured_m1max_bw_ceiling_gbs": 321.3,
@@ -318,7 +320,9 @@ fn main() {
         "prefill_scaling": prefill_results,
         "context_latency": ctx_lat,
     });
-    let out_path = PathBuf::from("experiments/data/wave10_stage2c3b_e2e.json");
+    let out_path = std::env::var("EVON_BENCH_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("experiments/data/wave10_stage2c3b_e2e.json"));
     std::fs::create_dir_all(out_path.parent().unwrap()).expect("mkdir experiments/data");
     std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap()).expect("write json");
     println!("Wrote {}", out_path.display());
