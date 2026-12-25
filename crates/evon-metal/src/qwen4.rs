@@ -278,6 +278,117 @@ pub struct SsmOutEvdnArgs {
     pub _pad: u32,
 }
 
+/// Argument struct matching `EvonCopyArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CopyArgs {
+    /// Number of `f32` elements to copy (multiple of 4).
+    pub count_f32: u32,
+    /// Explicit padding.
+    pub _pad0: u32,
+    /// Explicit padding.
+    pub _pad1: u32,
+    /// Explicit padding.
+    pub _pad2: u32,
+}
+
+/// Argument struct matching `EvonMtpEhArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtpEhArgs {
+    /// Token ID embedded for the draft step.
+    pub token_id: u32,
+    /// Model embedding dimension (`2048`).
+    pub n_embd: u32,
+    /// Hyper-connection stream count (`4`).
+    pub hc_mult: u32,
+    /// RMSNorm epsilon (`1e-6`).
+    pub rms_eps: f32,
+}
+
+/// Argument struct matching `EvonHcDownQ4KArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HcDownQ4KArgs {
+    /// Model embedding dimension (`2048`).
+    pub n_embd: u32,
+    /// Hyper-connection stream count (`4`).
+    pub hc_mult: u32,
+    /// Bottleneck rank (`256`).
+    pub hc_lr: u32,
+    /// `1` to emit `OFF_INJ[hc_mult]`, `0` for `hc_head_down`.
+    pub has_inject: u32,
+}
+
+/// Byte offsets in shard 1 for Qwen4's `blk.40` MTP (`nextn`) draft layer.
+#[derive(Clone, Copy, Debug)]
+pub struct MtpLayerOffsets {
+    /// `blk.40.nextn.enorm.weight` (`F32 [2048]`).
+    pub nextn_enorm_off: u64,
+    /// `blk.40.nextn.hnorm.weight` (`F32 [8192]`).
+    pub nextn_hnorm_off: u64,
+    /// `blk.40.nextn.eh_proj.weight` (`Q4_K [4096, 2048]`).
+    pub nextn_eh_proj_off: u64,
+    /// `blk.40.hc_attn_norm.weight` (`F32 [8192]`).
+    pub hc_attn_norm_off: u64,
+    /// `blk.40.hc_attn_down_inject.weight` (`Q4_K [8192, 260]`).
+    pub hc_attn_down_off: u64,
+    /// `blk.40.hc_attn_up.weight` (`Q4_K [256, 8192]`).
+    pub hc_attn_up_off: u64,
+    /// `blk.40.attn_q.weight` (`Q4_K [2048, 8192]`).
+    pub attn_q_off: u64,
+    /// `blk.40.attn_k.weight` (`Q4_K [2048, 512]`).
+    pub attn_k_off: u64,
+    /// `blk.40.attn_v.weight` (`Q4_K [2048, 512]`).
+    pub attn_v_off: u64,
+    /// `blk.40.attn_output.weight` (`Q4_K [4096, 2048]`).
+    pub attn_out_off: u64,
+    /// `blk.40.attn_q_norm.weight` (`F32 [256]`).
+    pub q_norm_off: u64,
+    /// `blk.40.attn_k_norm.weight` (`F32 [256]`).
+    pub k_norm_off: u64,
+    /// `blk.40.indexer.q_proj.weight` (`BF16 [2048, 512]`).
+    pub idx_q_off: u64,
+    /// `blk.40.indexer.k_proj.weight` (`BF16 [2048, 128]`).
+    pub idx_k_off: u64,
+    /// `blk.40.indexer.q_norm.weight` (`F32 [128]`).
+    pub idx_q_norm_off: u64,
+    /// `blk.40.indexer.k_norm.weight` (`F32 [128]`).
+    pub idx_k_norm_off: u64,
+    /// `blk.40.hc_ffn_norm.weight` (`F32 [8192]`).
+    pub hc_ffn_norm_off: u64,
+    /// `blk.40.hc_ffn_down_inject.weight` (`Q4_K [8192, 260]`).
+    pub hc_ffn_down_off: u64,
+    /// `blk.40.hc_ffn_up.weight` (`Q4_K [256, 8192]`).
+    pub hc_ffn_up_off: u64,
+    /// `blk.40.ffn_gate_inp.weight` (`F32 [2048, 256]`).
+    pub ffn_gate_inp_off: u64,
+    /// `blk.40.ffn_gate_inp_shexp.weight` (`F32 [2048]`).
+    pub ffn_gate_inp_shexp_off: u64,
+    /// `blk.40.ffn_gate_shexp.weight` (`Q4_K [2048, 512]`).
+    pub ffn_gate_shexp_off: u64,
+    /// `blk.40.ffn_up_shexp.weight` (`Q4_K [2048, 512]`).
+    pub ffn_up_shexp_off: u64,
+    /// `blk.40.ffn_down_shexp.weight` (`Q4_K [512, 2048]`).
+    pub ffn_down_shexp_off: u64,
+    /// `blk.40.ffn_gate_exps.weight` (`Q4_K [2048, 512, 256]`).
+    pub ffn_gate_exps_off: u64,
+    /// `blk.40.ffn_up_exps.weight` (`Q4_K [2048, 512, 256]`).
+    pub ffn_up_exps_off: u64,
+    /// `blk.40.ffn_down_exps.weight` (`Q4_K [512, 2048, 256]`).
+    pub ffn_down_exps_off: u64,
+    /// `blk.40.nextn.hc_head_norm.weight` (`F32 [8192]`).
+    pub hc_head_norm_off: u64,
+    /// `blk.40.nextn.hc_head_down.weight` (`Q4_K [8192, 256]`).
+    pub hc_head_down_off: u64,
+    /// `blk.40.nextn.hc_head_up.weight` (`Q4_K [256, 8192]`).
+    pub hc_head_up_off: u64,
+    /// Per-expert byte stride of `ffn_gate_exps` / `ffn_up_exps` (`Q4_K [2048, 512]`).
+    pub moe_gu_exp_bytes: u64,
+    /// Per-expert byte stride of `ffn_down_exps` (`Q4_K [512, 2048]`).
+    pub moe_dn_exp_bytes: u64,
+}
+
 /// Byte offsets in shard 1 for one QSA full-attention layer.
 #[derive(Clone, Copy, Debug)]
 pub struct QsaLayerOffsets {
@@ -388,11 +499,27 @@ pub struct QsaPlePipelines {
     pub ffn_router_shexp_fast: ComputePipelineState,
     /// Full-GPU 1.000-wave `shexp_down` (`128` TGs × `128` threads).
     pub ffn_shexp_down_fast: ComputePipelineState,
+    /// Fast `float4` device copy inside a single `ComputeCommandEncoder`.
+    pub copy_f32: ComputePipelineState,
+    /// `blk.40` MTP `enorm(tok_embd)` + full-8192 `hnorm(h_in)`.
+    pub mtp_eh_norm: ComputePipelineState,
+    /// `blk.40` MTP `eh_proj` (`Q4_K [4096, 2048]`) with 4× stream weight reuse.
+    pub mtp_eh_proj: ComputePipelineState,
+    /// `Q4_K` HC down projection (with or without `inject` rows).
+    pub hc_down_q4_k: ComputePipelineState,
+    /// `Q4_K` combined QSA `attn_q/k/v` + `BF16` indexer projections (`blk.40`).
+    pub qsa_qkv_idx_proj_q4_k: ComputePipelineState,
+    /// `Q4_K` QSA output projection (`blk.40`).
+    pub qsa_out_proj_q4_k: ComputePipelineState,
+    /// `Q4_K` FFN router + shared expert gate/up/SiLU (`blk.40`).
+    pub ffn_router_shexp_q4_k: ComputePipelineState,
+    /// `Q4_K` shared expert down projection (`blk.40`).
+    pub ffn_shexp_down_q4_k: ComputePipelineState,
 }
 
 #[cfg(target_os = "macos")]
 impl QsaPlePipelines {
-    /// Compiles all Stage 2C-1..2.5 pipelines from `evon_qsa_ple.metal`.
+    /// Compiles all Stage 2C-1..3A pipelines from `evon_qsa_ple.metal`.
     pub fn from_library(device: &DeviceRef, lib: &Library) -> Result<Self, MetalError> {
         let make = |name: &str| -> Result<ComputePipelineState, MetalError> {
             let f = lib.get_function(name, None).map_err(MetalError::Compile)?;
@@ -423,6 +550,14 @@ impl QsaPlePipelines {
             gdn_evdn_fast: make("kernel_evon_gdn_evdn_fast")?,
             ffn_router_shexp_fast: make("kernel_evon_ffn_router_shexp_fast")?,
             ffn_shexp_down_fast: make("kernel_evon_ffn_shexp_down_fast")?,
+            copy_f32: make("kernel_evon_copy_f32")?,
+            mtp_eh_norm: make("kernel_evon_mtp_eh_norm")?,
+            mtp_eh_proj: make("kernel_evon_mtp_eh_proj")?,
+            hc_down_q4_k: make("kernel_evon_hc_down_q4_k")?,
+            qsa_qkv_idx_proj_q4_k: make("kernel_evon_qsa_qkv_idx_proj_q4_k")?,
+            qsa_out_proj_q4_k: make("kernel_evon_qsa_out_proj_q4_k")?,
+            ffn_router_shexp_q4_k: make("kernel_evon_ffn_router_shexp_q4_k")?,
+            ffn_shexp_down_q4_k: make("kernel_evon_ffn_shexp_down_q4_k")?,
         })
     }
 
@@ -664,6 +799,33 @@ impl QsaPlePipelines {
         enc.set_buffer(3, Some(shexp_gate.0), shexp_gate.1);
         enc.set_buffer(4, Some(blk_out.0), blk_out.1);
         enc.dispatch_thread_groups(MTLSize::new(n_tgs, 1, 1), MTLSize::new(128, 1, 1));
+    }
+
+    /// Encodes a vectorized `float4` copy inside the active compute command encoder.
+    pub fn encode_copy_f32(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        src: (&BufferRef, u64),
+        dst: (&BufferRef, u64),
+        count_f32: u32,
+    ) {
+        let args = CopyArgs {
+            count_f32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let n4 = u64::from(count_f32 / 4);
+        let n_tgs = n4.div_ceil(256).max(1);
+        enc.set_compute_pipeline_state(&self.copy_f32);
+        enc.set_bytes(
+            0,
+            mem::size_of::<CopyArgs>() as u64,
+            (&args as *const CopyArgs).cast(),
+        );
+        enc.set_buffer(1, Some(src.0), src.1);
+        enc.set_buffer(2, Some(dst.0), dst.1);
+        enc.dispatch_thread_groups(MTLSize::new(n_tgs, 1, 1), MTLSize::new(256, 1, 1));
     }
 
     /// Encodes `IQ4_NL` token embedding + 4-stream HC init (+ optional fused `blk.0.hc_attn_norm`).
@@ -1240,6 +1402,56 @@ impl Qwen4MetalState {
         rms_eps: f32,
         pre_moe_tpg: u64,
     ) {
+        self.encode_full_40l_forward_ex(
+            ctx,
+            enc,
+            weights,
+            layer_descs,
+            qsa_layers,
+            ple,
+            head,
+            token_id,
+            seq_pos,
+            pos_4d,
+            rope_sections,
+            rope_freq_base,
+            top_k_budget,
+            kpool,
+            n_expert,
+            top_k_exp,
+            rms_eps,
+            pre_moe_tpg,
+            true,
+            None,
+        );
+    }
+
+    /// Extended 40-layer forward pass supporting optional `output_hc + lm_head` skip (prefill)
+    /// and in-encoder `blk.39` `OFF_RES_HC` tap for the `blk.40` MTP draft layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_40l_forward_ex(
+        &mut self,
+        ctx: &EvonMetalContext,
+        enc: &ComputeCommandEncoderRef,
+        weights: &BufferRef,
+        layer_descs: &[PersistentMoeLayerDesc],
+        qsa_layers: &[QsaLayerOffsets],
+        ple: Option<&PleLayerOffsets>,
+        head: &ModelHeadOffsets,
+        token_id: u32,
+        seq_pos: u32,
+        pos_4d: [i32; 4],
+        rope_sections: [i32; 4],
+        rope_freq_base: f32,
+        top_k_budget: u32,
+        kpool: u32,
+        n_expert: u32,
+        top_k_exp: u32,
+        rms_eps: f32,
+        pre_moe_tpg: u64,
+        compute_logits: bool,
+        save_h_out: Option<(&BufferRef, u64)>,
+    ) {
         let qsa_ple = ctx.qsa_ple();
         let moe = ctx.moe();
         let mega = ctx.mega();
@@ -1635,30 +1847,37 @@ impl Qwen4MetalState {
             pre_moe_tpg,
         );
 
-        // Final output_hc collapse (Q8_0 down/up) -> OFF_MIXED -> lm_head (Q5_K)
-        qsa_ple.encode_output_hc(
-            enc,
-            &OutputHcArgs {
-                n_embd: 2048,
-                hc_mult: 4,
-                hc_lr: 256,
-                rms_eps,
-            },
-            (weights, head.output_hc_norm_off),
-            (weights, head.output_hc_down_off),
-            (weights, head.output_hc_up_off),
-            (scratch, 0),
-        );
+        // Optional in-encoder tap of finalized blk.39 OFF_RES_HC [8192] for blk.40 MTP.
+        if let Some(dst) = save_h_out {
+            qsa_ple.encode_copy_f32(enc, (scratch, 0), dst, 8192);
+        }
 
-        mega.encode_mv_q5_k(
-            enc,
-            (weights, head.output_weight_off),
-            (scratch, off_mixed),
-            (&self.logits, 0),
-            2048,
-            248_320,
-            true,
-        );
+        if compute_logits {
+            // Final output_hc collapse (Q8_0 down/up) -> OFF_MIXED -> lm_head (Q5_K)
+            qsa_ple.encode_output_hc(
+                enc,
+                &OutputHcArgs {
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    hc_lr: 256,
+                    rms_eps,
+                },
+                (weights, head.output_hc_norm_off),
+                (weights, head.output_hc_down_off),
+                (weights, head.output_hc_up_off),
+                (scratch, 0),
+            );
+
+            mega.encode_mv_q5_k(
+                enc,
+                (weights, head.output_weight_off),
+                (scratch, off_mixed),
+                (&self.logits, 0),
+                2048,
+                248_320,
+                true,
+            );
+        }
         self.conv_flip = !self.conv_flip;
     }
 
@@ -2275,6 +2494,564 @@ impl Qwen4MetalState {
     #[must_use]
     pub fn read_logits(&self, n_vocab: usize) -> Vec<f32> {
         // SAFETY: Command buffer must have completed before calling.
+        unsafe {
+            std::slice::from_raw_parts(self.logits.contents().cast::<f32>(), n_vocab).to_vec()
+        }
+    }
+}
+
+/// Dedicated single-layer unified-memory state for Qwen4's `blk.40` MTP (`nextn`) draft block.
+#[cfg(target_os = "macos")]
+pub struct MtpMetalState {
+    /// Scratch buffer (`43_008` floats ≈ `168 KiB`).
+    pub scratch: Buffer,
+    /// Staged `[e_norm(2048), h_norm(8192)]` buffer (`10_240` floats).
+    pub eh_buf: Buffer,
+    /// Input hidden state `h_res_hc` (`8192` floats) written by target `blk.39` or prior draft step.
+    pub h_in: Buffer,
+    /// Output hidden state `h_nextn` (`8192` floats) after `blk.40` FFN `HC_POST`.
+    pub h_out: Buffer,
+    /// QSA KV cache (`K`, 1 layer).
+    pub kv_k: Buffer,
+    /// QSA KV cache (`V`, 1 layer).
+    pub kv_v: Buffer,
+    /// QSA rolling raw indexer K ring (`4 * 128` floats).
+    pub idx_k_ring: Buffer,
+    /// QSA pooled indexer K cache (`(max_ctx/4) * 128` f16).
+    pub idx_k_pooled: Buffer,
+    /// QSA temporary scratch buffers.
+    pub qsa_tmp: Buffer,
+    /// QSA indexer pool scores (`max_ctx/4` floats).
+    pub idx_scores: Buffer,
+    /// QSA `SelectionVector` output buffer.
+    pub sel_idxs: Buffer,
+    /// Multi-TG `selvec_top512` barrier & histogram state.
+    pub sel_state: Buffer,
+    /// Draft logits buffer (`248_320` floats).
+    pub logits: Buffer,
+    /// Allocated maximum context length.
+    pub max_ctx: usize,
+    /// KV cache encoding mode.
+    pub kv_mode: QsaKvMode,
+    /// Per-layer KV bytes per token per KV head (`512` for `F16`, `144` for `Q4_0`).
+    pub kv_elem_bytes: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl MtpMetalState {
+    /// Allocates unified-memory state for the single `blk.40` MTP draft layer.
+    pub fn new(device: &DeviceRef, max_ctx: usize, kv_mode: QsaKvMode, n_vocab: usize) -> Self {
+        let opts = MTLResourceOptions::StorageModeShared;
+        let zero_buf = |bytes: u64| -> Buffer {
+            let b = device.new_buffer(bytes.max(16), opts);
+            unsafe { std::ptr::write_bytes(b.contents().cast::<u8>(), 0, bytes.max(16) as usize) };
+            b
+        };
+        let kv_elem_bytes = match kv_mode {
+            QsaKvMode::F16 => 256 * 2,
+            QsaKvMode::HadamardQ4_0 => 144,
+        };
+        let kv_layer_bytes = 2u64 * (max_ctx as u64) * kv_elem_bytes;
+        let n_pools_max = (max_ctx / 4).max(1);
+
+        Self {
+            scratch: zero_buf((moe_scratch_layout::TOTAL_MOE_FLOATS * 4) as u64),
+            eh_buf: zero_buf((2048 + 8192) * 4),
+            h_in: zero_buf(8192 * 4),
+            h_out: zero_buf(8192 * 4),
+            kv_k: zero_buf(kv_layer_bytes),
+            kv_v: zero_buf(kv_layer_bytes),
+            idx_k_ring: zero_buf(4 * 128 * 4),
+            idx_k_pooled: zero_buf((n_pools_max * 128 * 2) as u64),
+            qsa_tmp: zero_buf(65_536 * 4),
+            idx_scores: zero_buf((n_pools_max * 4) as u64),
+            sel_idxs: zero_buf(2080 * 4),
+            sel_state: zero_buf(256 * 4),
+            logits: zero_buf((n_vocab * 4) as u64),
+            max_ctx,
+            kv_mode,
+            kv_elem_bytes,
+        }
+    }
+
+    /// Resets the draft layer KV cache and indexer ring for a fresh sequence.
+    pub fn reset(&mut self) {
+        let clear = |b: &Buffer| unsafe {
+            std::ptr::write_bytes(b.contents().cast::<u8>(), 0, b.length() as usize);
+        };
+        clear(&self.idx_k_ring);
+        clear(&self.idx_k_pooled);
+        clear(&self.sel_state);
+        clear(&self.h_in);
+        clear(&self.h_out);
+    }
+
+    /// Total draft KV + indexer state bytes allocated.
+    #[must_use]
+    pub fn state_bytes(&self) -> u64 {
+        self.kv_k.length()
+            + self.kv_v.length()
+            + self.idx_k_pooled.length()
+            + self.idx_k_ring.length()
+    }
+
+    /// Encodes one complete `blk.40` MTP draft step into `enc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_mtp_step(
+        &mut self,
+        ctx: &EvonMetalContext,
+        enc: &ComputeCommandEncoderRef,
+        weights: &BufferRef,
+        mtp: &MtpLayerOffsets,
+        head: &ModelHeadOffsets,
+        token_id: u32,
+        h_in_buf: (&BufferRef, u64),
+        seq_pos: u32,
+        pos_4d: [i32; 4],
+        rope_sections: [i32; 4],
+        rope_freq_base: f32,
+        top_k_budget: u32,
+        kpool: u32,
+        n_expert: u32,
+        top_k_exp: u32,
+        n_ff_exp: u32,
+        rms_eps: f32,
+        compute_logits: bool,
+    ) {
+        let qsa_ple = ctx.qsa_ple();
+        let moe = ctx.moe();
+        let mega = ctx.mega();
+        let scratch = &self.scratch;
+        let qt = &self.qsa_tmp;
+
+        let off_res_hc = (moe_scratch_layout::OFF_RES_HC * 4) as u64;
+        let off_xn = (moe_scratch_layout::OFF_XN * 4) as u64;
+        let off_lo = (moe_scratch_layout::OFF_LO * 4) as u64;
+        let off_inj = (moe_scratch_layout::OFF_INJ * 4) as u64;
+        let off_mixed = (moe_scratch_layout::OFF_MIXED * 4) as u64;
+        let off_blk_out = (moe_scratch_layout::OFF_BLK_OUT * 4) as u64;
+        let off_shexp_mid = (moe_scratch_layout::OFF_SHEXP_MID * 4) as u64;
+        let off_router_logit = (moe_scratch_layout::OFF_ROUTER_LOGIT * 4) as u64;
+        let off_shexp_gate = (moe_scratch_layout::OFF_SHEXP_GATE * 4) as u64;
+        let off_moe_mid = (moe_scratch_layout::OFF_MOE_MID * 4) as u64;
+        let off_exp_ids = (moe_scratch_layout::OFF_MOE_EXP_IDS * 4) as u64;
+        let off_exp_w = (moe_scratch_layout::OFF_MOE_EXP_W * 4) as u64;
+
+        let o_qfull = 0u64;
+        let o_k = 8192u64 * 4;
+        let o_v = (8192 + 512) * 4;
+        let o_iq_raw = (8192 + 1024) * 4;
+        let o_q = (8192 + 1536) * 4;
+        let o_gate = (8192 + 1536 + 4096) * 4;
+        let o_iq = (8192 + 1536 + 8192) * 4;
+        let o_attn_gated = (8192 + 1536 + 8192 + 512) * 4;
+        let o_part_o = (8192 + 1536 + 8192 + 512 + 4096) * 4;
+        let o_part_ml = (8192 + 1536 + 8192 + 512 + 4096 + 32_768) * 4;
+
+        // 1. enorm(tok_embd) + full-8192 hnorm(h_in) -> eh_buf
+        let eh_args = MtpEhArgs {
+            token_id,
+            n_embd: 2048,
+            hc_mult: 4,
+            rms_eps,
+        };
+        enc.set_compute_pipeline_state(&qsa_ple.mtp_eh_norm);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MtpEhArgs>() as u64,
+            (&eh_args as *const MtpEhArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights), head.token_embd_off);
+        enc.set_buffer(2, Some(weights), mtp.nextn_enorm_off);
+        enc.set_buffer(3, Some(h_in_buf.0), h_in_buf.1);
+        enc.set_buffer(4, Some(weights), mtp.nextn_hnorm_off);
+        enc.set_buffer(5, Some(&self.eh_buf), 0);
+        enc.dispatch_thread_groups(MTLSize::new(2, 1, 1), MTLSize::new(256, 1, 1));
+
+        // 2. eh_proj (Q4_K [4096, 2048], 4x stream weight reuse) -> OFF_RES_HC
+        enc.set_compute_pipeline_state(&qsa_ple.mtp_eh_proj);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MtpEhArgs>() as u64,
+            (&eh_args as *const MtpEhArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights), mtp.nextn_eh_proj_off);
+        enc.set_buffer(2, Some(&self.eh_buf), 0);
+        enc.set_buffer(3, Some(scratch), 0);
+        enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
+
+        // 3. hc_attn_mix (grouped RMSNorm -> Q4_K down_inject -> Q4_K up_mix)
+        let ohc_args = OutputHcArgs {
+            n_embd: 2048,
+            hc_mult: 4,
+            hc_lr: 256,
+            rms_eps,
+        };
+        enc.set_compute_pipeline_state(&qsa_ple.output_hc_norm);
+        enc.set_bytes(
+            0,
+            mem::size_of::<OutputHcArgs>() as u64,
+            (&ohc_args as *const OutputHcArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights), mtp.hc_attn_norm_off);
+        enc.set_buffer(2, Some(scratch), 0);
+        enc.dispatch_thread_groups(MTLSize::new(4, 1, 1), MTLSize::new(256, 1, 1));
+
+        let hc_dn_inj = HcDownQ4KArgs {
+            n_embd: 2048,
+            hc_mult: 4,
+            hc_lr: 256,
+            has_inject: 1,
+        };
+        enc.set_compute_pipeline_state(&qsa_ple.hc_down_q4_k);
+        enc.set_bytes(
+            0,
+            mem::size_of::<HcDownQ4KArgs>() as u64,
+            (&hc_dn_inj as *const HcDownQ4KArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights), mtp.hc_attn_down_off);
+        enc.set_buffer(2, Some(scratch), 0);
+        enc.dispatch_thread_groups(MTLSize::new(16, 1, 1), MTLSize::new(256, 1, 1));
+
+        mega.encode_mega_hc_up_mix_q4_k(
+            enc,
+            (weights, mtp.hc_attn_up_off),
+            (scratch, off_lo),
+            (scratch, off_xn),
+            (scratch, off_mixed),
+            256,
+            2048,
+            4,
+        );
+
+        // 4. QSA full attention (Q4_K q/k/v/out + BF16 indexer)
+        let proj_args = QsaProjArgs {
+            n_embd: 2048,
+            q_full_dim: 8192,
+            kv_dim: 512,
+            idx_q_dim: 512,
+            idx_k_dim: 128,
+            ring_slot: seq_pos % kpool,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        enc.set_compute_pipeline_state(&qsa_ple.qsa_qkv_idx_proj_q4_k);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaProjArgs>() as u64,
+            (&proj_args as *const QsaProjArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights), mtp.attn_q_off);
+        enc.set_buffer(2, Some(weights), mtp.attn_k_off);
+        enc.set_buffer(3, Some(weights), mtp.attn_v_off);
+        enc.set_buffer(4, Some(weights), mtp.idx_q_off);
+        enc.set_buffer(5, Some(weights), mtp.idx_k_off);
+        enc.set_buffer(6, Some(scratch), off_mixed);
+        enc.set_buffer(7, Some(qt), o_qfull);
+        enc.set_buffer(8, Some(qt), o_k);
+        enc.set_buffer(9, Some(qt), o_v);
+        enc.set_buffer(10, Some(qt), o_iq_raw);
+        enc.set_buffer(11, Some(&self.idx_k_ring), 0);
+        enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
+
+        qsa_ple.encode_qsa_prep(
+            enc,
+            &QsaPrepArgs {
+                seq_pos,
+                max_ctx: self.max_ctx as u32,
+                n_head: 16,
+                n_head_kv: 2,
+                head_dim: 256,
+                n_idx_head: 4,
+                idx_dim: 128,
+                kpool,
+                n_rot: 64,
+                kv_mode: self.kv_mode as u32,
+                rope_freq_base,
+                rms_eps,
+                pos: pos_4d,
+                sections: rope_sections,
+            },
+            (qt, o_qfull),
+            (qt, o_k),
+            (qt, o_v),
+            (qt, o_iq_raw),
+            (&self.idx_k_ring, 0),
+            (weights, mtp.q_norm_off),
+            (weights, mtp.k_norm_off),
+            (weights, mtp.idx_q_norm_off),
+            (weights, mtp.idx_k_norm_off),
+            (qt, o_q),
+            (qt, o_gate),
+            (qt, o_iq),
+            (&self.kv_k, 0),
+            (&self.kv_v, 0),
+            (&self.idx_k_pooled, 0),
+        );
+
+        let n_kv = seq_pos + 1;
+        let n_pool = n_kv / kpool;
+        let n_top_pool = top_k_budget / kpool;
+        let tail_len = n_kv - n_pool * kpool;
+        let n_sel_raw = n_top_pool.min(n_pool) * kpool + tail_len;
+        let n_sel_padded = n_sel_raw.div_ceil(32) * 32;
+        let n_splits = if n_sel_padded > 1024 {
+            8u32
+        } else if n_sel_padded > 128 {
+            4u32
+        } else {
+            1u32
+        };
+
+        if n_pool > n_top_pool {
+            qsa_ple.encode_qsa_idx_score(
+                enc,
+                &QsaIdxScoreArgs {
+                    n_pool,
+                    n_idx_head: 4,
+                    idx_dim: 128,
+                    scale: 1.0 / 128.0f32.sqrt(),
+                },
+                (qt, o_iq),
+                (&self.idx_k_pooled, 0),
+                (&self.idx_scores, 0),
+            );
+        }
+        qsa_ple.encode_qsa_selvec(
+            enc,
+            &QsaSelArgs {
+                seq_pos,
+                kpool,
+                n_top_pool,
+                n_sel_padded,
+            },
+            (&self.idx_scores, 0),
+            (&self.sel_idxs, 0),
+            (&self.sel_state, 0),
+        );
+        qsa_ple.encode_qsa_gqa(
+            enc,
+            &QsaAttnArgs {
+                max_ctx: self.max_ctx as u32,
+                n_head: 16,
+                n_head_kv: 2,
+                head_dim: 256,
+                n_sel_padded,
+                n_splits,
+                kv_mode: self.kv_mode as u32,
+                kq_scale: 1.0 / 16.0,
+            },
+            (qt, o_q),
+            (qt, o_gate),
+            (&self.kv_k, 0),
+            (&self.kv_v, 0),
+            (&self.sel_idxs, 0),
+            (qt, o_part_o),
+            (qt, o_part_ml),
+            (qt, o_attn_gated),
+        );
+        let out_args = QsaOutArgs { k: 4096, n: 2048 };
+        enc.set_compute_pipeline_state(&qsa_ple.qsa_out_proj_q4_k);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaOutArgs>() as u64,
+            (&out_args as *const QsaOutArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights), mtp.attn_out_off);
+        enc.set_buffer(2, Some(qt), o_attn_gated);
+        enc.set_buffer(3, Some(scratch), off_blk_out);
+        enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
+
+        // 5. Attn HC_POST + hc_ffn_norm -> Q4_K down_inject -> Q4_K up_mix
+        mega.encode_mega_hc_post_norm(
+            enc,
+            (scratch, off_res_hc),
+            (scratch, off_blk_out),
+            (scratch, off_inj),
+            (weights, mtp.hc_ffn_norm_off),
+            (scratch, off_xn),
+            2048,
+            4,
+            rms_eps,
+        );
+        enc.set_compute_pipeline_state(&qsa_ple.hc_down_q4_k);
+        enc.set_bytes(
+            0,
+            mem::size_of::<HcDownQ4KArgs>() as u64,
+            (&hc_dn_inj as *const HcDownQ4KArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights), mtp.hc_ffn_down_off);
+        enc.set_buffer(2, Some(scratch), 0);
+        enc.dispatch_thread_groups(MTLSize::new(16, 1, 1), MTLSize::new(256, 1, 1));
+
+        mega.encode_mega_hc_up_mix_q4_k(
+            enc,
+            (weights, mtp.hc_ffn_up_off),
+            (scratch, off_lo),
+            (scratch, off_xn),
+            (scratch, off_mixed),
+            256,
+            2048,
+            4,
+        );
+
+        // 6. Router + Q4_K shexp + top-8 sparse Q4_K MoE
+        let rs_args = RouterShexpArgs {
+            n_embd: 2048,
+            n_expert,
+            n_ff_shexp: n_ff_exp,
+            top_k: top_k_exp,
+        };
+        enc.set_compute_pipeline_state(&qsa_ple.ffn_router_shexp_q4_k);
+        enc.set_bytes(
+            0,
+            mem::size_of::<RouterShexpArgs>() as u64,
+            (&rs_args as *const RouterShexpArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights), mtp.ffn_gate_inp_off);
+        enc.set_buffer(2, Some(weights), mtp.ffn_gate_inp_shexp_off);
+        enc.set_buffer(3, Some(weights), mtp.ffn_gate_shexp_off);
+        enc.set_buffer(4, Some(weights), mtp.ffn_up_shexp_off);
+        enc.set_buffer(5, Some(scratch), off_mixed);
+        enc.set_buffer(6, Some(scratch), off_router_logit);
+        enc.set_buffer(7, Some(scratch), off_shexp_gate);
+        enc.set_buffer(8, Some(scratch), off_shexp_mid);
+        enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(256, 1, 1));
+
+        moe.encode_route_top8(
+            enc,
+            (scratch, off_router_logit),
+            (scratch, off_exp_ids),
+            (scratch, off_exp_w),
+            n_expert,
+            top_k_exp,
+        );
+
+        enc.set_compute_pipeline_state(&qsa_ple.ffn_shexp_down_q4_k);
+        enc.set_bytes(
+            0,
+            mem::size_of::<RouterShexpArgs>() as u64,
+            (&rs_args as *const RouterShexpArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights), mtp.ffn_down_shexp_off);
+        enc.set_buffer(2, Some(scratch), off_shexp_mid);
+        enc.set_buffer(3, Some(scratch), off_shexp_gate);
+        enc.set_buffer(4, Some(scratch), off_blk_out);
+        enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(256, 1, 1));
+
+        moe.encode_gate_up_silu(
+            enc,
+            &MoeGateUpArgs {
+                k: 2048,
+                n_ff: n_ff_exp,
+                top_k: top_k_exp,
+                dtype: 12, // GGML Q4_K
+                expert_bytes: mtp.moe_gu_exp_bytes,
+            },
+            (weights, mtp.ffn_gate_exps_off),
+            (weights, mtp.ffn_up_exps_off),
+            (scratch, off_mixed),
+            (scratch, off_exp_ids),
+            (scratch, off_moe_mid),
+            32,
+            512,
+        );
+        moe.encode_down_merge(
+            enc,
+            &MoeDownMergeArgs {
+                k: n_ff_exp,
+                n: 2048,
+                top_k: top_k_exp,
+                dtype: 12, // GGML Q4_K
+                has_shexp: 1,
+                _pad: 0,
+                expert_bytes: mtp.moe_dn_exp_bytes,
+            },
+            (weights, mtp.ffn_down_exps_off),
+            (scratch, off_moe_mid),
+            (scratch, off_exp_ids),
+            (scratch, off_exp_w),
+            (scratch, off_blk_out),
+            (scratch, off_blk_out),
+            64,
+            256,
+        );
+
+        // 7. FFN HC_POST + hc_head_norm -> save h_nextn -> optional hc_head + lm_head
+        mega.encode_mega_hc_post_norm(
+            enc,
+            (scratch, off_res_hc),
+            (scratch, off_blk_out),
+            (scratch, off_inj),
+            (weights, mtp.hc_head_norm_off),
+            (scratch, off_xn),
+            2048,
+            4,
+            rms_eps,
+        );
+        qsa_ple.encode_copy_f32(enc, (scratch, off_res_hc), (&self.h_out, 0), 8192);
+
+        if compute_logits {
+            let hc_dn_head = HcDownQ4KArgs {
+                n_embd: 2048,
+                hc_mult: 4,
+                hc_lr: 256,
+                has_inject: 0,
+            };
+            enc.set_compute_pipeline_state(&qsa_ple.hc_down_q4_k);
+            enc.set_bytes(
+                0,
+                mem::size_of::<HcDownQ4KArgs>() as u64,
+                (&hc_dn_head as *const HcDownQ4KArgs).cast(),
+            );
+            enc.set_buffer(1, Some(weights), mtp.hc_head_down_off);
+            enc.set_buffer(2, Some(scratch), 0);
+            enc.dispatch_thread_groups(MTLSize::new(16, 1, 1), MTLSize::new(256, 1, 1));
+
+            mega.encode_mega_hc_up_mix_q4_k(
+                enc,
+                (weights, mtp.hc_head_up_off),
+                (scratch, off_lo),
+                (scratch, off_xn),
+                (scratch, off_mixed),
+                256,
+                2048,
+                4,
+            );
+            mega.encode_mv_q5_k(
+                enc,
+                (weights, head.output_weight_off),
+                (scratch, off_mixed),
+                (&self.logits, 0),
+                2048,
+                248_320,
+                true,
+            );
+        }
+    }
+
+    /// Reads the `h_nextn` output vector (`8192` floats).
+    #[must_use]
+    pub fn read_h_out(&self) -> Vec<f32> {
+        unsafe { std::slice::from_raw_parts(self.h_out.contents().cast::<f32>(), 8192).to_vec() }
+    }
+
+    /// Reads the `cur` collapsed hidden vector (`2048` floats) stored in `OFF_MIXED`.
+    #[must_use]
+    pub fn read_cur(&self) -> Vec<f32> {
+        unsafe {
+            let base = self
+                .scratch
+                .contents()
+                .cast::<f32>()
+                .add(moe_scratch_layout::OFF_MIXED);
+            std::slice::from_raw_parts(base, 2048).to_vec()
+        }
+    }
+
+    /// Reads the computed draft logits slice (`n_vocab` floats).
+    #[must_use]
+    pub fn read_logits(&self, n_vocab: usize) -> Vec<f32> {
         unsafe {
             std::slice::from_raw_parts(self.logits.contents().cast::<f32>(), n_vocab).to_vec()
         }

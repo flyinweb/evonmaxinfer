@@ -153,6 +153,34 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
+    fn skip_value(&mut self, vtype: u32) -> Result<(), GgufError> {
+        if vtype == 9 {
+            let elem_type = self.u32()?;
+            let len = self.u64()?;
+            if matches!(elem_type, 0 | 1 | 7 | 2 | 3 | 4 | 5 | 6 | 10 | 11 | 12) {
+                let sz = match elem_type {
+                    0 | 1 | 7 => 1u64,
+                    2 | 3 => 2u64,
+                    4..=6 => 4u64,
+                    10..=12 => 8u64,
+                    _ => unreachable!(),
+                };
+                let bytes = usize::try_from(
+                    len.checked_mul(sz)
+                        .ok_or_else(|| GgufError::Format("array skip overflow".into()))?,
+                )
+                .map_err(|_| GgufError::Format("array skip overflow".into()))?;
+                let _ = self.take(bytes)?;
+                return Ok(());
+            }
+            for _ in 0..len {
+                self.skip_scalar(elem_type)?;
+            }
+            return Ok(());
+        }
+        self.skip_scalar(vtype)
+    }
+
     fn value(&mut self, vtype: u32) -> Result<GgufMetadataValue, GgufError> {
         match vtype {
             0 => Ok(GgufMetadataValue::Uint(u64::from(self.u8()?))),
@@ -419,6 +447,97 @@ impl GgufFile {
             GgufMetadataValue::BoolArray(v) => Some(v.as_slice()),
             _ => None,
         }
+    }
+
+    /// Reads a UTF-8 string metadata value.
+    #[must_use]
+    pub fn meta_str(&self, key: &str) -> Option<&str> {
+        match self.metadata.get(key)? {
+            GgufMetadataValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Scans the memory-mapped GGUF header to read a named string array on demand.
+    pub fn read_string_array(&self, target_key: &str) -> Result<Vec<String>, GgufError> {
+        let mut cur = Cursor::new(&self.mmap);
+        if cur.take(4)? != GGUF_MAGIC {
+            return Err(GgufError::Format("bad GGUF magic".into()));
+        }
+        let _version = cur.u32()?;
+        let _n_tensors = cur.u64()?;
+        let n_kv = cur.u64()?;
+        for _ in 0..n_kv {
+            let key = cur.string()?;
+            let vtype = cur.u32()?;
+            if key == target_key {
+                if vtype != 9 {
+                    return Err(GgufError::Format(format!(
+                        "metadata key `{target_key}` is not an array (vtype={vtype})"
+                    )));
+                }
+                let elem_type = cur.u32()?;
+                if elem_type != 8 {
+                    return Err(GgufError::Format(format!(
+                        "metadata key `{target_key}` is not a string array (elem_type={elem_type})"
+                    )));
+                }
+                let len = usize::try_from(cur.u64()?)
+                    .map_err(|_| GgufError::Format("string array len overflow".into()))?;
+                let mut out = Vec::with_capacity(len);
+                for _ in 0..len {
+                    out.push(cur.string()?);
+                }
+                return Ok(out);
+            }
+            cur.skip_value(vtype)?;
+        }
+        Err(GgufError::Format(format!(
+            "metadata key `{target_key}` not found"
+        )))
+    }
+
+    /// Scans the memory-mapped GGUF header to read a named `i32` array on demand.
+    pub fn read_i32_array(&self, target_key: &str) -> Result<Vec<i32>, GgufError> {
+        let mut cur = Cursor::new(&self.mmap);
+        if cur.take(4)? != GGUF_MAGIC {
+            return Err(GgufError::Format("bad GGUF magic".into()));
+        }
+        let _version = cur.u32()?;
+        let _n_tensors = cur.u64()?;
+        let n_kv = cur.u64()?;
+        for _ in 0..n_kv {
+            let key = cur.string()?;
+            let vtype = cur.u32()?;
+            if key == target_key {
+                if vtype != 9 {
+                    return Err(GgufError::Format(format!(
+                        "metadata key `{target_key}` is not an array (vtype={vtype})"
+                    )));
+                }
+                let elem_type = cur.u32()?;
+                if elem_type != 5 {
+                    return Err(GgufError::Format(format!(
+                        "metadata key `{target_key}` is not an i32 array (elem_type={elem_type})"
+                    )));
+                }
+                let len = usize::try_from(cur.u64()?)
+                    .map_err(|_| GgufError::Format("i32 array len overflow".into()))?;
+                let raw = cur
+                    .take(len.checked_mul(4).ok_or_else(|| {
+                        GgufError::Format("i32 array byte len overflow".into())
+                    })?)?;
+                let mut out = Vec::with_capacity(len);
+                for chunk in raw.chunks_exact(4) {
+                    out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+                return Ok(out);
+            }
+            cur.skip_value(vtype)?;
+        }
+        Err(GgufError::Format(format!(
+            "metadata key `{target_key}` not found"
+        )))
     }
 }
 

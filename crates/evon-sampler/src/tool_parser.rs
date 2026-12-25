@@ -125,6 +125,21 @@ fn strip_think_blocks(raw: &str) -> (Option<String>, String) {
     let mut visible = String::with_capacity(raw.len());
     let mut cursor = 0usize;
 
+    // Handle implicit-open <think>: Qwen4's chat template ends the prompt with `<think>`
+    // whenever `effort != "off"`, so generated output begins with `<reasoning></think><answer>`.
+    if let Some(close_pos) = raw.find("</think>") {
+        if raw
+            .find("<think>")
+            .is_none_or(|open_pos| close_pos < open_pos)
+        {
+            let chunk = raw[..close_pos].trim();
+            if !chunk.is_empty() {
+                reasoning_parts.push(chunk.to_string());
+            }
+            cursor = close_pos + "</think>".len();
+        }
+    }
+
     while let Some(rel_start) = raw[cursor..].find("<think>") {
         let start = cursor + rel_start;
         visible.push_str(&raw[cursor..start]);
@@ -324,6 +339,24 @@ mod tests {
         assert_eq!(parsed.tool_calls.len(), 2);
         assert_eq!(parsed.tool_calls[0].arguments["path"], "a.rs");
         assert_eq!(parsed.tool_calls[1].arguments["offset"], 10);
+    }
+
+    #[test]
+    fn parses_implicit_open_think_before_tool_call() {
+        let raw = "Need to inspect Cargo.toml.</think>\n<tool_call>\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n</function>\n</tool_call>";
+        let parsed = parse_qwen_tool_calls(raw).unwrap();
+        assert_eq!(
+            parsed.reasoning.as_deref(),
+            Some("Need to inspect Cargo.toml.")
+        );
+        assert_eq!(parsed.content, "");
+        assert_eq!(
+            parsed.tool_calls,
+            vec![ParsedToolCall {
+                name: "read".into(),
+                arguments: json!({"path": "Cargo.toml"}),
+            }]
+        );
     }
 
     #[test]

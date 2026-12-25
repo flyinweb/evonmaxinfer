@@ -28,6 +28,12 @@ struct Args {
     /// Upstream verified Metal backend URL (omit to run built-in mock backend).
     #[arg(long, env = "EVON_SIDECAR_URL")]
     sidecar_url: Option<String>,
+    /// Local directory containing `evon-00001/00002-of-00002.gguf` for native pure Rust + Metal inference.
+    #[arg(long, env = "EVON_MODEL_DIR")]
+    model_dir: Option<PathBuf>,
+    /// Maximum context length allocated for the native Metal backend.
+    #[arg(long, default_value_t = 82_944, env = "EVON_MAX_CTX")]
+    max_ctx: usize,
     /// Optional path to a Qwen4 multimodal projector (`mmproj`) GGUF shard.
     #[arg(long, env = "EVON_MMPROJ_PATH")]
     mmproj: Option<String>,
@@ -115,21 +121,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "concurrency": sched_cfg,
             "auth_enabled": key_store.auth_enabled(),
             "sidecar_configured": args.sidecar_url.is_some(),
+            "native_model_dir_configured": args.model_dir.is_some(),
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
 
-    let backend: Arc<dyn InferenceBackend> = match args.sidecar_url {
-        Some(url) => Arc::new(SidecarBackend::new(url, args.model)?),
-        None => Arc::new(MockBackend::new(args.model)),
+    let mut active_shard_bytes = args.active_shard_bytes;
+    let backend: Arc<dyn InferenceBackend> = if let Some(dir) = args.model_dir {
+        #[cfg(target_os = "macos")]
+        {
+            let nb = evon_server::NativeMetalBackend::load(
+                dir,
+                args.model.clone(),
+                args.max_ctx,
+                evon_core::QsaKvMode::HadamardQ4_0,
+            )?;
+            if active_shard_bytes == 0 {
+                active_shard_bytes = nb.active_shard_bytes();
+            }
+            Arc::new(nb)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = dir;
+            return Err("native Metal backend requires macOS Apple Silicon".into());
+        }
+    } else if let Some(url) = args.sidecar_url {
+        Arc::new(SidecarBackend::new(url, args.model)?)
+    } else {
+        Arc::new(MockBackend::new(args.model))
     };
 
     let scheduler = RequestScheduler::new(sched_cfg);
     let state = AppState {
         backend,
         budget,
-        active_shard_bytes: args.active_shard_bytes,
+        active_shard_bytes,
         mmproj_path: args.mmproj,
         enforce_coding_preset: true,
         metrics: Arc::new(ServerMetrics::default()),

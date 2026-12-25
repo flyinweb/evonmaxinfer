@@ -6,6 +6,7 @@
 
 use evon_core::CoreError;
 
+pub mod engine;
 pub mod mega;
 pub mod moe;
 pub mod persistent;
@@ -33,6 +34,8 @@ pub const SHADER_MOE_IQ: &str = include_str!("../shaders/evon_moe_iq.metal");
 pub const SHADER_QSA_PLE: &str = include_str!("../shaders/evon_qsa_ple.metal");
 
 #[cfg(target_os = "macos")]
+pub use engine::{GenerateOptions, GenerateOutput, PrefillStats, Qwen4NativeEngine};
+#[cfg(target_os = "macos")]
 pub use mega::{command_buffer_gpu_seconds, MegaPipelines, ZeroCopyMmapView};
 #[cfg(target_os = "macos")]
 pub use moe::{
@@ -43,10 +46,11 @@ pub use moe::{
 pub use persistent::{PersistentDecodeArgs, PersistentLayerDesc, PersistentPipelines};
 #[cfg(target_os = "macos")]
 pub use qwen4::{
-    GdnFastArgs, GdnQkvzBaArgs, HcDownFastArgs, ModelHeadOffsets, OutputHcArgs, PleGateConvArgs,
-    PleLayerOffsets, PleProjArgs, QsaAttnArgs, QsaIdxScoreArgs, QsaLayerOffsets, QsaOutArgs,
-    QsaPlePipelines, QsaPrepArgs, QsaProjArgs, QsaSelArgs, Qwen4MetalState, RouterShexpArgs,
-    SsmOutEvdnArgs, TokEmbdArgs,
+    CopyArgs, GdnFastArgs, GdnQkvzBaArgs, HcDownFastArgs, HcDownQ4KArgs, ModelHeadOffsets,
+    MtpEhArgs, MtpLayerOffsets, MtpMetalState, OutputHcArgs, PleGateConvArgs, PleLayerOffsets,
+    PleProjArgs, QsaAttnArgs, QsaIdxScoreArgs, QsaLayerOffsets, QsaOutArgs, QsaPlePipelines,
+    QsaPrepArgs, QsaProjArgs, QsaSelArgs, Qwen4MetalState, RouterShexpArgs, SsmOutEvdnArgs,
+    TokEmbdArgs,
 };
 
 /// Errors returned by Metal initialization, shader compilation, or kernel dispatch.
@@ -64,6 +68,12 @@ pub enum MetalError {
     /// Input tensor validation failed.
     #[error(transparent)]
     Core(#[from] CoreError),
+    /// GGUF shard or tokenizer load error.
+    #[error(transparent)]
+    Gguf(#[from] evon_gguf::GgufError),
+    /// Runtime inference error (e.g. context limit exceeded).
+    #[error("inference error: {0}")]
+    Runtime(String),
 }
 
 #[cfg(target_os = "macos")]

@@ -30,9 +30,10 @@ pub use ops::{
     qsa_selvec_ref,
 };
 pub use qwen4::{
-    imrope_inplace, output_hc_collapse_ref, ple_step_ref, q4_0_dequantize_256, q4_0_quantize_256,
-    qsa_attn_step_ref, qsa_build_sel_indices_ref, qsa_select_top_pools_ref, rms_norm_grouped_ref,
-    PleLayerWeights, QsaCpuCache, QsaKvMode, QsaLayerWeights,
+    imrope_inplace, mtp_step_ref, output_hc_collapse_ref, ple_step_ref, q4_0_dequantize_256,
+    q4_0_quantize_256, qsa_attn_step_ref, qsa_build_sel_indices_ref, qsa_select_top_pools_ref,
+    rms_norm_grouped_ref, MtpLayerWeights, MtpStepOutput, PleLayerWeights, QsaCpuCache, QsaKvMode,
+    QsaLayerWeights,
 };
 
 /// Shared error type for core validation and invariant failures.

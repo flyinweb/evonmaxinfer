@@ -6,7 +6,10 @@
 //! - Final `output_hc` hyper-connection mixer (`Q8_0` down/up)
 
 use crate::hadamard::{HyperHadamard256, HADAMARD_DIM};
-use crate::ops::{f16_to_f32, f32_to_f16, matvec_bf16_ref, matvec_q5_k_ref, matvec_q8_0_ref};
+use crate::iq::dequantize_iq4_nl_row;
+use crate::ops::{
+    f16_to_f32, f32_to_f16, matvec_bf16_ref, matvec_q4_k_ref, matvec_q5_k_ref, matvec_q8_0_ref,
+};
 use crate::CoreError;
 
 /// KV cache encoding mode for QSA full-attention layers.
@@ -624,6 +627,472 @@ pub fn output_hc_collapse_ref(
         }
     }
     Ok(out)
+}
+
+/// Weights referencing Qwen4's `blk.40` MTP (`nextn`) draft layer (all quantized tensors `Q4_K`).
+pub struct MtpLayerWeights<'a> {
+    /// Shared `token_embd.weight` (`IQ4_NL [2048, 248320]`).
+    pub token_embd_iq4_nl: &'a [u8],
+    /// `blk.40.nextn.enorm.weight` (`F32 [2048]`).
+    pub nextn_enorm: &'a [f32],
+    /// `blk.40.nextn.hnorm.weight` (`F32 [8192]`, FULL-8192 RMSNorm).
+    pub nextn_hnorm: &'a [f32],
+    /// `blk.40.nextn.eh_proj.weight` (`Q4_K [4096, 2048]`).
+    pub nextn_eh_proj_q4k: &'a [u8],
+    /// `blk.40.hc_attn_norm.weight` (`F32 [8192]`).
+    pub hc_attn_norm: &'a [f32],
+    /// `blk.40.hc_attn_down_inject.weight` (`Q4_K [8192, 260]`).
+    pub hc_attn_down_inject_q4k: &'a [u8],
+    /// `blk.40.hc_attn_up.weight` (`Q4_K [256, 8192]`).
+    pub hc_attn_up_q4k: &'a [u8],
+    /// `blk.40.attn_q.weight` (`Q4_K [2048, 8192]`).
+    pub attn_q_q4k: &'a [u8],
+    /// `blk.40.attn_k.weight` (`Q4_K [2048, 512]`).
+    pub attn_k_q4k: &'a [u8],
+    /// `blk.40.attn_v.weight` (`Q4_K [2048, 512]`).
+    pub attn_v_q4k: &'a [u8],
+    /// `blk.40.attn_output.weight` (`Q4_K [4096, 2048]`).
+    pub attn_out_q4k: &'a [u8],
+    /// `blk.40.attn_q_norm.weight` (`F32 [256]`).
+    pub attn_q_norm: &'a [f32],
+    /// `blk.40.attn_k_norm.weight` (`F32 [256]`).
+    pub attn_k_norm: &'a [f32],
+    /// `blk.40.indexer.q_proj.weight` (`BF16 [2048, 512]`).
+    pub idx_q_bf16: &'a [u8],
+    /// `blk.40.indexer.k_proj.weight` (`BF16 [2048, 128]`).
+    pub idx_k_bf16: &'a [u8],
+    /// `blk.40.indexer.q_norm.weight` (`F32 [128]`).
+    pub idx_q_norm: &'a [f32],
+    /// `blk.40.indexer.k_norm.weight` (`F32 [128]`).
+    pub idx_k_norm: &'a [f32],
+    /// `blk.40.hc_ffn_norm.weight` (`F32 [8192]`).
+    pub hc_ffn_norm: &'a [f32],
+    /// `blk.40.hc_ffn_down_inject.weight` (`Q4_K [8192, 260]`).
+    pub hc_ffn_down_inject_q4k: &'a [u8],
+    /// `blk.40.hc_ffn_up.weight` (`Q4_K [256, 8192]`).
+    pub hc_ffn_up_q4k: &'a [u8],
+    /// `blk.40.ffn_gate_inp.weight` (`F32 [2048, 256]`).
+    pub ffn_gate_inp: &'a [f32],
+    /// `blk.40.ffn_gate_inp_shexp.weight` (`F32 [2048]`).
+    pub ffn_gate_inp_shexp: &'a [f32],
+    /// `blk.40.ffn_gate_shexp.weight` (`Q4_K [2048, 512]`).
+    pub ffn_gate_shexp_q4k: &'a [u8],
+    /// `blk.40.ffn_up_shexp.weight` (`Q4_K [2048, 512]`).
+    pub ffn_up_shexp_q4k: &'a [u8],
+    /// `blk.40.ffn_down_shexp.weight` (`Q4_K [512, 2048]`).
+    pub ffn_down_shexp_q4k: &'a [u8],
+    /// `blk.40.ffn_gate_exps.weight` (`Q4_K [2048, 512, 256]`).
+    pub ffn_gate_exps_q4k: &'a [u8],
+    /// `blk.40.ffn_up_exps.weight` (`Q4_K [2048, 512, 256]`).
+    pub ffn_up_exps_q4k: &'a [u8],
+    /// `blk.40.ffn_down_exps.weight` (`Q4_K [512, 2048, 256]`).
+    pub ffn_down_exps_q4k: &'a [u8],
+    /// `blk.40.nextn.hc_head_norm.weight` (`F32 [8192]`).
+    pub hc_head_norm: &'a [f32],
+    /// `blk.40.nextn.hc_head_down.weight` (`Q4_K [8192, 256]`).
+    pub hc_head_down_q4k: &'a [u8],
+    /// `blk.40.nextn.hc_head_up.weight` (`Q4_K [256, 8192]`).
+    pub hc_head_up_q4k: &'a [u8],
+    /// Shared `output.weight` (`Q5_K [2048, 248320]`).
+    pub output_q5k: &'a [u8],
+}
+
+/// Output tensors produced by one `blk.40` MTP draft step.
+pub struct MtpStepOutput {
+    /// Updated hyper-connection residual `[8192]` fed into the next draft step.
+    pub h_nextn: Vec<f32>,
+    /// Final collapsed hidden state `[2048]` before `lm_head`.
+    pub cur: Vec<f32>,
+    /// Draft logits `[n_vocab]`.
+    pub logits: Vec<f32>,
+}
+
+type HcMixOutput = (Vec<f32>, Vec<f32>, Vec<f32>);
+
+#[allow(clippy::too_many_arguments)]
+fn hc_mix_q4_k_ref(
+    res_hc: &[f32],
+    w_norm: &[f32],
+    w_down_q4k: &[u8],
+    w_up_q4k: &[u8],
+    n_embd: usize,
+    hc_mult: usize,
+    hc_lr: usize,
+    has_inject: bool,
+    eps: f32,
+) -> Result<HcMixOutput, CoreError> {
+    let hc_dim = n_embd * hc_mult;
+    let mut xn = vec![0.0f32; hc_dim];
+    rms_norm_grouped_ref(res_hc, w_norm, n_embd, hc_mult, eps, &mut xn)?;
+    let n_down = if has_inject { hc_lr + hc_mult } else { hc_lr };
+    let lo_inj = matvec_q4_k_ref(w_down_q4k, &xn, hc_dim, n_down)?;
+    let inv_hc = 1.0 / (hc_mult as f32);
+    let lo: Vec<f32> = lo_inj[..hc_lr].iter().map(|&v| silu(v * inv_hc)).collect();
+    let inj: Vec<f32> = if has_inject {
+        lo_inj[hc_lr..hc_lr + hc_mult]
+            .iter()
+            .map(|&v| 2.0 * sigmoid(v * inv_hc))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let gate = matvec_q4_k_ref(w_up_q4k, &lo, hc_lr, hc_dim)?;
+    let mut mixed = vec![0.0f32; n_embd];
+    for s in 0..hc_mult {
+        let base = s * n_embd;
+        for j in 0..n_embd {
+            mixed[j] += xn[base + j] * sigmoid(gate[base + j]) * inv_hc;
+        }
+    }
+    Ok((xn, mixed, inj))
+}
+
+/// Executes one decode step of Qwen4's `blk.40` MTP (`graph_mtp` in `qwen4exp.cpp:755-845`).
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_step_ref(
+    token_id: usize,
+    h_res_hc: &[f32],
+    w: &MtpLayerWeights<'_>,
+    cache: &mut QsaCpuCache,
+    pos: [i32; 4],
+    seq_pos: usize,
+    n_embd: usize,
+    hc_mult: usize,
+    hc_lr: usize,
+    n_head: usize,
+    n_idx_head: usize,
+    n_rot: usize,
+    rope_sections: [i32; 4],
+    rope_freq_base: f32,
+    top_k_budget: usize,
+    n_expert: usize,
+    top_k_exp: usize,
+    n_ff_exp: usize,
+    n_vocab: usize,
+    eps: f32,
+    kv_mode: QsaKvMode,
+    compute_logits: bool,
+) -> Result<MtpStepOutput, CoreError> {
+    let hc_dim = n_embd * hc_mult;
+    if h_res_hc.len() != hc_dim {
+        return Err(CoreError::InvalidShape(
+            "mtp h_res_hc shape mismatch".into(),
+        ));
+    }
+
+    // 1. Token embedding (IQ4_NL) + e_norm (2048) + FULL-8192 h_norm
+    let row_bytes = (n_embd / 32) * 18;
+    let mut tok_embd = vec![0.0f32; n_embd];
+    dequantize_iq4_nl_row(
+        &w.token_embd_iq4_nl[token_id * row_bytes..(token_id + 1) * row_bytes],
+        &mut tok_embd,
+    )?;
+    let mut e_norm = vec![0.0f32; n_embd];
+    rms_norm_grouped_ref(&tok_embd, w.nextn_enorm, n_embd, 1, eps, &mut e_norm)?;
+    let mut h_norm = vec![0.0f32; hc_dim];
+    rms_norm_grouped_ref(h_res_hc, w.nextn_hnorm, hc_dim, 1, eps, &mut h_norm)?;
+
+    // 2. eh_proj: concat [e_norm, h_norm[s]] (4096) -> Q4_K [4096, 2048] per stream
+    let mut res_hc = vec![0.0f32; hc_dim];
+    let mut eh_in = vec![0.0f32; n_embd * 2];
+    eh_in[..n_embd].copy_from_slice(&e_norm);
+    for s in 0..hc_mult {
+        eh_in[n_embd..].copy_from_slice(&h_norm[s * n_embd..(s + 1) * n_embd]);
+        let y = matvec_q4_k_ref(w.nextn_eh_proj_q4k, &eh_in, n_embd * 2, n_embd)?;
+        res_hc[s * n_embd..(s + 1) * n_embd].copy_from_slice(&y);
+    }
+
+    // 3. hc_attn_mix (Q4_K)
+    let (_xn_a, attn_in, attn_inj) = hc_mix_q4_k_ref(
+        &res_hc,
+        w.hc_attn_norm,
+        w.hc_attn_down_inject_q4k,
+        w.hc_attn_up_q4k,
+        n_embd,
+        hc_mult,
+        hc_lr,
+        true,
+        eps,
+    )?;
+
+    // 4. QSA full attention (Q4_K projections + BF16 indexer)
+    let hd = cache.head_dim;
+    let n_kv_h = cache.n_head_kv;
+    let idx_dim = cache.idx_dim;
+    let kpool = cache.kpool;
+    let q_full = matvec_q4_k_ref(w.attn_q_q4k, &attn_in, n_embd, n_head * hd * 2)?;
+    let k_raw = matvec_q4_k_ref(w.attn_k_q4k, &attn_in, n_embd, n_kv_h * hd)?;
+    let v_raw = matvec_q4_k_ref(w.attn_v_q4k, &attn_in, n_embd, n_kv_h * hd)?;
+
+    let mut idx_q = vec![0.0f32; n_idx_head * idx_dim];
+    let mut idx_k_cur = vec![0.0f32; idx_dim];
+    matvec_bf16_ref(
+        w.idx_q_bf16,
+        &attn_in,
+        n_embd,
+        n_idx_head * idx_dim,
+        &mut idx_q,
+    )?;
+    matvec_bf16_ref(w.idx_k_bf16, &attn_in, n_embd, idx_dim, &mut idx_k_cur)?;
+
+    let ring_slot = seq_pos % kpool;
+    cache.idx_k_ring[ring_slot * idx_dim..(ring_slot + 1) * idx_dim].copy_from_slice(&idx_k_cur);
+    if (seq_pos + 1).is_multiple_of(kpool) {
+        let pool_id = seq_pos / kpool;
+        let mut mean_k = vec![0.0f32; idx_dim];
+        let inv_k = 1.0 / (kpool as f32);
+        for s in 0..kpool {
+            for (j, mk) in mean_k.iter_mut().enumerate().take(idx_dim) {
+                *mk += cache.idx_k_ring[s * idx_dim + j] * inv_k;
+            }
+        }
+        let mut normed = vec![0.0f32; idx_dim];
+        rms_norm_grouped_ref(&mean_k, w.idx_k_norm, idx_dim, 1, eps, &mut normed)?;
+        let off = (kpool - 1) as i32;
+        imrope_inplace(
+            &mut normed,
+            n_rot,
+            [pos[0] - off, pos[1] - off, pos[2] - off, pos[3] - off],
+            rope_sections,
+            rope_freq_base,
+        );
+        for (j, &nv) in normed.iter().enumerate().take(idx_dim) {
+            cache.idx_k_pooled[pool_id * idx_dim + j] = f16_to_f32(f32_to_f16(nv));
+        }
+    }
+
+    let mut q_buf = vec![0.0f32; n_head * hd];
+    let mut gate_buf = vec![0.0f32; n_head * hd];
+    let mut tmp = vec![0.0f32; hd];
+    for h in 0..n_head {
+        let q_src = &q_full[h * hd * 2..h * hd * 2 + hd];
+        let g_src = &q_full[h * hd * 2 + hd..h * hd * 2 + hd * 2];
+        gate_buf[h * hd..(h + 1) * hd].copy_from_slice(g_src);
+        rms_norm_grouped_ref(q_src, w.attn_q_norm, hd, 1, eps, &mut tmp)?;
+        imrope_inplace(&mut tmp, n_rot, pos, rope_sections, rope_freq_base);
+        if kv_mode == QsaKvMode::HadamardQ4_0 && hd == HADAMARD_DIM {
+            HyperHadamard256::forward_rows(&tmp, &mut q_buf[h * hd..(h + 1) * hd])?;
+        } else {
+            q_buf[h * hd..(h + 1) * hd].copy_from_slice(&tmp);
+        }
+    }
+    let mut rot_buf = vec![0.0f32; hd];
+    for kh in 0..n_kv_h {
+        let k_src = &k_raw[kh * hd..(kh + 1) * hd];
+        rms_norm_grouped_ref(k_src, w.attn_k_norm, hd, 1, eps, &mut tmp)?;
+        imrope_inplace(&mut tmp, n_rot, pos, rope_sections, rope_freq_base);
+        let k_dst_off = (kh * cache.max_ctx + seq_pos) * hd;
+        let v_src = &v_raw[kh * hd..(kh + 1) * hd];
+        match kv_mode {
+            QsaKvMode::F16 => {
+                for j in 0..hd {
+                    cache.k[k_dst_off + j] = f16_to_f32(f32_to_f16(tmp[j]));
+                    cache.v[k_dst_off + j] = f16_to_f32(f32_to_f16(v_src[j]));
+                }
+            }
+            QsaKvMode::HadamardQ4_0 => {
+                let mut q4 = [0u8; 144];
+                let mut arr = [0.0f32; HADAMARD_DIM];
+                HyperHadamard256::forward_rows(&tmp, &mut rot_buf)?;
+                arr.copy_from_slice(&rot_buf);
+                q4_0_quantize_256(&arr, &mut q4);
+                q4_0_dequantize_256(&q4, &mut arr);
+                cache.k[k_dst_off..k_dst_off + hd].copy_from_slice(&arr);
+                HyperHadamard256::forward_rows(v_src, &mut rot_buf)?;
+                arr.copy_from_slice(&rot_buf);
+                q4_0_quantize_256(&arr, &mut q4);
+                q4_0_dequantize_256(&q4, &mut arr);
+                cache.v[k_dst_off..k_dst_off + hd].copy_from_slice(&arr);
+            }
+        }
+    }
+
+    let n_kv = seq_pos + 1;
+    let n_pool = n_kv / kpool;
+    let n_top = top_k_budget / kpool;
+    let sel = if n_pool > n_top {
+        let mut q_idx_n = vec![0.0f32; n_idx_head * idx_dim];
+        for h in 0..n_idx_head {
+            let src = &idx_q[h * idx_dim..(h + 1) * idx_dim];
+            let dst = &mut q_idx_n[h * idx_dim..(h + 1) * idx_dim];
+            rms_norm_grouped_ref(src, w.idx_q_norm, idx_dim, 1, eps, dst)?;
+            imrope_inplace(dst, n_rot, pos, rope_sections, rope_freq_base);
+        }
+        let scale_idx = 1.0 / (idx_dim as f32).sqrt();
+        let mut scores = vec![0.0f32; n_pool];
+        for (p, sc) in scores.iter_mut().enumerate() {
+            let kp = &cache.idx_k_pooled[p * idx_dim..(p + 1) * idx_dim];
+            let mut sum = 0.0f32;
+            for h in 0..n_idx_head {
+                let qh = &q_idx_n[h * idx_dim..(h + 1) * idx_dim];
+                let d: f32 = (0..idx_dim).map(|j| qh[j] * kp[j]).sum();
+                sum += d.max(0.0);
+            }
+            *sc = sum * scale_idx;
+        }
+        qsa_build_sel_indices_ref(&scores, seq_pos, kpool, top_k_budget)
+    } else {
+        qsa_build_sel_indices_ref(&[], seq_pos, kpool, top_k_budget)
+    };
+
+    let kq_scale = 1.0 / (hd as f32).sqrt();
+    let group = n_head / n_kv_h;
+    let mut attn_gated = vec![0.0f32; n_head * hd];
+    let mut head_out = vec![0.0f32; hd];
+    for h in 0..n_head {
+        let kh = h / group;
+        let qh = &q_buf[h * hd..(h + 1) * hd];
+        let mut max_s = f32::NEG_INFINITY;
+        let mut sum_e = 0.0f32;
+        head_out.fill(0.0);
+        for &idx in &sel {
+            if idx < 0 {
+                continue;
+            }
+            let c = idx as usize;
+            let base = (kh * cache.max_ctx + c) * hd;
+            let kc = &cache.k[base..base + hd];
+            let vc = &cache.v[base..base + hd];
+            let s: f32 = (0..hd).map(|j| qh[j] * kc[j]).sum::<f32>() * kq_scale;
+            if s > max_s {
+                let rescale = (max_s - s).exp();
+                sum_e *= rescale;
+                for o in &mut head_out {
+                    *o *= rescale;
+                }
+                max_s = s;
+            }
+            let p = (s - max_s).exp();
+            sum_e += p;
+            for j in 0..hd {
+                head_out[j] += p * vc[j];
+            }
+        }
+        let inv_l = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+        for o in &mut head_out {
+            *o *= inv_l;
+        }
+        let g = &gate_buf[h * hd..(h + 1) * hd];
+        if kv_mode == QsaKvMode::HadamardQ4_0 && hd == HADAMARD_DIM {
+            HyperHadamard256::inverse_gated_rows(
+                &head_out,
+                g,
+                &mut attn_gated[h * hd..(h + 1) * hd],
+            )?;
+        } else {
+            for j in 0..hd {
+                attn_gated[h * hd + j] = head_out[j] * sigmoid(g[j]);
+            }
+        }
+    }
+    let attn_out = matvec_q4_k_ref(w.attn_out_q4k, &attn_gated, n_head * hd, n_embd)?;
+    for (s, &inj) in attn_inj.iter().enumerate().take(hc_mult) {
+        let base = s * n_embd;
+        for j in 0..n_embd {
+            res_hc[base + j] += inj * attn_out[j];
+        }
+    }
+
+    // 5. hc_ffn_mix (Q4_K)
+    let (_xn_f, ffn_in, ffn_inj) = hc_mix_q4_k_ref(
+        &res_hc,
+        w.hc_ffn_norm,
+        w.hc_ffn_down_inject_q4k,
+        w.hc_ffn_up_q4k,
+        n_embd,
+        hc_mult,
+        hc_lr,
+        true,
+        eps,
+    )?;
+
+    // 6. Router + shared expert (Q4_K) + top-K sparse MoE experts (Q4_K)
+    let mut router_logits = vec![0.0f32; n_expert];
+    for (e, rl) in router_logits.iter_mut().enumerate() {
+        let row = &w.ffn_gate_inp[e * n_embd..(e + 1) * n_embd];
+        *rl = row.iter().zip(ffn_in.iter()).map(|(a, b)| a * b).sum();
+    }
+    let (exp_ids, exp_w) = crate::iq::moe_route_top8_ref(&router_logits, top_k_exp)?;
+    let shexp_g = sigmoid(
+        w.ffn_gate_inp_shexp
+            .iter()
+            .zip(ffn_in.iter())
+            .map(|(a, b)| a * b)
+            .sum::<f32>(),
+    );
+    let sg_out = matvec_q4_k_ref(w.ffn_gate_shexp_q4k, &ffn_in, n_embd, n_ff_exp)?;
+    let su_out = matvec_q4_k_ref(w.ffn_up_shexp_q4k, &ffn_in, n_embd, n_ff_exp)?;
+    let s_mid: Vec<f32> = sg_out
+        .iter()
+        .zip(su_out.iter())
+        .map(|(&g, &u)| silu(g) * u)
+        .collect();
+    let s_down = matvec_q4_k_ref(w.ffn_down_shexp_q4k, &s_mid, n_ff_exp, n_embd)?;
+    let mut blk_out: Vec<f32> = s_down.iter().map(|&v| v * shexp_g).collect();
+
+    let gu_exp_bytes = (n_embd / 256) * 144 * n_ff_exp;
+    let dn_exp_bytes = (n_ff_exp / 256) * 144 * n_embd;
+    for (&eid, &ew) in exp_ids.iter().zip(exp_w.iter()) {
+        let e = eid;
+        let eg = matvec_q4_k_ref(
+            &w.ffn_gate_exps_q4k[e * gu_exp_bytes..(e + 1) * gu_exp_bytes],
+            &ffn_in,
+            n_embd,
+            n_ff_exp,
+        )?;
+        let eu = matvec_q4_k_ref(
+            &w.ffn_up_exps_q4k[e * gu_exp_bytes..(e + 1) * gu_exp_bytes],
+            &ffn_in,
+            n_embd,
+            n_ff_exp,
+        )?;
+        let mid: Vec<f32> = eg
+            .iter()
+            .zip(eu.iter())
+            .map(|(&g, &u)| silu(g) * u)
+            .collect();
+        let ed = matvec_q4_k_ref(
+            &w.ffn_down_exps_q4k[e * dn_exp_bytes..(e + 1) * dn_exp_bytes],
+            &mid,
+            n_ff_exp,
+            n_embd,
+        )?;
+        for j in 0..n_embd {
+            blk_out[j] += ew * ed[j];
+        }
+    }
+
+    for (s, &inj) in ffn_inj.iter().enumerate().take(hc_mult) {
+        let base = s * n_embd;
+        for j in 0..n_embd {
+            res_hc[base + j] += inj * blk_out[j];
+        }
+    }
+    let h_nextn = res_hc;
+
+    // 7. hc_head_mix (Q4_K, no inject) -> shared Q5_K lm_head
+    let (_xn_h, cur, _) = hc_mix_q4_k_ref(
+        &h_nextn,
+        w.hc_head_norm,
+        w.hc_head_down_q4k,
+        w.hc_head_up_q4k,
+        n_embd,
+        hc_mult,
+        hc_lr,
+        false,
+        eps,
+    )?;
+    let logits = if compute_logits {
+        matvec_q5_k_ref(w.output_q5k, &cur, n_embd, n_vocab)?
+    } else {
+        Vec::new()
+    };
+
+    Ok(MtpStepOutput {
+        h_nextn,
+        cur,
+        logits,
+    })
 }
 
 #[cfg(test)]

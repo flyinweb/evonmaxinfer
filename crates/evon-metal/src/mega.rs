@@ -563,6 +563,17 @@ impl<'a> ZeroCopyMmapView<'a> {
     pub fn max_buffer_length(&self) -> u64 {
         self.max_buf_len
     }
+
+    /// Returns a cloned handle to the single backing `Buffer` (when the shard fits in one view).
+    pub fn single_buffer(&self) -> Result<Buffer, MetalError> {
+        if self.views.len() != 1 {
+            return Err(MetalError::Compile(format!(
+                "expected single zero-copy Metal buffer, got {} views",
+                self.views.len()
+            )));
+        }
+        Ok(self.views[0].buffer.clone())
+    }
 }
 
 /// Returns GPU execution duration (`GPUEndTime - GPUStartTime`) in seconds for a completed command buffer.

@@ -8,6 +8,8 @@
 pub mod auth;
 pub mod backend;
 pub mod memory;
+#[cfg(target_os = "macos")]
+pub mod native_backend;
 pub mod protocol;
 pub mod queue;
 pub mod routes;
@@ -19,6 +21,8 @@ pub use auth::{
 };
 pub use backend::{InferenceBackend, MockBackend, SidecarBackend};
 pub use memory::read_process_memory;
+#[cfg(target_os = "macos")]
+pub use native_backend::NativeMetalBackend;
 pub use protocol::{
     ChatCompletionRequest, ChatCompletionResponse, CompletionChoice, CompletionMessage,
     ContentPart, FunctionCall, FunctionDefinition, ImageUrlPart, MessageContent, ToolCall,

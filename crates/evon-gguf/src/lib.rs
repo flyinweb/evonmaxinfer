@@ -3,11 +3,16 @@
 pub mod meta;
 pub mod parser;
 pub mod ple;
+pub mod tokenizer;
 
 pub use meta::Qwen4GgufMeta;
 pub use parser::{GgufFile, GgufMetadataValue, GgufTensorInfo};
 pub use ple::{
     qwen4_ple_ngram_hashes, qwen4_ple_ngram_hashes_multimodal, EngramPleCache, PleCacheStats,
+};
+pub use tokenizer::{
+    pretokenize_qwen4, render_qwen4_chat_prompt, ChatTemplateMessage, ChatTemplateTool,
+    ChatTemplateToolCall, Qwen4SpecialTokens, Qwen4Tokenizer,
 };
 
 /// Errors produced during GGUF parsing or PLE row reads.
