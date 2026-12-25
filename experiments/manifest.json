@@ -56,6 +56,16 @@
     "stage2b_isa_opt_shexp_2d_gbs": 183.3,
     "stage2b_isa_opt_q5_k_lm_head_gbs": 255.1,
     "stage2b_isa_opt_chained_40l_640_parity_rel": 8.33e-6,
+    "stage2b2_sparse_moe_bytes_mb": 239.6,
+    "stage2b2_total_full_moe_bytes_mb": 1652.64,
+    "stage2b2_standalone_40l_moe_80d_ms": 3.759,
+    "stage2b2_standalone_40l_moe_80d_gbs": 63.7,
+    "stage2b2_monolithic_2d_tpg640_ms": 24.138,
+    "stage2b2_5_spill_free_122d_tpg640_ms": 18.739,
+    "stage2b2_5_spill_free_122d_tpg640_gbs": 88.2,
+    "stage2b2_5_spill_free_122d_tpg640_tps": 53.4,
+    "stage2b2_chained_40l_moe_res_rel": 6.74e-5,
+    "stage2b2_chained_40l_moe_logits_rel": 1.04e-5,
     "mtp_decode_tps_80k_t1": 75.75,
     "mtp_decode_tps_80k_t2_turn5": 82.47,
     "mtp_decode_tps_80k_t3_16k_out": 74.83,
@@ -111,6 +121,10 @@
     {
       "path": "experiments/data/wave10_stage2b_agx_isa_opt.json",
       "description": "Wave 10 Stage 2B-1.5 Apple M1 Max AGX GPU ISA disassembly audit and instruction-level persistent mega-kernel optimization (Q5_K rcp 4->0, exact 1.000-wave hc_down SPLIT=10 @ 32x640, unified q1+q2 NR0=4, balanced 128+512 router/shexp, 192.0 GB/s 2d / 185.4 GB/s 1d peak)"
+    },
+    {
+      "path": "experiments/data/wave10_stage2b2_moe_iq.json",
+      "description": "Wave 10 Stage 2B-2/2B-2.5 zero-copy sparse MoE IQ kernels (IQ2_XXS/IQ2_XS/IQ1_S/IQ1_M, 239.60 MB/token) and spill-free 40L persistent-core + sparse MoE + lm_head (1,652.64 MB/token, 122d 1 CB, 18.739 ms / 88.2 GB/s / 53.4 tok/s, real-weight parity max_rel 2.74e-8..6.74e-5)"
     }
   ]
 }
