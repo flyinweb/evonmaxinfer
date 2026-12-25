@@ -208,6 +208,20 @@ pub struct OutputHcArgs {
     pub rms_eps: f32,
 }
 
+/// Argument struct matching `EvonRouterShexpArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RouterShexpArgs {
+    /// Embedding width (`2048`).
+    pub n_embd: u32,
+    /// Total experts (`256`).
+    pub n_expert: u32,
+    /// Shared expert FFN width (`512`).
+    pub n_ff_shexp: u32,
+    /// Active top-K experts (`8`).
+    pub top_k: u32,
+}
+
 /// Byte offsets in shard 1 for one QSA full-attention layer.
 #[derive(Clone, Copy, Debug)]
 pub struct QsaLayerOffsets {
@@ -300,6 +314,10 @@ pub struct QsaPlePipelines {
     pub output_hc_down: ComputePipelineState,
     /// Final `output_hc_up` (`Q8_0 [256, 8192]`) + sigmoid gate + stream mean.
     pub output_hc_up_mix: ComputePipelineState,
+    /// L1-cached non-persistent F32 router + shexp_gate + Q8_0 shexp gate/up/SiLU.
+    pub ffn_router_shexp: ComputePipelineState,
+    /// L1-cached non-persistent Q8_0 shexp down scaled by sigmoid gate.
+    pub ffn_shexp_down: ComputePipelineState,
 }
 
 #[cfg(target_os = "macos")]
@@ -326,6 +344,8 @@ impl QsaPlePipelines {
             output_hc_norm: make("kernel_evon_output_hc_norm")?,
             output_hc_down: make("kernel_evon_output_hc_down")?,
             output_hc_up_mix: make("kernel_evon_output_hc_up_mix")?,
+            ffn_router_shexp: make("kernel_evon_ffn_router_shexp")?,
+            ffn_shexp_down: make("kernel_evon_ffn_shexp_down")?,
         })
     }
 
@@ -373,7 +393,7 @@ impl QsaPlePipelines {
         enc.set_buffer(3, Some(ple_emb.0), ple_emb.1);
         enc.set_buffer(4, Some(key_out.0), key_out.1);
         enc.set_buffer(5, Some(val_out.0), val_out.1);
-        enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(256, 1, 1));
+        enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
     }
 
     /// Encodes PLE gating, dilated causal conv1d, state update, and optional next `hc_attn_norm`.
@@ -448,7 +468,7 @@ impl QsaPlePipelines {
         enc.set_buffer(9, Some(v_out.0), v_out.1);
         enc.set_buffer(10, Some(idx_q_out.0), idx_q_out.1);
         enc.set_buffer(11, Some(idx_k_ring.0), idx_k_ring.1);
-        enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(256, 1, 1));
+        enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
     }
 
     /// Encodes QSA norm, IMRoPE, optional Hadamard-256, KV cache store, and k-pool update.
@@ -520,13 +540,14 @@ impl QsaPlePipelines {
         enc.dispatch_thread_groups(MTLSize::new(n_tgs, 1, 1), MTLSize::new(256, 1, 1));
     }
 
-    /// Encodes deterministic exact top-K `SelectionVector` builder.
+    /// Encodes 32-TG parallel deterministic exact top-K `SelectionVector` builder.
     pub fn encode_qsa_selvec(
         &self,
         enc: &ComputeCommandEncoderRef,
         args: &QsaSelArgs,
         scores: (&BufferRef, u64),
         out_sel: (&BufferRef, u64),
+        sel_state: (&BufferRef, u64),
     ) {
         enc.set_compute_pipeline_state(&self.qsa_selvec_top512);
         enc.set_bytes(
@@ -536,7 +557,64 @@ impl QsaPlePipelines {
         );
         enc.set_buffer(1, Some(scores.0), scores.1);
         enc.set_buffer(2, Some(out_sel.0), out_sel.1);
-        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+        enc.set_buffer(3, Some(sel_state.0), sel_state.1);
+        enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(256, 1, 1));
+    }
+
+    /// Encodes L1-cached non-persistent F32 router + shexp_gate + Q8_0 shexp gate/up/SiLU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_ffn_router_shexp(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &RouterShexpArgs,
+        w_router: (&BufferRef, u64),
+        w_shexp_gate: (&BufferRef, u64),
+        wg_shexp: (&BufferRef, u64),
+        wu_shexp: (&BufferRef, u64),
+        x_mixed: (&BufferRef, u64),
+        router_logits: (&BufferRef, u64),
+        shexp_gate_out: (&BufferRef, u64),
+        shexp_mid_out: (&BufferRef, u64),
+    ) {
+        enc.set_compute_pipeline_state(&self.ffn_router_shexp);
+        enc.set_bytes(
+            0,
+            mem::size_of::<RouterShexpArgs>() as u64,
+            (args as *const RouterShexpArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_router.0), w_router.1);
+        enc.set_buffer(2, Some(w_shexp_gate.0), w_shexp_gate.1);
+        enc.set_buffer(3, Some(wg_shexp.0), wg_shexp.1);
+        enc.set_buffer(4, Some(wu_shexp.0), wu_shexp.1);
+        enc.set_buffer(5, Some(x_mixed.0), x_mixed.1);
+        enc.set_buffer(6, Some(router_logits.0), router_logits.1);
+        enc.set_buffer(7, Some(shexp_gate_out.0), shexp_gate_out.1);
+        enc.set_buffer(8, Some(shexp_mid_out.0), shexp_mid_out.1);
+        enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(256, 1, 1));
+    }
+
+    /// Encodes L1-cached non-persistent Q8_0 shexp down scaled by sigmoid gate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_ffn_shexp_down(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &RouterShexpArgs,
+        wd_shexp: (&BufferRef, u64),
+        shexp_mid: (&BufferRef, u64),
+        shexp_gate: (&BufferRef, u64),
+        blk_out: (&BufferRef, u64),
+    ) {
+        enc.set_compute_pipeline_state(&self.ffn_shexp_down);
+        enc.set_bytes(
+            0,
+            mem::size_of::<RouterShexpArgs>() as u64,
+            (args as *const RouterShexpArgs).cast(),
+        );
+        enc.set_buffer(1, Some(wd_shexp.0), wd_shexp.1);
+        enc.set_buffer(2, Some(shexp_mid.0), shexp_mid.1);
+        enc.set_buffer(3, Some(shexp_gate.0), shexp_gate.1);
+        enc.set_buffer(4, Some(blk_out.0), blk_out.1);
+        enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(256, 1, 1));
     }
 
     /// Encodes split-KV Flash-Decoding GQA attention (plus optional reduction dispatch).
@@ -613,7 +691,7 @@ impl QsaPlePipelines {
         enc.set_buffer(1, Some(w_out.0), w_out.1);
         enc.set_buffer(2, Some(x_in.0), x_in.1);
         enc.set_buffer(3, Some(blk_out.0), blk_out.1);
-        enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(256, 1, 1));
+        enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
     }
 
     /// Encodes final `output_hc` collapse (`norm -> Q8_0 down -> Q8_0 up_mix -> OFF_MIXED`).
@@ -659,7 +737,7 @@ impl QsaPlePipelines {
         );
         enc.set_buffer(1, Some(w_up.0), w_up.1);
         enc.set_buffer(2, Some(scratch.0), scratch.1);
-        enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(256, 1, 1));
+        enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
     }
 }
 
@@ -700,6 +778,8 @@ pub struct Qwen4MetalState {
     pub idx_scores: Buffer,
     /// QSA `SelectionVector` output buffer (`n_sel_padded` i32s).
     pub sel_idxs: Buffer,
+    /// Multi-TG `selvec_top512` barrier & histogram state (`256` u32s).
+    pub sel_state: Buffer,
     /// Output logits buffer (`248_320` floats).
     pub logits: Buffer,
     /// Maximum context length allocated.
@@ -762,9 +842,10 @@ impl Qwen4MetalState {
             kv_v: zero_buf(kv_layer_bytes * (n_qsa as u64)),
             idx_k_ring: zero_buf((n_qsa * 4 * 128 * 4) as u64),
             idx_k_pooled: zero_buf((n_qsa * n_pools_max * 128 * 2) as u64),
-            qsa_tmp: zero_buf(40_960 * 4),
+            qsa_tmp: zero_buf(65_536 * 4),
             idx_scores: zero_buf((n_pools_max * 4) as u64),
             sel_idxs: zero_buf(2080 * 4),
+            sel_state: zero_buf(256 * 4),
             logits: zero_buf((n_vocab * 4) as u64),
             max_ctx,
             n_qsa,
@@ -786,6 +867,7 @@ impl Qwen4MetalState {
         clear(&self.ple_conv_state);
         clear(&self.idx_k_ring);
         clear(&self.idx_k_pooled);
+        clear(&self.sel_state);
         self.conv_flip = false;
     }
 
@@ -864,7 +946,7 @@ impl Qwen4MetalState {
         let o_iq = (8192 + 1536 + 8192) * 4;
         let o_attn_gated = (8192 + 1536 + 8192 + 512) * 4;
         let o_part_o = (8192 + 1536 + 8192 + 512 + 4096) * 4;
-        let o_part_ml = (8192 + 1536 + 8192 + 512 + 4096 + 16_384) * 4;
+        let o_part_ml = (8192 + 1536 + 8192 + 512 + 4096 + 32_768) * 4;
 
         // 0. IQ4_NL token embedding + 4-stream HC init + fused blk.0.hc_attn_norm
         let emb_args = TokEmbdArgs {
@@ -882,7 +964,6 @@ impl Qwen4MetalState {
             (weights, layer_descs[0].hc_attn_norm_off),
             (scratch, 0),
         );
-        enc.memory_barrier_with_resources(&[scratch]);
 
         let kv_layer_bytes = 2u64 * (self.max_ctx as u64) * self.kv_elem_bytes;
         let ring_layer_bytes = (4 * 128 * 4) as u64;
@@ -894,7 +975,13 @@ impl Qwen4MetalState {
         let tail_len = n_kv - n_pool * kpool;
         let n_sel_raw = n_top_pool.min(n_pool) * kpool + tail_len;
         let n_sel_padded = n_sel_raw.div_ceil(32) * 32;
-        let n_splits = if n_sel_padded > 128 { 4u32 } else { 1u32 };
+        let n_splits = if n_sel_padded > 1024 {
+            8u32
+        } else if n_sel_padded > 128 {
+            4u32
+        } else {
+            1u32
+        };
 
         for (il, desc) in layer_descs.iter().enumerate() {
             let is_ple = ple.is_some_and(|p| p.layer_idx == il);
@@ -922,7 +1009,6 @@ impl Qwen4MetalState {
                     (&self.bar_state, 0),
                     pre_moe_tpg,
                 );
-                enc.memory_barrier_with_resources(&[scratch]);
 
                 let p = ple.unwrap();
                 qsa_ple.encode_ple_proj(
@@ -939,7 +1025,6 @@ impl Qwen4MetalState {
                     (&self.ple_key_buf, 0),
                     (&self.ple_val_buf, 0),
                 );
-                enc.memory_barrier_with_resources(&[&self.ple_key_buf, &self.ple_val_buf]);
                 qsa_ple.encode_ple_gate_conv(
                     enc,
                     &PleGateConvArgs {
@@ -962,7 +1047,6 @@ impl Qwen4MetalState {
                     (&self.ple_conv_state, 0),
                     (scratch, 0),
                 );
-                enc.memory_barrier_with_resources(&[scratch, &self.ple_conv_state]);
             }
 
             if desc.is_recr != 0 {
@@ -989,7 +1073,6 @@ impl Qwen4MetalState {
                     (&self.bar_state, 0),
                     pre_moe_tpg,
                 );
-                enc.memory_barrier_with_resources(&[scratch]);
             } else {
                 // QSA full-attention layer:
                 // (a) HC attn pre-mix -> OFF_MIXED
@@ -1015,7 +1098,6 @@ impl Qwen4MetalState {
                     (&self.bar_state, 0),
                     pre_moe_tpg,
                 );
-                enc.memory_barrier_with_resources(&[scratch]);
 
                 // (b) QSA Q/gate/K/V + indexer q/k projections
                 let q = qsa_layers
@@ -1047,7 +1129,6 @@ impl Qwen4MetalState {
                     (qt, o_iq_raw),
                     (&self.idx_k_ring, qs * ring_layer_bytes),
                 );
-                enc.memory_barrier_with_resources(&[qt, &self.idx_k_ring]);
 
                 // (c) Norm + IMRoPE + optional Hadamard-256 + KV write + k-pool update
                 qsa_ple.encode_qsa_prep(
@@ -1084,12 +1165,6 @@ impl Qwen4MetalState {
                     (&self.kv_v, qs * kv_layer_bytes),
                     (&self.idx_k_pooled, qs * pooled_layer_bytes),
                 );
-                enc.memory_barrier_with_resources(&[
-                    qt,
-                    &self.kv_k,
-                    &self.kv_v,
-                    &self.idx_k_pooled,
-                ]);
 
                 // (d) Indexer pool scoring (only when context exceeds top_k budget) + SelectionVector
                 if n_pool > n_top_pool {
@@ -1105,7 +1180,6 @@ impl Qwen4MetalState {
                         (&self.idx_k_pooled, qs * pooled_layer_bytes),
                         (&self.idx_scores, 0),
                     );
-                    enc.memory_barrier_with_resources(&[&self.idx_scores]);
                 }
                 qsa_ple.encode_qsa_selvec(
                     enc,
@@ -1117,8 +1191,8 @@ impl Qwen4MetalState {
                     },
                     (&self.idx_scores, 0),
                     (&self.sel_idxs, 0),
+                    (&self.sel_state, 0),
                 );
-                enc.memory_barrier_with_resources(&[&self.sel_idxs]);
 
                 // (e) Split-KV Flash-Decoding GQA + output projection -> OFF_BLK_OUT
                 qsa_ple.encode_qsa_gqa(
@@ -1142,7 +1216,6 @@ impl Qwen4MetalState {
                     (qt, o_part_ml),
                     (qt, o_attn_gated),
                 );
-                enc.memory_barrier_with_resources(&[qt]);
 
                 qsa_ple.encode_qsa_out_proj(
                     enc,
@@ -1151,7 +1224,6 @@ impl Qwen4MetalState {
                     (qt, o_attn_gated),
                     (scratch, off_blk_out),
                 );
-                enc.memory_barrier_with_resources(&[scratch]);
 
                 // (f) Attn HC_POST + hc_ffn_norm + FFN HC + router + shexp
                 let post = PersistentLayerStepArgs {
@@ -1176,7 +1248,6 @@ impl Qwen4MetalState {
                     (&self.bar_state, 0),
                     pre_moe_tpg,
                 );
-                enc.memory_barrier_with_resources(&[scratch]);
             }
 
             // Shared sparse MoE FFN (identical across all 40 layers)
@@ -1197,7 +1268,6 @@ impl Qwen4MetalState {
                 32,
                 512,
             );
-            enc.memory_barrier_with_resources(&[scratch]);
 
             moe.encode_down_merge(
                 enc,
@@ -1219,7 +1289,6 @@ impl Qwen4MetalState {
                 64,
                 256,
             );
-            enc.memory_barrier_with_resources(&[scratch]);
         }
 
         // Final layer FFN HC_POST
@@ -1245,7 +1314,6 @@ impl Qwen4MetalState {
             (&self.bar_state, 0),
             pre_moe_tpg,
         );
-        enc.memory_barrier_with_resources(&[scratch]);
 
         // Final output_hc collapse (Q8_0 down/up) -> OFF_MIXED -> lm_head (Q5_K)
         qsa_ple.encode_output_hc(
@@ -1261,7 +1329,521 @@ impl Qwen4MetalState {
             (weights, head.output_hc_up_off),
             (scratch, 0),
         );
-        enc.memory_barrier_with_resources(&[scratch]);
+
+        mega.encode_mv_q5_k(
+            enc,
+            (weights, head.output_weight_off),
+            (scratch, off_mixed),
+            (&self.logits, 0),
+            2048,
+            248_320,
+            true,
+        );
+        self.conv_flip = !self.conv_flip;
+    }
+
+    /// Encodes a complete 40-layer Qwen4-35B-A3B decode forward pass using the
+    /// L1-cached non-persistent `MegaPipelines` dense core (no `coherent(device)`,
+    /// no device grid barriers, no redundant serial `memory_barrier_with_resources`),
+    /// template-specialized sparse MoE IQ kernels, deduplicated QSA QKV, vectorized
+    /// `Q4_0` Flash-Decoding GQA, and 32-TG parallel exact top-512 `SelectionVector`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_full_40l_forward_fast(
+        &mut self,
+        ctx: &EvonMetalContext,
+        enc: &ComputeCommandEncoderRef,
+        weights: &BufferRef,
+        layer_descs: &[PersistentMoeLayerDesc],
+        qsa_layers: &[QsaLayerOffsets],
+        ple: Option<&PleLayerOffsets>,
+        head: &ModelHeadOffsets,
+        token_id: u32,
+        seq_pos: u32,
+        pos_4d: [i32; 4],
+        rope_sections: [i32; 4],
+        rope_freq_base: f32,
+        top_k_budget: u32,
+        kpool: u32,
+        n_expert: u32,
+        top_k_exp: u32,
+        rms_eps: f32,
+    ) {
+        let qsa_ple = ctx.qsa_ple();
+        let moe = ctx.moe();
+        let mega = ctx.mega();
+        let (conv_in, conv_out) = if !self.conv_flip {
+            (&self.conv_a, &self.conv_b)
+        } else {
+            (&self.conv_b, &self.conv_a)
+        };
+        let scratch = &self.scratch;
+        let off_res_hc = (moe_scratch_layout::OFF_RES_HC * 4) as u64;
+        let off_xn = (moe_scratch_layout::OFF_XN * 4) as u64;
+        let off_lo = (moe_scratch_layout::OFF_LO * 4) as u64;
+        let off_inj = (moe_scratch_layout::OFF_INJ * 4) as u64;
+        let off_mixed = (moe_scratch_layout::OFF_MIXED * 4) as u64;
+        let off_qkvz = (moe_scratch_layout::OFF_QKVZ * 4) as u64;
+        let off_ba = (moe_scratch_layout::OFF_BA * 4) as u64;
+        let off_gdn_out = (moe_scratch_layout::OFF_GDN_OUT * 4) as u64;
+        let off_blk_out = (moe_scratch_layout::OFF_BLK_OUT * 4) as u64;
+        let off_shexp_mid = (moe_scratch_layout::OFF_SHEXP_MID * 4) as u64;
+        let off_router_logit = (moe_scratch_layout::OFF_ROUTER_LOGIT * 4) as u64;
+        let off_shexp_gate = (moe_scratch_layout::OFF_SHEXP_GATE * 4) as u64;
+        let off_moe_mid = (moe_scratch_layout::OFF_MOE_MID * 4) as u64;
+        let off_exp_ids = (moe_scratch_layout::OFF_MOE_EXP_IDS * 4) as u64;
+        let off_exp_w = (moe_scratch_layout::OFF_MOE_EXP_W * 4) as u64;
+
+        let qt = &self.qsa_tmp;
+        let o_qfull = 0u64;
+        let o_k = 8192u64 * 4;
+        let o_v = (8192 + 512) * 4;
+        let o_iq_raw = (8192 + 1024) * 4;
+        let o_q = (8192 + 1536) * 4;
+        let o_gate = (8192 + 1536 + 4096) * 4;
+        let o_iq = (8192 + 1536 + 8192) * 4;
+        let o_attn_gated = (8192 + 1536 + 8192 + 512) * 4;
+        let o_part_o = (8192 + 1536 + 8192 + 512 + 4096) * 4;
+        let o_part_ml = (8192 + 1536 + 8192 + 512 + 4096 + 32_768) * 4;
+
+        // 0. IQ4_NL token embedding + 4-stream HC init + fused blk.0.hc_attn_norm
+        qsa_ple.encode_token_embd(
+            enc,
+            &TokEmbdArgs {
+                token_id,
+                n_embd: 2048,
+                hc_mult: 4,
+                fuse_hc_norm: 1,
+                rms_eps,
+                _pad: 0,
+            },
+            (weights, head.token_embd_off),
+            (weights, layer_descs[0].hc_attn_norm_off),
+            (scratch, 0),
+        );
+
+        let kv_layer_bytes = 2u64 * (self.max_ctx as u64) * self.kv_elem_bytes;
+        let ring_layer_bytes = (4 * 128 * 4) as u64;
+        let pooled_layer_bytes = ((self.max_ctx / 4).max(1) * 128 * 2) as u64;
+        let n_kv = seq_pos + 1;
+        let n_pool = n_kv / kpool;
+        let n_top_pool = top_k_budget / kpool;
+        let tail_len = n_kv - n_pool * kpool;
+        let n_sel_raw = n_top_pool.min(n_pool) * kpool + tail_len;
+        let n_sel_padded = n_sel_raw.div_ceil(32) * 32;
+        let n_splits = if n_sel_padded > 1024 {
+            8u32
+        } else if n_sel_padded > 128 {
+            4u32
+        } else {
+            1u32
+        };
+
+        for (il, desc) in layer_descs.iter().enumerate() {
+            let is_ple = ple.is_some_and(|p| p.layer_idx == il);
+            if il > 0 {
+                // Fuse previous layer's FFN HC_POST + current layer's hc_attn_norm.
+                // On PLE layer (blk.1), PLE modifies OFF_RES_HC before hc_attn_norm.
+                if is_ple {
+                    mega.encode_mega_hc_post_norm(
+                        enc,
+                        (scratch, off_res_hc),
+                        (scratch, off_blk_out),
+                        (scratch, off_inj),
+                        (weights, desc.hc_attn_norm_off),
+                        (scratch, off_xn),
+                        2048,
+                        4,
+                        rms_eps,
+                    );
+                    let p = ple.unwrap();
+                    qsa_ple.encode_ple_proj(
+                        enc,
+                        &PleProjArgs {
+                            n_embd: 2048,
+                            hc_mult: 4,
+                            _pad0: 0,
+                            _pad1: 0,
+                        },
+                        (weights, p.key_off),
+                        (weights, p.value_off),
+                        (&self.ple_emb_buf, 0),
+                        (&self.ple_key_buf, 0),
+                        (&self.ple_val_buf, 0),
+                    );
+                    qsa_ple.encode_ple_gate_conv(
+                        enc,
+                        &PleGateConvArgs {
+                            n_embd: 2048,
+                            hc_mult: 4,
+                            conv_kernel: 4,
+                            ngram_size: 3,
+                            fuse_hc_norm: 1,
+                            rms_eps,
+                            _pad0: 0,
+                            _pad1: 0,
+                        },
+                        (&self.ple_key_buf, 0),
+                        (&self.ple_val_buf, 0),
+                        (weights, p.norm_key_off),
+                        (weights, p.norm_query_off),
+                        (weights, p.norm_conv_off),
+                        (weights, p.conv1d_off),
+                        (weights, desc.hc_attn_norm_off),
+                        (&self.ple_conv_state, 0),
+                        (scratch, 0),
+                    );
+                } else {
+                    mega.encode_mega_hc_post_norm(
+                        enc,
+                        (scratch, off_res_hc),
+                        (scratch, off_blk_out),
+                        (scratch, off_inj),
+                        (weights, desc.hc_attn_norm_off),
+                        (scratch, off_xn),
+                        2048,
+                        4,
+                        rms_eps,
+                    );
+                }
+            }
+
+            // Attn HC down -> up_mix (L1-cached MegaPipelines!)
+            mega.encode_mega_hc_down_q8_0(
+                enc,
+                (weights, desc.hc_attn_down_off),
+                (scratch, off_xn),
+                (scratch, off_lo),
+                (scratch, off_inj),
+                8192,
+                256,
+                4,
+            );
+            mega.encode_mega_hc_up_mix_q4_k(
+                enc,
+                (weights, desc.hc_attn_up_off),
+                (scratch, off_lo),
+                (scratch, off_xn),
+                (scratch, off_mixed),
+                256,
+                2048,
+                4,
+            );
+
+            if desc.is_recr != 0 {
+                let cv_off = u64::from(desc.gdn_slot) * 3 * 8192 * 4;
+                let st_off = u64::from(desc.gdn_slot) * 32 * 16_384 * 4;
+                mega.encode_mv_q4_k(
+                    enc,
+                    (weights, desc.attn_qkv_gate_off),
+                    (scratch, off_mixed),
+                    (scratch, off_qkvz),
+                    2048,
+                    12_288,
+                    false,
+                );
+                mega.encode_mv_q8_0(
+                    enc,
+                    (weights, desc.ssm_beta_alpha_off),
+                    (scratch, off_mixed),
+                    (scratch, off_ba),
+                    2048,
+                    64,
+                    true,
+                );
+                mega.encode_mega_gdn_step(
+                    enc,
+                    (scratch, off_qkvz),
+                    (scratch, off_ba),
+                    (conv_in, cv_off),
+                    (conv_out, cv_off),
+                    (weights, desc.ssm_conv1d_off),
+                    (weights, desc.ssm_dt_off),
+                    (weights, desc.ssm_a_off),
+                    (weights, desc.ssm_norm_off),
+                    (&self.ssm_state, st_off),
+                    (scratch, off_gdn_out),
+                    16,
+                    32,
+                    128,
+                    rms_eps,
+                );
+                mega.encode_mv_q4_k(
+                    enc,
+                    (weights, desc.ssm_out_off),
+                    (scratch, off_gdn_out),
+                    (scratch, off_blk_out),
+                    4096,
+                    2048,
+                    false,
+                );
+            } else {
+                let q = qsa_layers
+                    .iter()
+                    .find(|x| x.layer_idx == il)
+                    .expect("missing QSA layer offsets");
+                let qs = q.qsa_slot as u64;
+                qsa_ple.encode_qsa_qkv_idx_proj(
+                    enc,
+                    &QsaProjArgs {
+                        n_embd: 2048,
+                        q_full_dim: 8192,
+                        kv_dim: 512,
+                        idx_q_dim: 512,
+                        idx_k_dim: 128,
+                        ring_slot: seq_pos % kpool,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (weights, q.attn_q_off),
+                    (weights, q.attn_k_off),
+                    (weights, q.attn_v_off),
+                    (weights, q.idx_q_off),
+                    (weights, q.idx_k_off),
+                    (scratch, off_mixed),
+                    (qt, o_qfull),
+                    (qt, o_k),
+                    (qt, o_v),
+                    (qt, o_iq_raw),
+                    (&self.idx_k_ring, qs * ring_layer_bytes),
+                );
+                qsa_ple.encode_qsa_prep(
+                    enc,
+                    &QsaPrepArgs {
+                        seq_pos,
+                        max_ctx: self.max_ctx as u32,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        n_idx_head: 4,
+                        idx_dim: 128,
+                        kpool,
+                        n_rot: 64,
+                        kv_mode: self.kv_mode as u32,
+                        rope_freq_base,
+                        rms_eps,
+                        pos: pos_4d,
+                        sections: rope_sections,
+                    },
+                    (qt, o_qfull),
+                    (qt, o_k),
+                    (qt, o_v),
+                    (qt, o_iq_raw),
+                    (&self.idx_k_ring, qs * ring_layer_bytes),
+                    (weights, q.q_norm_off),
+                    (weights, q.k_norm_off),
+                    (weights, q.idx_q_norm_off),
+                    (weights, q.idx_k_norm_off),
+                    (qt, o_q),
+                    (qt, o_gate),
+                    (qt, o_iq),
+                    (&self.kv_k, qs * kv_layer_bytes),
+                    (&self.kv_v, qs * kv_layer_bytes),
+                    (&self.idx_k_pooled, qs * pooled_layer_bytes),
+                );
+                if n_pool > n_top_pool {
+                    qsa_ple.encode_qsa_idx_score(
+                        enc,
+                        &QsaIdxScoreArgs {
+                            n_pool,
+                            n_idx_head: 4,
+                            idx_dim: 128,
+                            scale: 1.0 / 128.0f32.sqrt(),
+                        },
+                        (qt, o_iq),
+                        (&self.idx_k_pooled, qs * pooled_layer_bytes),
+                        (&self.idx_scores, 0),
+                    );
+                }
+                qsa_ple.encode_qsa_selvec(
+                    enc,
+                    &QsaSelArgs {
+                        seq_pos,
+                        kpool,
+                        n_top_pool,
+                        n_sel_padded,
+                    },
+                    (&self.idx_scores, 0),
+                    (&self.sel_idxs, 0),
+                    (&self.sel_state, 0),
+                );
+                qsa_ple.encode_qsa_gqa(
+                    enc,
+                    &QsaAttnArgs {
+                        max_ctx: self.max_ctx as u32,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        n_sel_padded,
+                        n_splits,
+                        kv_mode: self.kv_mode as u32,
+                        kq_scale: 1.0 / 16.0,
+                    },
+                    (qt, o_q),
+                    (qt, o_gate),
+                    (&self.kv_k, qs * kv_layer_bytes),
+                    (&self.kv_v, qs * kv_layer_bytes),
+                    (&self.sel_idxs, 0),
+                    (qt, o_part_o),
+                    (qt, o_part_ml),
+                    (qt, o_attn_gated),
+                );
+                qsa_ple.encode_qsa_out_proj(
+                    enc,
+                    &QsaOutArgs { k: 4096, n: 2048 },
+                    (weights, q.attn_out_off),
+                    (qt, o_attn_gated),
+                    (scratch, off_blk_out),
+                );
+            }
+
+            // Attn HC_POST + hc_ffn_norm -> FFN HC down -> up_mix
+            mega.encode_mega_hc_post_norm(
+                enc,
+                (scratch, off_res_hc),
+                (scratch, off_blk_out),
+                (scratch, off_inj),
+                (weights, desc.hc_ffn_norm_off),
+                (scratch, off_xn),
+                2048,
+                4,
+                rms_eps,
+            );
+            mega.encode_mega_hc_down_q8_0(
+                enc,
+                (weights, desc.hc_ffn_down_off),
+                (scratch, off_xn),
+                (scratch, off_lo),
+                (scratch, off_inj),
+                8192,
+                256,
+                4,
+            );
+            mega.encode_mega_hc_up_mix_q4_k(
+                enc,
+                (weights, desc.hc_ffn_up_off),
+                (scratch, off_lo),
+                (scratch, off_xn),
+                (scratch, off_mixed),
+                256,
+                2048,
+                4,
+            );
+
+            // L1-cached Router + shexp gate/up/SiLU -> route_top8 -> shexp down
+            let rs_args = RouterShexpArgs {
+                n_embd: 2048,
+                n_expert,
+                n_ff_shexp: 512,
+                top_k: top_k_exp,
+            };
+            qsa_ple.encode_ffn_router_shexp(
+                enc,
+                &rs_args,
+                (weights, desc.ffn_gate_inp_off),
+                (weights, desc.ffn_gate_inp_shexp_off),
+                (weights, desc.ffn_gate_shexp_off),
+                (weights, desc.ffn_up_shexp_off),
+                (scratch, off_mixed),
+                (scratch, off_router_logit),
+                (scratch, off_shexp_gate),
+                (scratch, off_shexp_mid),
+            );
+            moe.encode_route_top8(
+                enc,
+                (scratch, off_router_logit),
+                (scratch, off_exp_ids),
+                (scratch, off_exp_w),
+                n_expert,
+                top_k_exp,
+            );
+            qsa_ple.encode_ffn_shexp_down(
+                enc,
+                &rs_args,
+                (weights, desc.ffn_down_shexp_off),
+                (scratch, off_shexp_mid),
+                (scratch, off_shexp_gate),
+                (scratch, off_blk_out),
+            );
+
+            // Template-specialized sparse MoE IQ gate+up+SiLU -> down+merge
+            moe.encode_gate_up_silu(
+                enc,
+                &MoeGateUpArgs {
+                    k: 2048,
+                    n_ff: desc.n_ff_exp,
+                    top_k: top_k_exp,
+                    dtype: desc.moe_gate_dtype,
+                    expert_bytes: desc.moe_gate_exp_bytes,
+                },
+                (weights, desc.ffn_gate_exps_off),
+                (weights, desc.ffn_up_exps_off),
+                (scratch, off_mixed),
+                (scratch, off_exp_ids),
+                (scratch, off_moe_mid),
+                32,
+                512,
+            );
+            moe.encode_down_merge(
+                enc,
+                &MoeDownMergeArgs {
+                    k: desc.n_ff_exp,
+                    n: 2048,
+                    top_k: top_k_exp,
+                    dtype: desc.moe_down_dtype,
+                    has_shexp: 1,
+                    _pad: 0,
+                    expert_bytes: desc.moe_down_exp_bytes,
+                },
+                (weights, desc.ffn_down_exps_off),
+                (scratch, off_moe_mid),
+                (scratch, off_exp_ids),
+                (scratch, off_exp_w),
+                (scratch, off_blk_out),
+                (scratch, off_blk_out),
+                64,
+                256,
+            );
+        }
+
+        // Final layer FFN HC_POST + fused output_hc_norm!
+        mega.encode_mega_hc_post_norm(
+            enc,
+            (scratch, off_res_hc),
+            (scratch, off_blk_out),
+            (scratch, off_inj),
+            (weights, head.output_hc_norm_off),
+            (scratch, off_xn),
+            2048,
+            4,
+            rms_eps,
+        );
+
+        // Final output_hc down/up_mix (Q8_0) -> lm_head (Q5_K)
+        let ohc_args = OutputHcArgs {
+            n_embd: 2048,
+            hc_mult: 4,
+            hc_lr: 256,
+            rms_eps,
+        };
+        enc.set_compute_pipeline_state(&qsa_ple.output_hc_down);
+        enc.set_bytes(
+            0,
+            mem::size_of::<OutputHcArgs>() as u64,
+            (&ohc_args as *const OutputHcArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights), head.output_hc_down_off);
+        enc.set_buffer(2, Some(scratch), 0);
+        enc.dispatch_thread_groups(MTLSize::new(16, 1, 1), MTLSize::new(256, 1, 1));
+
+        enc.set_compute_pipeline_state(&qsa_ple.output_hc_up_mix);
+        enc.set_bytes(
+            0,
+            mem::size_of::<OutputHcArgs>() as u64,
+            (&ohc_args as *const OutputHcArgs).cast(),
+        );
+        enc.set_buffer(1, Some(weights), head.output_hc_up_off);
+        enc.set_buffer(2, Some(scratch), 0);
+        enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
 
         mega.encode_mv_q5_k(
             enc,
@@ -1307,47 +1889,69 @@ mod tests {
             Err(MetalError::NoDevice) => return,
             Err(e) => panic!("Metal init failed: {e}"),
         };
-        let n_pool = 600usize;
-        let seq_pos = n_pool * 4 + 2; // 2402 -> tail = 3
-        let scores: Vec<f32> = (0..n_pool)
-            .map(|i| ((i as f32 * 0.173).sin() * 2.0 + 2.0).max(0.0))
-            .collect();
-        // Inject exact duplicate ties right at the cutoff
-        let mut s = scores;
-        s[10] = 3.5;
-        s[11] = 3.5;
-        s[250] = 3.5;
-
-        let cpu = qsa_build_sel_indices_ref(&s, seq_pos, 4, 2048);
         let opts = MTLResourceOptions::StorageModeShared;
-        let bs = ctx
-            .device()
-            .new_buffer_with_data(s.as_ptr().cast(), (s.len() * 4) as u64, opts);
-        let bo = ctx.device().new_buffer((cpu.len() * 4) as u64, opts);
-        let cb = ctx.queue().new_command_buffer();
-        let enc = cb.new_compute_command_encoder();
-        ctx.qsa_ple().encode_qsa_selvec(
-            enc,
-            &QsaSelArgs {
-                seq_pos: seq_pos as u32,
-                kpool: 4,
-                n_top_pool: 512,
-                n_sel_padded: cpu.len() as u32,
-            },
-            (&bs, 0),
-            (&bo, 0),
-        );
-        enc.end_encoding();
-        cb.commit();
-        cb.wait_until_completed();
-        let gpu = unsafe { std::slice::from_raw_parts(bo.contents().cast::<i32>(), cpu.len()) };
+        let b_state = ctx.device().new_buffer(256 * 4, opts);
+        unsafe { std::ptr::write_bytes(b_state.contents().cast::<u8>(), 0, 256 * 4) };
 
-        let mut c_set = cpu[..2048].to_vec();
-        let mut g_set = gpu[..2048].to_vec();
-        c_set.sort_unstable();
-        g_set.sort_unstable();
-        assert_eq!(c_set, g_set, "top-512 selected token sets must match");
-        assert_eq!(&cpu[2048..], &gpu[2048..], "tail and -1 padding must match");
+        for case in 0..3 {
+            let (_n_pool, seq_pos, s): (usize, usize, Vec<f32>) = match case {
+                0 => {
+                    let np = 600usize;
+                    let mut v: Vec<f32> = (0..np)
+                        .map(|i| ((i as f32 * 0.173).sin() * 2.0 + 2.0).max(0.0))
+                        .collect();
+                    v[10] = 3.5;
+                    v[11] = 3.5;
+                    v[250] = 3.5;
+                    (np, np * 4 + 2, v)
+                }
+                1 => (16_384, 65_535, vec![0.0f32; 16_384]),
+                _ => {
+                    let np = 16_384usize;
+                    let v: Vec<f32> = (0..np)
+                        .map(|i| ((i as f32 * 0.031).cos() * 5.0 + 5.0).max(0.0))
+                        .collect();
+                    (np, np * 4 + 1, v)
+                }
+            };
+            let cpu = qsa_build_sel_indices_ref(&s, seq_pos, 4, 2048);
+            let bs =
+                ctx.device()
+                    .new_buffer_with_data(s.as_ptr().cast(), (s.len() * 4) as u64, opts);
+            let bo = ctx.device().new_buffer((cpu.len() * 4) as u64, opts);
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            ctx.qsa_ple().encode_qsa_selvec(
+                enc,
+                &QsaSelArgs {
+                    seq_pos: seq_pos as u32,
+                    kpool: 4,
+                    n_top_pool: 512,
+                    n_sel_padded: cpu.len() as u32,
+                },
+                (&bs, 0),
+                (&bo, 0),
+                (&b_state, 0),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let gpu = unsafe { std::slice::from_raw_parts(bo.contents().cast::<i32>(), cpu.len()) };
+
+            let mut c_set = cpu[..2048].to_vec();
+            let mut g_set = gpu[..2048].to_vec();
+            c_set.sort_unstable();
+            g_set.sort_unstable();
+            assert_eq!(
+                c_set, g_set,
+                "case {case}: top-512 selected token sets must match"
+            );
+            assert_eq!(
+                &cpu[2048..],
+                &gpu[2048..],
+                "case {case}: tail and -1 padding must match"
+            );
+        }
     }
 
     #[test]

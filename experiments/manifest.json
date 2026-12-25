@@ -81,6 +81,20 @@
     "stage2c1_qsa_blk3_had_q4_0_max_rel": 1.45e-6,
     "stage2c1_output_hc_max_rel": 6.15e-6,
     "stage2c1_full40_5tok_f16_argmax_match_llama_server": true,
+    "stage2c2_full40_pos64_persistent_ms": 19.995,
+    "stage2c2_full40_pos64_persistent_tps": 50.01,
+    "stage2c2_full40_pos64_persistent_gbs": 95.7,
+    "stage2c2_full40_pos64_fast_l1_ab_ms": 24.799,
+    "stage2c2_full40_ctx64k_persistent_ms": 23.067,
+    "stage2c2_full40_ctx64k_persistent_tps": 43.35,
+    "stage2c2_full40_ctx64k_persistent_gbs": 85.3,
+    "stage2c2_full40_ctx82k_persistent_ms": 23.172,
+    "stage2c2_full40_ctx82k_persistent_tps": 43.15,
+    "stage2c2_full40_ctx82k_persistent_gbs": 85.3,
+    "stage2c2_selvec_64k_speedup_x": 9.1,
+    "stage2c2_gqa_64k_speedup_x": 2.11,
+    "stage2c2_moe_down_merge_speedup_x": 1.54,
+    "stage2c2_repeatability_20x_max_rel": 0.0,
     "mtp_decode_tps_80k_t1": 75.75,
     "mtp_decode_tps_80k_t2_turn5": 82.47,
     "mtp_decode_tps_80k_t3_16k_out": 74.83,
@@ -136,6 +150,10 @@
     {
       "path": "experiments/data/wave10_stage2c1_qwen4_full40.json",
       "description": "Wave 10 Stage 2C-1 complete pure Rust+Metal 40-layer Qwen4-35B-A3B forward pass (IQ4_NL token_embd, blk.1 Engram PLE via shard-2 EngramPleCache, 10L QSA w/ IMRoPE + radix top-512 SelectionVector + Hadamard+Q4_0 KV, output_hc collapse), real-weight parity, llama-server greedy match, and 64K/82K sparse decode benchmark"
+    },
+    {
+      "path": "experiments/data/wave10_stage2c2_perf_sprint.json",
+      "description": "Wave 10 Stage 2C-2 full-40L bandwidth & 64K/82K sparse QSA speedup sprint (32-TG parallel selvec 9.1x, vectorized Q4_0 GQA 2.11x, deduplicated Q5_K QKV, template-specialized MoE IQ, serial barrier cleanup, Persistent vs Non-Persistent A/B proof, 50.01 tok/s pos=64, 43.35 tok/s 64K, 43.15 tok/s 82K)"
     },
     {
       "path": "experiments/data/wave10_stage2b_agx_isa_opt.json",

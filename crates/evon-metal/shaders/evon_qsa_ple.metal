@@ -697,44 +697,27 @@ kernel void kernel_evon_qsa_qkv_idx_proj(
 
     for (uint row0 = sg_global * 4u; row0 < total; row0 += total_sg * 4u) {
         float acc[4];
-        if (row0 < b1) {
-            evq_q5_k_row_dot<4u>(w_q, tg_x, k, args.q_full_dim, row0, lane, acc);
+        if (row0 < b3) {
+            device const uchar *wq = (row0 < b1) ? w_q : ((row0 < b2) ? w_k : w_v);
+            const uint r0 = (row0 < b1) ? row0 : ((row0 < b2) ? (row0 - b1) : (row0 - b2));
+            const uint n_lim = (row0 < b1) ? args.q_full_dim : args.kv_dim;
+            device float *dst = (row0 < b1) ? q_full_out : ((row0 < b2) ? k_out : v_out);
+            evq_q5_k_row_dot<4u>(wq, tg_x, k, n_lim, r0, lane, acc);
             #pragma unroll
             for (uint r = 0u; r < 4u; ++r) {
                 const float s = simd_sum(acc[r]);
-                if (lane == 0u && row0 + r < args.q_full_dim) q_full_out[row0 + r] = s;
-            }
-        } else if (row0 < b2) {
-            const uint r0 = row0 - b1;
-            evq_q5_k_row_dot<4u>(w_k, tg_x, k, args.kv_dim, r0, lane, acc);
-            #pragma unroll
-            for (uint r = 0u; r < 4u; ++r) {
-                const float s = simd_sum(acc[r]);
-                if (lane == 0u && r0 + r < args.kv_dim) k_out[r0 + r] = s;
-            }
-        } else if (row0 < b3) {
-            const uint r0 = row0 - b2;
-            evq_q5_k_row_dot<4u>(w_v, tg_x, k, args.kv_dim, r0, lane, acc);
-            #pragma unroll
-            for (uint r = 0u; r < 4u; ++r) {
-                const float s = simd_sum(acc[r]);
-                if (lane == 0u && r0 + r < args.kv_dim) v_out[r0 + r] = s;
-            }
-        } else if (row0 < b4) {
-            const uint r0 = row0 - b3;
-            evq_bf16_row_dot<4u>(w_idx_q, tg_x, k, args.idx_q_dim, r0, lane, acc);
-            #pragma unroll
-            for (uint r = 0u; r < 4u; ++r) {
-                const float s = simd_sum(acc[r]);
-                if (lane == 0u && r0 + r < args.idx_q_dim) idx_q_out[r0 + r] = s;
+                if (lane == 0u && r0 + r < n_lim) dst[r0 + r] = s;
             }
         } else {
-            const uint r0 = row0 - b4;
-            evq_bf16_row_dot<4u>(w_idx_k, tg_x, k, args.idx_k_dim, r0, lane, acc);
+            device const uchar *wb = (row0 < b4) ? w_idx_q : w_idx_k;
+            const uint r0 = (row0 < b4) ? (row0 - b3) : (row0 - b4);
+            const uint n_lim = (row0 < b4) ? args.idx_q_dim : args.idx_k_dim;
+            device float *dst = (row0 < b4) ? idx_q_out : k_ring_dst;
+            evq_bf16_row_dot<4u>(wb, tg_x, k, n_lim, r0, lane, acc);
             #pragma unroll
             for (uint r = 0u; r < 4u; ++r) {
                 const float s = simd_sum(acc[r]);
-                if (lane == 0u && r0 + r < args.idx_k_dim) k_ring_dst[r0 + r] = s;
+                if (lane == 0u && r0 + r < n_lim) dst[r0 + r] = s;
             }
         }
     }
@@ -960,14 +943,38 @@ inline uint evq_score_key(float s) {
     return (s > 0.0f && isfinite(s)) ? as_type<uint>(s) : 0u;
 }
 
+inline void evq_sel_grid_barrier(
+        device atomic_uint *bar_count,
+        device atomic_uint *bar_sense,
+        uint n_tgs,
+        uint tid,
+        thread uint &phase) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0u) {
+        const uint arrived = atomic_fetch_add_explicit(bar_count, 1u, memory_order_relaxed);
+        if (arrived + 1u == n_tgs) {
+            atomic_store_explicit(bar_count, 0u, memory_order_relaxed);
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            atomic_store_explicit(bar_sense, phase + 1u, memory_order_relaxed);
+        } else {
+            while (atomic_fetch_add_explicit(bar_sense, 0u, memory_order_relaxed) == phase) {}
+        }
+    }
+    phase += 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+}
+
 kernel void kernel_evon_qsa_selvec_top512(
         constant EvonQsaSelArgs &args [[buffer(0)]],
         device const float *scores    [[buffer(1)]],
         device int *out_sel           [[buffer(2)]],
-        uint tid  [[thread_index_in_threadgroup]],
-        uint tpg  [[threads_per_threadgroup]],
-        uint sg   [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
+        device atomic_uint *sel_state [[buffer(3)]],
+        uint tg_id [[threadgroup_position_in_grid]],
+        uint n_tgs [[threadgroups_per_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint tpg   [[threads_per_threadgroup]]) {
     const uint n_kv = args.seq_pos + 1u;
     const uint n_pool = n_kv / args.kpool;
     const uint n_top = min(args.n_top_pool, n_pool);
@@ -975,7 +982,7 @@ kernel void kernel_evon_qsa_selvec_top512(
     const uint tail_len = n_kv - tail_start;
 
     if (n_pool <= n_top) {
-        for (uint i = tid; i < args.n_sel_padded; i += tpg) {
+        for (uint i = tg_id * tpg + tid; i < args.n_sel_padded; i += n_tgs * tpg) {
             out_sel[i] = (i < n_kv) ? int(i) : -1;
         }
         return;
@@ -983,85 +990,195 @@ kernel void kernel_evon_qsa_selvec_top512(
 
     // Pad tail and unused slots upfront
     const uint pool_slots = n_top * args.kpool;
-    for (uint i = pool_slots + tid; i < args.n_sel_padded; i += tpg) {
-        const uint t_pos = i - pool_slots;
-        out_sel[i] = (t_pos < tail_len) ? int(tail_start + t_pos) : -1;
+    if (tg_id == 0u) {
+        for (uint i = pool_slots + tid; i < args.n_sel_padded; i += tpg) {
+            const uint t_pos = i - pool_slots;
+            out_sel[i] = (t_pos < tail_len) ? int(tail_start + t_pos) : -1;
+        }
     }
 
-    // 8-pass 4-bit radix select for the exact `n_top`-th largest non-negative float key
+    // sel_state layout (128 u32s):
+    // [0]=bar_count, [32]=bar_sense, [64..80]=dev_hist,
+    // [80]=prefix, [81]=k_rem, [82]=min_key, [83]=max_key, [84]=total_gt,
+    // [96..128]=dev_tg_counts[32]
+    device atomic_uint *bar_count = sel_state + 0u;
+    device atomic_uint *bar_sense = sel_state + 32u;
+    device atomic_uint *dev_hist  = sel_state + 64u;
+    coherent(device) device uint *dev_scalars   = (coherent(device) device uint *)(sel_state + 80u);
+    device atomic_uint *dev_min_k = sel_state + 82u;
+    device atomic_uint *dev_max_k = sel_state + 83u;
+    coherent(device) device uint *dev_tg_counts = (coherent(device) device uint *)(sel_state + 96u);
+    coherent(device) device uint *dev_eq_counts = (coherent(device) device uint *)(sel_state + 128u);
+    uint phase = 0u;
+
+    const uint p_start = (n_pool * tg_id) / n_tgs;
+    const uint p_end   = (n_pool * (tg_id + 1u)) / n_tgs;
+
+    if (tg_id == 0u && tid == 0u) {
+        dev_scalars[0] = 0u;
+        dev_scalars[1] = n_top;
+        atomic_store_explicit(dev_min_k, 0xFFFFFFFFu, memory_order_relaxed);
+        atomic_store_explicit(dev_max_k, 0u, memory_order_relaxed);
+    }
+    if (tg_id == 0u && tid < 16u) {
+        atomic_store_explicit(&dev_hist[tid], 0u, memory_order_relaxed);
+    }
+    evq_sel_grid_barrier(bar_count, bar_sense, n_tgs, tid, phase);
+
+    // Early min/max pass (0 radix iterations when all scores are equal, e.g., zeros!)
+    uint l_min = 0xFFFFFFFFu;
+    uint l_max = 0u;
+    for (uint p = p_start + tid; p < p_end; p += tpg) {
+        const uint k = evq_score_key(scores[p]);
+        l_min = min(l_min, k);
+        l_max = max(l_max, k);
+    }
+    l_min = simd_min(l_min);
+    l_max = simd_max(l_max);
     threadgroup atomic_uint tg_hist[16];
-    threadgroup uint tg_prefix;
-    threadgroup uint tg_k_rem;
-    threadgroup uint tg_emit;
+    threadgroup atomic_uint tg_min_u;
+    threadgroup atomic_uint tg_max_u;
     if (tid == 0u) {
-        tg_prefix = 0u;
-        tg_k_rem = n_top;
-        tg_emit = 0u;
+        atomic_store_explicit(&tg_min_u, 0xFFFFFFFFu, memory_order_relaxed);
+        atomic_store_explicit(&tg_max_u, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tid & 31u) == 0u) {
+        atomic_fetch_min_explicit(&tg_min_u, l_min, memory_order_relaxed);
+        atomic_fetch_max_explicit(&tg_max_u, l_max, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        atomic_fetch_min_explicit(dev_min_k, atomic_load_explicit(&tg_min_u, memory_order_relaxed), memory_order_relaxed);
+        atomic_fetch_max_explicit(dev_max_k, atomic_load_explicit(&tg_max_u, memory_order_relaxed), memory_order_relaxed);
+    }
+    evq_sel_grid_barrier(bar_count, bar_sense, n_tgs, tid, phase);
+
+    const uint g_min = atomic_fetch_add_explicit(dev_min_k, 0u, memory_order_relaxed);
+    const uint g_max = atomic_fetch_add_explicit(dev_max_k, 0u, memory_order_relaxed);
+
+    uint thresh = g_min;
+    if (g_min != g_max) {
+        for (int shift = 28; shift >= 0; shift -= 4) {
+            if (tid < 16u) atomic_store_explicit(&tg_hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint mask_hi = (shift == 28) ? 0u : (0xFFFFFFFFu << uint(shift + 4));
+            const uint pref = dev_scalars[0];
+            uint local_h[16];
+            #pragma unroll
+            for (uint b = 0u; b < 16u; ++b) local_h[b] = 0u;
+            for (uint p = p_start + tid; p < p_end; p += tpg) {
+                const uint k = evq_score_key(scores[p]);
+                if ((k & mask_hi) == pref) {
+                    local_h[(k >> uint(shift)) & 0xFu] += 1u;
+                }
+            }
+            #pragma unroll
+            for (uint b = 0u; b < 16u; ++b) {
+                if (local_h[b] != 0u) {
+                    atomic_fetch_add_explicit(&tg_hist[b], local_h[b], memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < 16u) {
+                const uint c = atomic_load_explicit(&tg_hist[tid], memory_order_relaxed);
+                if (c != 0u) atomic_fetch_add_explicit(&dev_hist[tid], c, memory_order_relaxed);
+            }
+            evq_sel_grid_barrier(bar_count, bar_sense, n_tgs, tid, phase);
+
+            if (tg_id == 0u && tid == 0u) {
+                uint rem = dev_scalars[1];
+                uint next_pref = pref;
+                bool picked = false;
+                for (int b = 15; b >= 0; --b) {
+                    const uint c = atomic_exchange_explicit(&dev_hist[b], 0u, memory_order_relaxed);
+                    if (!picked) {
+                        if (rem <= c) {
+                            next_pref = pref | (uint(b) << uint(shift));
+                            dev_scalars[1] = rem;
+                            picked = true;
+                        } else {
+                            rem -= c;
+                        }
+                    }
+                }
+                dev_scalars[0] = next_pref;
+            }
+            evq_sel_grid_barrier(bar_count, bar_sense, n_tgs, tid, phase);
+        }
+        thresh = dev_scalars[0];
+    }
+
+    // Pass A: count `key > thresh` per TG
+    uint cnt_gt = 0u;
+    uint cnt_eq = 0u;
+    for (uint p = p_start + tid; p < p_end; p += tpg) {
+        const uint k = evq_score_key(scores[p]);
+        if (k > thresh) cnt_gt += 1u;
+        else if (k == thresh) cnt_eq += 1u;
+    }
+    cnt_gt = simd_sum(cnt_gt);
+    cnt_eq = simd_sum(cnt_eq);
+    threadgroup uint tg_sg_gt[8];
+    threadgroup uint tg_sg_eq[8];
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    if (lane == 0u) { tg_sg_gt[sg] = cnt_gt; tg_sg_eq[sg] = cnt_eq; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint s_gt = 0u, s_eq = 0u;
+        for (uint i = 0u; i < (tpg >> 5u); ++i) { s_gt += tg_sg_gt[i]; s_eq += tg_sg_eq[i]; }
+        dev_tg_counts[tg_id] = s_gt;
+        dev_eq_counts[tg_id] = s_eq;
+    }
+    evq_sel_grid_barrier(bar_count, bar_sense, n_tgs, tid, phase);
+
+    // Compute exact deterministic prefix sums across TGs 0..n_tgs-1
+    uint base_gt = 0u;
+    uint total_gt = 0u;
+    uint base_eq = 0u;
+    for (uint i = 0u; i < n_tgs; ++i) {
+        const uint g = dev_tg_counts[i];
+        const uint e = dev_eq_counts[i];
+        if (i < tg_id) {
+            base_gt += g;
+            base_eq += e;
+        }
+        total_gt += g;
+    }
+    base_eq += total_gt;
+
+    // Emit `key > thresh` in exact ascending order (only when total_gt > 0)
+    threadgroup uint tg_emit_gt;
+    threadgroup uint tg_emit_eq;
+    threadgroup uint tg_base;
+    if (tid == 0u) {
+        tg_emit_gt = base_gt;
+        tg_emit_eq = base_eq;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int shift = 28; shift >= 0; shift -= 4) {
-        if (tid < 16u) atomic_store_explicit(&tg_hist[tid], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const uint mask_hi = (shift == 28) ? 0u : (0xFFFFFFFFu << uint(shift + 4));
-        const uint pref = tg_prefix;
-        uint local_h[16];
-        #pragma unroll
-        for (uint b = 0u; b < 16u; ++b) local_h[b] = 0u;
-        for (uint p = tid; p < n_pool; p += tpg) {
-            const uint k = evq_score_key(scores[p]);
-            if ((k & mask_hi) == pref) {
-                local_h[(k >> uint(shift)) & 0xFu] += 1u;
-            }
-        }
-        #pragma unroll
-        for (uint b = 0u; b < 16u; ++b) {
-            if (local_h[b] != 0u) {
-                atomic_fetch_add_explicit(&tg_hist[b], local_h[b], memory_order_relaxed);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tid == 0u) {
-            uint rem = tg_k_rem;
-            for (int b = 15; b >= 0; --b) {
-                const uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
-                if (rem <= c) {
-                    tg_prefix = pref | (uint(b) << uint(shift));
-                    tg_k_rem = rem;
-                    break;
-                }
-                rem -= c;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const uint thresh = tg_prefix;
-
-    // Emit strictly greater keys in ascending pool-index order (deterministic!)
-    threadgroup uint tg_sg_tot[8];
-    threadgroup uint tg_base;
-    for (uint chunk = 0u; chunk < n_pool; chunk += tpg) {
+    for (uint chunk = p_start; chunk < p_end; chunk += tpg) {
         const uint p = chunk + tid;
-        const uint match = (p < n_pool && evq_score_key(scores[p]) > thresh) ? 1u : 0u;
-        const uint sg_ex = simd_prefix_exclusive_sum(match);
-        const uint sg_sum = simd_sum(match);
-        if (lane == 0u) tg_sg_tot[sg] = sg_sum;
+        const uint k = (p < p_end) ? evq_score_key(scores[p]) : 0u;
+        const uint m_gt = (p < p_end && k > thresh) ? 1u : 0u;
+        const uint sg_ex = simd_prefix_exclusive_sum(m_gt);
+        const uint sg_sum = simd_sum(m_gt);
+        if (lane == 0u) tg_sg_gt[sg] = sg_sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) tg_base = tg_emit;
+        if (tid == 0u) tg_base = tg_emit_gt;
         if (sg == 0u) {
             const uint n_sg = tpg >> 5u;
-            const uint v = (lane < n_sg) ? tg_sg_tot[lane] : 0u;
+            const uint v = (lane < n_sg) ? tg_sg_gt[lane] : 0u;
             const uint ex = simd_prefix_exclusive_sum(v);
             const uint tot = simd_sum(v);
-            if (lane < n_sg) tg_sg_tot[lane] = ex;
-            if (lane == 0u) tg_emit += tot;
+            if (lane < n_sg) tg_sg_gt[lane] = ex;
+            if (lane == 0u) tg_emit_gt += tot;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (match != 0u) {
-            const uint slot = tg_base + tg_sg_tot[sg] + sg_ex;
+        if (m_gt != 0u) {
+            const uint slot = tg_base + tg_sg_gt[sg] + sg_ex;
             if (slot < n_top) {
                 for (uint j = 0u; j < args.kpool; ++j) {
                     out_sel[slot * args.kpool + j] = int(p * args.kpool + j);
@@ -1071,34 +1188,48 @@ kernel void kernel_evon_qsa_selvec_top512(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Fill remaining slots with `key == thresh` in ascending pool-index order
-    for (uint chunk = 0u; chunk < n_pool; chunk += tpg) {
-        if (tg_emit >= n_top) break;
-        const uint p = chunk + tid;
-        const uint match = (p < n_pool && evq_score_key(scores[p]) == thresh) ? 1u : 0u;
-        const uint sg_ex = simd_prefix_exclusive_sum(match);
-        const uint sg_sum = simd_sum(match);
-        if (lane == 0u) tg_sg_tot[sg] = sg_sum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) tg_base = tg_emit;
-        if (sg == 0u) {
-            const uint n_sg = tpg >> 5u;
-            const uint v = (lane < n_sg) ? tg_sg_tot[lane] : 0u;
-            const uint ex = simd_prefix_exclusive_sum(v);
-            const uint tot = simd_sum(v);
-            if (lane < n_sg) tg_sg_tot[lane] = ex;
-            if (lane == 0u) tg_emit += tot;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (match != 0u) {
-            const uint slot = tg_base + tg_sg_tot[sg] + sg_ex;
-            if (slot < n_top) {
-                for (uint j = 0u; j < args.kpool; ++j) {
-                    out_sel[slot * args.kpool + j] = int(p * args.kpool + j);
+    // Emit `key == thresh` in exact ascending order up to n_top
+    if (base_eq < n_top) {
+        for (uint chunk = p_start; chunk < p_end; chunk += tpg) {
+            if (tg_emit_eq >= n_top) break;
+            const uint p = chunk + tid;
+            const uint k = (p < p_end) ? evq_score_key(scores[p]) : 0xFFFFFFFFu;
+            const uint m_eq = (p < p_end && k == thresh) ? 1u : 0u;
+            const uint sg_ex = simd_prefix_exclusive_sum(m_eq);
+            const uint sg_sum = simd_sum(m_eq);
+            if (lane == 0u) tg_sg_eq[sg] = sg_sum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) tg_base = tg_emit_eq;
+            if (sg == 0u) {
+                const uint n_sg = tpg >> 5u;
+                const uint v = (lane < n_sg) ? tg_sg_eq[lane] : 0u;
+                const uint ex = simd_prefix_exclusive_sum(v);
+                const uint tot = simd_sum(v);
+                if (lane < n_sg) tg_sg_eq[lane] = ex;
+                if (lane == 0u) tg_emit_eq += tot;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (m_eq != 0u) {
+                const uint slot = tg_base + tg_sg_eq[sg] + sg_ex;
+                if (slot < n_top) {
+                    for (uint j = 0u; j < args.kpool; ++j) {
+                        out_sel[slot * args.kpool + j] = int(p * args.kpool + j);
+                    }
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Race-free reset of bar_sense: ONLY the last TG to finish exits & clears bar_sense!
+    // Every TG reaches here strictly AFTER exiting the final evq_sel_grid_barrier.
+    if (tid == 0u) {
+        device atomic_uint *exit_cnt = sel_state + 160u;
+        const uint done = atomic_fetch_add_explicit(exit_cnt, 1u, memory_order_relaxed);
+        if (done + 1u == n_tgs) {
+            atomic_store_explicit(exit_cnt, 0u, memory_order_relaxed);
+            atomic_store_explicit(bar_sense, 0u, memory_order_relaxed);
+        }
     }
 }
 
@@ -1177,14 +1308,23 @@ kernel void kernel_evon_qsa_gqa_decode(
             device const uchar *kc = k_head + ulong(c) * kv_elem_bytes;
             float acc = 0.0f;
             if (args.kv_mode == 1u) {
-                for (uint j = lane; j < hd; j += 32u) {
-                    acc = fma(tg_q[j], evq_q4_0_load_elem(kc, j), acc);
-                }
+                // Vectorized Q4_0 K-dot: 32 lanes cover 256 dims (8 blocks, 4 lanes/block)
+                // Each lane reads 1 `half` scale + 1 `packed_uchar4` (8 elements/lane!)
+                const uint b = lane >> 2u;
+                const uint sub = lane & 3u;
+                device const uchar *blk = kc + b * 18u;
+                const float d = evq_half_load(blk);
+                const uchar4 q4 = uchar4(*(device const packed_uchar4 *)(blk + 2u + (sub << 2u)));
+                const float4 q_lo = *(threadgroup const float4 *)(tg_q + (b << 5u) + (sub << 2u));
+                const float4 q_hi = *(threadgroup const float4 *)(tg_q + (b << 5u) + 16u + (sub << 2u));
+                const float4 v_lo = float4(q4 & uchar(0x0Fu)) - 8.0f;
+                const float4 v_hi = float4(q4 >> 4u) - 8.0f;
+                acc = (dot(q_lo, v_lo) + dot(q_hi, v_hi)) * d;
             } else {
-                device const half *kh_p = (device const half *)kc;
-                for (uint j = lane; j < hd; j += 32u) {
-                    acc = fma(tg_q[j], float(kh_p[j]), acc);
-                }
+                device const half4 *kh4 = (device const half4 *)kc;
+                const float4 q0 = *(threadgroup const float4 *)(tg_q + (lane << 3u));
+                const float4 q1 = *(threadgroup const float4 *)(tg_q + (lane << 3u) + 4u);
+                acc = dot(q0, float4(kh4[lane << 1u])) + dot(q1, float4(kh4[(lane << 1u) + 1u]));
             }
             dot_val = simd_sum(acc) * args.kq_scale;
         }
@@ -1220,9 +1360,16 @@ kernel void kernel_evon_qsa_gqa_decode(
             const uint si = s_base + i;
             const int cv = sel_idxs[si];
             device const uchar *vc = v_head + ulong(cv) * kv_elem_bytes;
-            const float vv = (args.kv_mode == 1u)
-                ? evq_q4_0_load_elem(vc, tid)
-                : float(((device const half *)vc)[tid]);
+            float vv;
+            if (args.kv_mode == 1u) {
+                device const uchar *blk = vc + sg * 18u;
+                const float d = evq_half_load(blk);
+                const uchar byte = blk[2u + (lane & 15u)];
+                const int q = (lane < 16u) ? int(byte & 0x0Fu) : int(byte >> 4u);
+                vv = float(q - 8) * d;
+            } else {
+                vv = float(((device const half *)vc)[tid]);
+            }
             o_acc = fma(p, vv, o_acc);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1459,6 +1606,119 @@ kernel void kernel_evon_output_hc_up_mix(
         }
         if (lane == 0u) {
             scratch[EVQ_OFF_MIXED + j] = mix;
+        }
+    }
+}
+
+// ===========================================================================
+// 5. L1-Cached Non-Persistent FFN Router + Shared Expert (Stage 2C-2 A/B)
+//    Runs without `coherent(device)` or grid barriers on serial encoders.
+// ===========================================================================
+struct EvonRouterShexpArgs {
+    uint n_embd;
+    uint n_expert;
+    uint n_ff_shexp;
+    uint top_k;
+};
+
+kernel void kernel_evon_ffn_router_shexp(
+        constant EvonRouterShexpArgs &args [[buffer(0)]],
+        device const float *w_router       [[buffer(1)]],
+        device const float *w_shexp_gate   [[buffer(2)]],
+        device const uchar *wg_shexp       [[buffer(3)]],
+        device const uchar *wu_shexp       [[buffer(4)]],
+        device const float *x_mixed        [[buffer(5)]],
+        device float *router_logits        [[buffer(6)]],
+        device float *shexp_gate_out       [[buffer(7)]],
+        device float *shexp_mid_out        [[buffer(8)]],
+        uint tg_id [[threadgroup_position_in_grid]],
+        uint n_tgs [[threadgroups_per_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint tpg   [[threads_per_threadgroup]],
+        uint sg    [[simdgroup_index_in_threadgroup]],
+        uint lane  [[thread_index_in_simdgroup]]) {
+    const uint n_sg = tpg >> 5u;
+    const uint total_sg = n_tgs * n_sg;
+    const uint sg_g = tg_id * n_sg + sg;
+    const uint k = args.n_embd;
+    const uint k4 = k >> 2u;
+
+    threadgroup float tg_x[2048];
+    evq_load_tg(tg_x, x_mixed, k, tid, tpg);
+    threadgroup const float4 *x4 = (threadgroup const float4 *)tg_x;
+
+    // 1. Router logits [n_expert] + scalar shexp_gate
+    const uint r_pairs = (args.n_expert + 1u) >> 1u;
+    for (uint pid = sg_g; pid < r_pairs; pid += total_sg) {
+        const uint r0 = pid << 1u;
+        device const float4 *wr0 = (device const float4 *)(w_router + ulong(r0) * ulong(k));
+        device const float4 *wr1 = (device const float4 *)(w_router + ulong(min(r0 + 1u, args.n_expert - 1u)) * ulong(k));
+        float a0 = 0.0f, a1 = 0.0f;
+        for (uint j = lane; j < k4; j += 32u) {
+            const float4 xv = x4[j];
+            a0 = fma(dot(wr0[j], xv), 1.0f, a0);
+            a1 = fma(dot(wr1[j], xv), 1.0f, a1);
+        }
+        const float s0 = simd_sum(a0);
+        const float s1 = simd_sum(a1);
+        if (lane == 0u) {
+            router_logits[r0] = s0;
+            if (r0 + 1u < args.n_expert) router_logits[r0 + 1u] = s1;
+        }
+    }
+    if (sg_g == 0u) {
+        device const float4 *ws4 = (device const float4 *)w_shexp_gate;
+        float acc = 0.0f;
+        for (uint j = lane; j < k4; j += 32u) acc = fma(dot(ws4[j], x4[j]), 1.0f, acc);
+        const float s = simd_sum(acc);
+        if (lane == 0u) shexp_gate_out[0] = evq_sigmoid(s);
+    }
+
+    // 2. Shared expert gate + up + SiLU (Q8_0 [2048, 512])
+    const uint s_pairs = (args.n_ff_shexp + 1u) >> 1u;
+    for (uint pid = sg_g; pid < s_pairs; pid += total_sg) {
+        const uint row0 = pid << 1u;
+        float ag[2], au[2];
+        evq_q8_0_row_dot<2u>(wg_shexp, tg_x, k, args.n_ff_shexp, row0, lane, ag);
+        evq_q8_0_row_dot<2u>(wu_shexp, tg_x, k, args.n_ff_shexp, row0, lane, au);
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            const float g = simd_sum(ag[r]);
+            const float u = simd_sum(au[r]);
+            if (lane == 0u && row0 + r < args.n_ff_shexp) {
+                shexp_mid_out[row0 + r] = evq_silu(g) * u;
+            }
+        }
+    }
+}
+
+kernel void kernel_evon_ffn_shexp_down(
+        constant EvonRouterShexpArgs &args [[buffer(0)]],
+        device const uchar *wd_shexp       [[buffer(1)]],
+        device const float *shexp_mid      [[buffer(2)]],
+        device const float *shexp_gate     [[buffer(3)]],
+        device float *blk_out              [[buffer(4)]],
+        uint tg_id [[threadgroup_position_in_grid]],
+        uint n_tgs [[threadgroups_per_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint tpg   [[threads_per_threadgroup]],
+        uint sg    [[simdgroup_index_in_threadgroup]],
+        uint lane  [[thread_index_in_simdgroup]]) {
+    const uint n_sg = tpg >> 5u;
+    const uint total_sg = n_tgs * n_sg;
+    const uint sg_g = tg_id * n_sg + sg;
+    const float sg_val = shexp_gate[0];
+    threadgroup float tg_x[512];
+    evq_load_tg(tg_x, shexp_mid, args.n_ff_shexp, tid, tpg);
+    for (uint row0 = sg_g * 4u; row0 < args.n_embd; row0 += total_sg * 4u) {
+        float acc[4];
+        evq_q8_0_row_dot<4u>(wd_shexp, tg_x, args.n_ff_shexp, args.n_embd, row0, lane, acc);
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const float s = simd_sum(acc[r]);
+            if (lane == 0u && row0 + r < args.n_embd) {
+                blk_out[row0 + r] = s * sg_val;
+            }
         }
     }
 }

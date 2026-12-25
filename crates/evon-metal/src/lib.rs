@@ -45,7 +45,7 @@ pub use persistent::{PersistentDecodeArgs, PersistentLayerDesc, PersistentPipeli
 pub use qwen4::{
     ModelHeadOffsets, OutputHcArgs, PleGateConvArgs, PleLayerOffsets, PleProjArgs, QsaAttnArgs,
     QsaIdxScoreArgs, QsaLayerOffsets, QsaOutArgs, QsaPlePipelines, QsaPrepArgs, QsaProjArgs,
-    QsaSelArgs, Qwen4MetalState, TokEmbdArgs,
+    QsaSelArgs, Qwen4MetalState, RouterShexpArgs, TokEmbdArgs,
 };
 
 /// Errors returned by Metal initialization, shader compilation, or kernel dispatch.
