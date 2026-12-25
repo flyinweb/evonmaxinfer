@@ -218,11 +218,21 @@ pub struct MoePipelines {
     pub mv_iq1_m: ComputePipelineState,
     /// Deterministic `softmax(256) -> top-8 -> normalize` router.
     pub route_top8: ComputePipelineState,
-    /// Fused top-8 sparse MoE `gate + up + SiLU`.
+    /// Fused top-8 sparse MoE `gate + up + SiLU` (generic fallback, e.g. `Q4_K`).
     pub gate_up_silu: ComputePipelineState,
-    /// Fused top-8 sparse MoE `down + weighted sum + EVFM merge`.
+    /// Specialized `IQ2_XXS` `gate + up + SiLU` (`2 KiB tg_lut`, zero dtype branch).
+    pub gu_iq2_xxs: ComputePipelineState,
+    /// Specialized `IQ1_S` `gate + up + SiLU` (`8 KiB tg_lut`, zero dtype branch).
+    pub gu_iq1_s: ComputePipelineState,
+    /// Specialized `IQ1_M` `gate + up + SiLU` (`8 KiB tg_lut`, zero dtype branch).
+    pub gu_iq1_m: ComputePipelineState,
+    /// Fused top-8 sparse MoE `down + weighted sum + EVFM merge` (generic fallback, e.g. `Q4_K`).
     pub down_merge: ComputePipelineState,
-    /// Spill-free single-layer persistent dense core + router (`STKL=0, STKS=0`).
+    /// Specialized `IQ2_XXS` `down + weighted sum + EVFM merge` (`2 KiB tg_grid`).
+    pub dn_iq2_xxs: ComputePipelineState,
+    /// Specialized `IQ2_XS` `down + weighted sum + EVFM merge` (`4 KiB tg_grid`).
+    pub dn_iq2_xs: ComputePipelineState,
+    /// Spill-free single-layer persistent dense core + router (`STKL<=3, STKS<=3`).
     pub persistent_layer_pre_moe: ComputePipelineState,
 }
 
@@ -247,7 +257,12 @@ impl MoePipelines {
             mv_iq1_m: make(lib_moe, "kernel_evon_mv_iq1_m_f32")?,
             route_top8: make(lib_moe, "kernel_evon_moe_route_top8")?,
             gate_up_silu: make(lib_moe, "kernel_evon_moe_gate_up_silu")?,
+            gu_iq2_xxs: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs")?,
+            gu_iq1_s: make(lib_moe, "kernel_evon_moe_gu_iq1_s")?,
+            gu_iq1_m: make(lib_moe, "kernel_evon_moe_gu_iq1_m")?,
             down_merge: make(lib_moe, "kernel_evon_moe_down_merge")?,
+            dn_iq2_xxs: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs")?,
+            dn_iq2_xs: make(lib_moe, "kernel_evon_moe_dn_iq2_xs")?,
             persistent_layer_pre_moe: make(lib_pmoe, "kernel_evon_persistent_layer_pre_moe")?,
         })
     }
@@ -349,7 +364,13 @@ impl MoePipelines {
         n_tgs: u64,
         threads_per_tg: u64,
     ) {
-        enc.set_compute_pipeline_state(&self.gate_up_silu);
+        let pipe = match args.dtype {
+            16 => &self.gu_iq2_xxs,
+            19 => &self.gu_iq1_s,
+            29 => &self.gu_iq1_m,
+            _ => &self.gate_up_silu,
+        };
+        enc.set_compute_pipeline_state(pipe);
         enc.set_bytes(
             0,
             mem::size_of::<MoeGateUpArgs>() as u64,
@@ -381,7 +402,12 @@ impl MoePipelines {
         n_tgs: u64,
         threads_per_tg: u64,
     ) {
-        enc.set_compute_pipeline_state(&self.down_merge);
+        let pipe = match args.dtype {
+            16 => &self.dn_iq2_xxs,
+            17 => &self.dn_iq2_xs,
+            _ => &self.down_merge,
+        };
+        enc.set_compute_pipeline_state(pipe);
         enc.set_bytes(
             0,
             mem::size_of::<MoeDownMergeArgs>() as u64,

@@ -1,0 +1,96 @@
+{
+  "benchmarks": [
+    {
+      "active_bytes_per_tok": 1913118720,
+      "bw_gbs": 77.14408719083846,
+      "kv_mode": "HadamardQ4_0",
+      "label": "pos64_fast_l1_had_q4_0",
+      "max_ctx": 128,
+      "median_ms": 24.799291684757918,
+      "mode": "fast_l1_mega",
+      "pct_ceil_321_3": 24.009986676264695,
+      "pct_nom_400_0": 19.286021797709616,
+      "phys_footprint_gib": 0.08436669409275055,
+      "seq_pos": 63,
+      "state_mib": 66.70703125,
+      "tok_per_s": 40.323732335251236
+    },
+    {
+      "active_bytes_per_tok": 1913118720,
+      "bw_gbs": 95.67925776832496,
+      "kv_mode": "HadamardQ4_0",
+      "label": "pos64_persistent_had_q4_0",
+      "max_ctx": 128,
+      "median_ms": 19.995125010609627,
+      "mode": "persistent_pre_moe",
+      "pct_ceil_321_3": 29.778791711274494,
+      "pct_nom_400_0": 23.919814442081236,
+      "phys_footprint_gib": 0.08439721167087555,
+      "seq_pos": 63,
+      "state_mib": 66.70703125,
+      "tok_per_s": 50.01219044489041
+    },
+    {
+      "active_bytes_per_tok": 1966506880,
+      "bw_gbs": 85.25087859119243,
+      "kv_mode": "HadamardQ4_0",
+      "label": "ctx64k_persistent_had_q4_0",
+      "max_ctx": 65536,
+      "median_ms": 23.067291651386768,
+      "mode": "persistent_pre_moe",
+      "pct_ceil_321_3": 26.5331088052264,
+      "pct_nom_400_0": 21.312719647798108,
+      "phys_footprint_gib": 0.47453419864177704,
+      "seq_pos": 65535,
+      "state_mib": 465.92578125,
+      "tok_per_s": 43.35142656159557
+    },
+    {
+      "active_bytes_per_tok": 1977648000,
+      "bw_gbs": 85.34522477067596,
+      "kv_mode": "HadamardQ4_0",
+      "label": "ctx82k_persistent_had_q4_0",
+      "max_ctx": 82944,
+      "median_ms": 23.172333370894194,
+      "mode": "persistent_pre_moe",
+      "pct_ceil_321_3": 26.562472695510724,
+      "pct_nom_400_0": 21.33630619266899,
+      "phys_footprint_gib": 0.5784314051270485,
+      "seq_pos": 82943,
+      "state_mib": 572.17578125,
+      "tok_per_s": 43.154911678254145
+    }
+  ],
+  "device": "Apple M1 Max",
+  "model_layers": 40,
+  "n_gdn_layers": 30,
+  "n_qsa_layers": 10,
+  "parity": {
+    "fast_l1_repeatability_20x_max_rel": 0.0,
+    "fast_l1_vs_persistent_max_rel": 0.000017549935364513658,
+    "full40_5tok_f16_vs_had_q4_0": {
+      "argmax_f16": 264,
+      "argmax_had_q4_0": 11,
+      "argmax_match": false,
+      "cosine_sim": 0.9896227146942238,
+      "kld": 0.057278938093768224
+    },
+    "output_hc_max_rel": 6.1513696891779546e-6,
+    "ple_blk1_max_rel": 2.2754518624878983e-7,
+    "qsa_blk3_6step_max_rel": {
+      "F16": 0.000057977747928816825,
+      "HadamardQ4_0": 1.4489681916529662e-6
+    },
+    "token_embd_iq4_nl_max_rel": 0.0
+  },
+  "ple_cache_stats": {
+    "cached_bytes": 5760,
+    "evictions": 0,
+    "hits": 272,
+    "misses": 80
+  },
+  "ple_layers": [
+    1
+  ],
+  "stage": "wave10_stage2c2_perf_sprint"
+}

@@ -573,6 +573,8 @@ fn main() {
         let b_qt = ctx.device().new_buffer(40_960 * 4, opts);
         let b_sc = ctx.device().new_buffer(16 * 4, opts);
         let b_sel = ctx.device().new_buffer(32 * 4, opts);
+        let b_sel_state = ctx.device().new_buffer(256 * 4, opts);
+        unsafe { std::ptr::write_bytes(b_sel_state.contents().cast::<u8>(), 0, 256 * 4) };
         let b_x = ctx.device().new_buffer(2048 * 4, opts);
         let b_out = ctx.device().new_buffer(2048 * 4, opts);
 
@@ -612,7 +614,7 @@ fn main() {
             let o_iq = (8192 + 1536 + 8192) * 4;
             let o_ag = (8192 + 1536 + 8192 + 512) * 4;
             let o_po = (8192 + 1536 + 8192 + 512 + 4096) * 4;
-            let o_pml = (8192 + 1536 + 8192 + 512 + 4096 + 16_384) * 4;
+            let o_pml = (8192 + 1536 + 8192 + 512 + 4096 + 32_768) * 4;
 
             let cb = ctx.queue().new_command_buffer();
             let enc = cb.new_compute_command_encoder();
@@ -686,6 +688,7 @@ fn main() {
                 },
                 (&b_sc, 0),
                 (&b_sel, 0),
+                (&b_sel_state, 0),
             );
             enc.memory_barrier_with_resources(&[&b_sel]);
             ctx.qsa_ple().encode_qsa_gqa(
@@ -789,9 +792,9 @@ fn main() {
     assert!(ohc_rel < 1e-4, "output_hc parity failed: {ohc_rel}");
 
     // -----------------------------------------------------------------------
-    // 2. Full 40-Layer Real-Weight Multi-Token Run: F16 KV vs Hadamard+Q4_0 KV
+    // 2. Full 40-Layer Real-Weight Multi-Token Run: Persistent vs Fast L1-Cached
     // -----------------------------------------------------------------------
-    let mut run_seq = |kv_mode: QsaKvMode| -> Vec<f32> {
+    let mut run_seq = |kv_mode: QsaKvMode, use_fast: bool| -> Vec<f32> {
         let mut st = Qwen4MetalState::new(
             ctx.device(),
             &layer_descs,
@@ -807,26 +810,48 @@ fn main() {
             st.write_ple_emb(&pe);
             let cb = ctx.queue().new_command_buffer();
             let enc = cb.new_compute_command_encoder();
-            st.encode_full_40l_forward(
-                &ctx,
-                enc,
-                weights_buf,
-                &layer_descs,
-                &qsa_layers,
-                ple_offsets.as_ref(),
-                &head,
-                tok as u32,
-                step as u32,
-                [step as i32; 4],
-                meta.rope_sections,
-                meta.rope_freq_base,
-                meta.indexer_top_k as u32,
-                meta.indexer_kpool as u32,
-                meta.n_expert as u32,
-                meta.n_expert_used as u32,
-                meta.rms_eps,
-                640,
-            );
+            if use_fast {
+                st.encode_full_40l_forward_fast(
+                    &ctx,
+                    enc,
+                    weights_buf,
+                    &layer_descs,
+                    &qsa_layers,
+                    ple_offsets.as_ref(),
+                    &head,
+                    tok as u32,
+                    step as u32,
+                    [step as i32; 4],
+                    meta.rope_sections,
+                    meta.rope_freq_base,
+                    meta.indexer_top_k as u32,
+                    meta.indexer_kpool as u32,
+                    meta.n_expert as u32,
+                    meta.n_expert_used as u32,
+                    meta.rms_eps,
+                );
+            } else {
+                st.encode_full_40l_forward(
+                    &ctx,
+                    enc,
+                    weights_buf,
+                    &layer_descs,
+                    &qsa_layers,
+                    ple_offsets.as_ref(),
+                    &head,
+                    tok as u32,
+                    step as u32,
+                    [step as i32; 4],
+                    meta.rope_sections,
+                    meta.rope_freq_base,
+                    meta.indexer_top_k as u32,
+                    meta.indexer_kpool as u32,
+                    meta.n_expert as u32,
+                    meta.n_expert_used as u32,
+                    meta.rms_eps,
+                    640,
+                );
+            }
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
@@ -839,15 +864,81 @@ fn main() {
         last_logits
     };
 
-    let logits_f16 = run_seq(QsaKvMode::F16);
-    let logits_had = run_seq(QsaKvMode::HadamardQ4_0);
+    let logits_f16_pers = run_seq(QsaKvMode::F16, false);
+    let logits_f16 = run_seq(QsaKvMode::F16, true);
+    let logits_had = run_seq(QsaKvMode::HadamardQ4_0, true);
+    let fast_vs_pers_rel = max_rel(&logits_f16_pers, &logits_f16);
     let cos_kv = cosine_sim(&logits_f16, &logits_had);
     let kld_kv = kld_softmax(&logits_f16, &logits_had);
     let arg_f16 = argmax(&logits_f16);
     let arg_had = argmax(&logits_had);
     println!(
-        "[Full 40L 5-tok] F16 argmax={arg_f16} ({:.3}) | Had+Q4_0 argmax={arg_had} ({:.3}) | cos={cos_kv:.6} | KLD={kld_kv:.6}",
+        "[Parity] Fast L1-cached vs Persistent (40L 5-tok F16): max_rel={fast_vs_pers_rel:.3e} | argmax_pers={} argmax_fast={arg_f16}",
+        argmax(&logits_f16_pers)
+    );
+    assert!(
+        fast_vs_pers_rel < 1e-3 && argmax(&logits_f16_pers) == arg_f16,
+        "fast vs persistent mismatch: rel={fast_vs_pers_rel}"
+    );
+    println!(
+        "[Full 40L 5-tok FAST] F16 argmax={arg_f16} ({:.3}) | Had+Q4_0 argmax={arg_had} ({:.3}) | cos={cos_kv:.6} | KLD={kld_kv:.6}",
         logits_f16[arg_f16], logits_had[arg_had]
+    );
+
+    // 20-run deterministic repeatability check on winning persistent no-barrier path
+    let mut rep_max_rel = 0.0f32;
+    {
+        let mut st = Qwen4MetalState::new(
+            ctx.device(),
+            &layer_descs,
+            meta.n_gdn_layers(),
+            meta.n_qsa_layers(),
+            64,
+            QsaKvMode::F16,
+            meta.n_vocab,
+        );
+        let pe = gather_ple(&test_tokens, 0);
+        let mut ref_l = Vec::new();
+        for r in 0..20 {
+            st.reset();
+            st.write_ple_emb(&pe);
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            st.encode_full_40l_forward(
+                &ctx,
+                enc,
+                weights_buf,
+                &layer_descs,
+                &qsa_layers,
+                ple_offsets.as_ref(),
+                &head,
+                test_tokens[0] as u32,
+                0,
+                [0; 4],
+                meta.rope_sections,
+                meta.rope_freq_base,
+                meta.indexer_top_k as u32,
+                meta.indexer_kpool as u32,
+                meta.n_expert as u32,
+                meta.n_expert_used as u32,
+                meta.rms_eps,
+                640,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let cur = st.read_logits(meta.n_vocab);
+            if r == 0 {
+                ref_l = cur;
+            } else {
+                rep_max_rel = rep_max_rel.max(max_rel(&ref_l, &cur));
+            }
+        }
+    }
+    println!("[Repeatability] 20x persistent no-barrier 40L: max_rel={rep_max_rel:.3e}");
+    assert_eq!(
+        rep_max_rel, 0.0,
+        "non-deterministic persistent path detected!"
     );
 
     // -----------------------------------------------------------------------
@@ -856,7 +947,8 @@ fn main() {
     let mut bench_mode = |label: &str,
                           max_ctx: usize,
                           seq_pos: u32,
-                          kv_mode: QsaKvMode|
+                          kv_mode: QsaKvMode,
+                          use_fast: bool|
      -> serde_json::Value {
         let mut st = Qwen4MetalState::new(
             ctx.device(),
@@ -873,26 +965,48 @@ fn main() {
         for i in 0..(WARMUP + ITERS) {
             let cb = ctx.queue().new_command_buffer();
             let enc = cb.new_compute_command_encoder();
-            st.encode_full_40l_forward(
-                &ctx,
-                enc,
-                weights_buf,
-                &layer_descs,
-                &qsa_layers,
-                ple_offsets.as_ref(),
-                &head,
-                test_tokens[4] as u32,
-                seq_pos,
-                [seq_pos as i32; 4],
-                meta.rope_sections,
-                meta.rope_freq_base,
-                meta.indexer_top_k as u32,
-                meta.indexer_kpool as u32,
-                meta.n_expert as u32,
-                meta.n_expert_used as u32,
-                meta.rms_eps,
-                640,
-            );
+            if use_fast {
+                st.encode_full_40l_forward_fast(
+                    &ctx,
+                    enc,
+                    weights_buf,
+                    &layer_descs,
+                    &qsa_layers,
+                    ple_offsets.as_ref(),
+                    &head,
+                    test_tokens[4] as u32,
+                    seq_pos,
+                    [seq_pos as i32; 4],
+                    meta.rope_sections,
+                    meta.rope_freq_base,
+                    meta.indexer_top_k as u32,
+                    meta.indexer_kpool as u32,
+                    meta.n_expert as u32,
+                    meta.n_expert_used as u32,
+                    meta.rms_eps,
+                );
+            } else {
+                st.encode_full_40l_forward(
+                    &ctx,
+                    enc,
+                    weights_buf,
+                    &layer_descs,
+                    &qsa_layers,
+                    ple_offsets.as_ref(),
+                    &head,
+                    test_tokens[4] as u32,
+                    seq_pos,
+                    [seq_pos as i32; 4],
+                    meta.rope_sections,
+                    meta.rope_freq_base,
+                    meta.indexer_top_k as u32,
+                    meta.indexer_kpool as u32,
+                    meta.n_expert as u32,
+                    meta.n_expert_used as u32,
+                    meta.rms_eps,
+                    640,
+                );
+            }
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
@@ -903,7 +1017,6 @@ fn main() {
         }
         let med_ms = median(times_ms);
         let tok_s = 1000.0 / med_ms;
-        // Effective active bytes: weights + sparse QSA KV read (up to 2051 tokens * 10 layers * 2 KV heads * 2 * elem_bytes)
         let n_sel_eff = (seq_pos as u64 + 1).min(2051);
         let kv_read_bytes = 10u64 * 2u64 * 2u64 * n_sel_eff * st.kv_elem_bytes;
         let idx_read_bytes = if (seq_pos + 1) / 4 > 512 {
@@ -927,6 +1040,7 @@ fn main() {
         );
         json!({
             "label": label,
+            "mode": if use_fast { "fast_l1_mega" } else { "persistent_pre_moe" },
             "max_ctx": max_ctx,
             "seq_pos": seq_pos,
             "kv_mode": format!("{kv_mode:?}"),
@@ -941,26 +1055,455 @@ fn main() {
         })
     };
 
-    let b_short = bench_mode("pos64_had_q4_0", 128, 63, QsaKvMode::HadamardQ4_0);
+    let b_short_fast = bench_mode(
+        "pos64_fast_l1_had_q4_0",
+        128,
+        63,
+        QsaKvMode::HadamardQ4_0,
+        true,
+    );
+    let b_short = bench_mode(
+        "pos64_persistent_had_q4_0",
+        128,
+        63,
+        QsaKvMode::HadamardQ4_0,
+        false,
+    );
     let b_64k = bench_mode(
-        "ctx64k_sparse_had_q4_0",
+        "ctx64k_persistent_had_q4_0",
         65_536,
         65_535,
         QsaKvMode::HadamardQ4_0,
+        false,
     );
     let b_82k = bench_mode(
-        "ctx82k_sparse_had_q4_0",
+        "ctx82k_persistent_had_q4_0",
         82_944,
         82_943,
         QsaKvMode::HadamardQ4_0,
+        false,
     );
+
+    if std::env::var("EVON_PROFILE").as_deref() == Ok("1") {
+        use evon_metal::{
+            moe::{PHASE_ATTN_POST_AND_FFN, PHASE_ATTN_PRE_ONLY, PHASE_FULL_LAYER},
+            MoeDownMergeArgs, MoeGateUpArgs, PersistentLayerStepArgs, QsaIdxScoreArgs,
+        };
+        let time_cb = |label: &str, f: &mut dyn FnMut(&metal::ComputeCommandEncoderRef)| {
+            let mut ts = Vec::with_capacity(ITERS);
+            for i in 0..(WARMUP + ITERS) {
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                f(enc);
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                if i >= WARMUP {
+                    ts.push(command_buffer_gpu_seconds(cb) * 1000.0);
+                }
+            }
+            let med = median(ts);
+            println!("[PROFILE] {label:<32} {med:7.3} ms");
+            med
+        };
+
+        let st = Qwen4MetalState::new(
+            ctx.device(),
+            &layer_descs,
+            meta.n_gdn_layers(),
+            meta.n_qsa_layers(),
+            65_536,
+            QsaKvMode::HadamardQ4_0,
+            meta.n_vocab,
+        );
+        let pe = gather_ple(&test_tokens, 4);
+        st.write_ple_emb(&pe);
+        let off_mixed = (moe_scratch_layout::OFF_MIXED * 4) as u64;
+        let off_blk_out = (moe_scratch_layout::OFF_BLK_OUT * 4) as u64;
+        let off_moe_mid = (moe_scratch_layout::OFF_MOE_MID * 4) as u64;
+        let off_exp_ids = (moe_scratch_layout::OFF_MOE_EXP_IDS * 4) as u64;
+        let off_exp_w = (moe_scratch_layout::OFF_MOE_EXP_W * 4) as u64;
+        let o_qfull = 0u64;
+        let o_k = 8192u64 * 4;
+        let o_v = (8192 + 512) * 4;
+        let o_iq_raw = (8192 + 1024) * 4;
+        let o_q = (8192 + 1536) * 4;
+        let o_gate = (8192 + 1536 + 4096) * 4;
+        let o_iq = (8192 + 1536 + 8192) * 4;
+        let o_ag = (8192 + 1536 + 8192 + 512) * 4;
+        let o_po = (8192 + 1536 + 8192 + 512 + 4096) * 4;
+        let o_pml = (8192 + 1536 + 8192 + 512 + 4096 + 32_768) * 4;
+        let kv_lb = 2u64 * 65_536 * st.kv_elem_bytes;
+        let pool_lb = (65_536 / 4) * 128 * 2;
+        let ring_lb = 4 * 128 * 4;
+
+        println!("=== PER-PHASE ISOLATED GPU PROFILE (no inter-dispatch barriers) ===");
+        let t_gdn = time_cb("30L GDN pre_moe (no bar)", &mut |enc| {
+            for (il, d) in layer_descs.iter().enumerate() {
+                if d.is_recr == 0 {
+                    continue;
+                }
+                ctx.moe().encode_persistent_layer_pre_moe(
+                    enc,
+                    &PersistentLayerStepArgs {
+                        layer_idx: il as u32,
+                        n_tgs: 32,
+                        n_expert: 256,
+                        top_k: 8,
+                        do_prev_ffn_hc_post: u32::from(il > 0),
+                        finalize_only: 0,
+                        rms_eps: meta.rms_eps,
+                        phase_mode: PHASE_FULL_LAYER,
+                    },
+                    (&st.descs_buf, 0),
+                    (weights_buf, 0),
+                    (&st.scratch, 0),
+                    (&st.conv_a, 0),
+                    (&st.conv_b, 0),
+                    (&st.ssm_state, 0),
+                    (&st.bar_state, 0),
+                    640,
+                );
+            }
+        });
+        let t_qsa_hc = time_cb("10L QSA pre+post HC (no bar)", &mut |enc| {
+            for q in &qsa_layers {
+                ctx.moe().encode_persistent_layer_pre_moe(
+                    enc,
+                    &PersistentLayerStepArgs {
+                        layer_idx: q.layer_idx as u32,
+                        n_tgs: 32,
+                        n_expert: 256,
+                        top_k: 8,
+                        do_prev_ffn_hc_post: 1,
+                        finalize_only: 0,
+                        rms_eps: meta.rms_eps,
+                        phase_mode: PHASE_ATTN_PRE_ONLY,
+                    },
+                    (&st.descs_buf, 0),
+                    (weights_buf, 0),
+                    (&st.scratch, 0),
+                    (&st.conv_a, 0),
+                    (&st.conv_b, 0),
+                    (&st.ssm_state, 0),
+                    (&st.bar_state, 0),
+                    640,
+                );
+                ctx.moe().encode_persistent_layer_pre_moe(
+                    enc,
+                    &PersistentLayerStepArgs {
+                        layer_idx: q.layer_idx as u32,
+                        n_tgs: 32,
+                        n_expert: 256,
+                        top_k: 8,
+                        do_prev_ffn_hc_post: 0,
+                        finalize_only: 0,
+                        rms_eps: meta.rms_eps,
+                        phase_mode: PHASE_ATTN_POST_AND_FFN,
+                    },
+                    (&st.descs_buf, 0),
+                    (weights_buf, 0),
+                    (&st.scratch, 0),
+                    (&st.conv_a, 0),
+                    (&st.conv_b, 0),
+                    (&st.ssm_state, 0),
+                    (&st.bar_state, 0),
+                    640,
+                );
+            }
+        });
+        let t_qsa_proj = time_cb("10L QSA qkv_idx_proj", &mut |enc| {
+            for q in &qsa_layers {
+                let qs = q.qsa_slot as u64;
+                ctx.qsa_ple().encode_qsa_qkv_idx_proj(
+                    enc,
+                    &QsaProjArgs {
+                        n_embd: 2048,
+                        q_full_dim: 8192,
+                        kv_dim: 512,
+                        idx_q_dim: 512,
+                        idx_k_dim: 128,
+                        ring_slot: 3,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (weights_buf, q.attn_q_off),
+                    (weights_buf, q.attn_k_off),
+                    (weights_buf, q.attn_v_off),
+                    (weights_buf, q.idx_q_off),
+                    (weights_buf, q.idx_k_off),
+                    (&st.scratch, off_mixed),
+                    (&st.qsa_tmp, o_qfull),
+                    (&st.qsa_tmp, o_k),
+                    (&st.qsa_tmp, o_v),
+                    (&st.qsa_tmp, o_iq_raw),
+                    (&st.idx_k_ring, qs * ring_lb),
+                );
+            }
+        });
+        let t_qsa_prep = time_cb("10L QSA prep_kv_pool (HadQ4)", &mut |enc| {
+            for q in &qsa_layers {
+                let qs = q.qsa_slot as u64;
+                ctx.qsa_ple().encode_qsa_prep(
+                    enc,
+                    &QsaPrepArgs {
+                        seq_pos: 63,
+                        max_ctx: 65_536,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        n_idx_head: 4,
+                        idx_dim: 128,
+                        kpool: 4,
+                        n_rot: 64,
+                        kv_mode: 1,
+                        rope_freq_base: meta.rope_freq_base,
+                        rms_eps: meta.rms_eps,
+                        pos: [63; 4],
+                        sections: meta.rope_sections,
+                    },
+                    (&st.qsa_tmp, o_qfull),
+                    (&st.qsa_tmp, o_k),
+                    (&st.qsa_tmp, o_v),
+                    (&st.qsa_tmp, o_iq_raw),
+                    (&st.idx_k_ring, qs * ring_lb),
+                    (weights_buf, q.q_norm_off),
+                    (weights_buf, q.k_norm_off),
+                    (weights_buf, q.idx_q_norm_off),
+                    (weights_buf, q.idx_k_norm_off),
+                    (&st.qsa_tmp, o_q),
+                    (&st.qsa_tmp, o_gate),
+                    (&st.qsa_tmp, o_iq),
+                    (&st.kv_k, qs * kv_lb),
+                    (&st.kv_v, qs * kv_lb),
+                    (&st.idx_k_pooled, qs * pool_lb),
+                );
+            }
+        });
+        let t_idx_64k = time_cb("10L QSA idx_score (64K)", &mut |enc| {
+            for q in &qsa_layers {
+                let qs = q.qsa_slot as u64;
+                ctx.qsa_ple().encode_qsa_idx_score(
+                    enc,
+                    &QsaIdxScoreArgs {
+                        n_pool: 16_384,
+                        n_idx_head: 4,
+                        idx_dim: 128,
+                        scale: 1.0 / 128.0f32.sqrt(),
+                    },
+                    (&st.qsa_tmp, o_iq),
+                    (&st.idx_k_pooled, qs * pool_lb),
+                    (&st.idx_scores, 0),
+                );
+            }
+        });
+        let t_sel_64k = time_cb("10L QSA selvec_top512 (64K)", &mut |enc| {
+            for _ in &qsa_layers {
+                ctx.qsa_ple().encode_qsa_selvec(
+                    enc,
+                    &QsaSelArgs {
+                        seq_pos: 65_535,
+                        kpool: 4,
+                        n_top_pool: 512,
+                        n_sel_padded: 2080,
+                    },
+                    (&st.idx_scores, 0),
+                    (&st.sel_idxs, 0),
+                    (&st.sel_state, 0),
+                );
+            }
+        });
+        let t_gqa_64 = time_cb("10L QSA gqa (pos=64, 1 split)", &mut |enc| {
+            for q in &qsa_layers {
+                let qs = q.qsa_slot as u64;
+                ctx.qsa_ple().encode_qsa_gqa(
+                    enc,
+                    &QsaAttnArgs {
+                        max_ctx: 65_536,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        n_sel_padded: 64,
+                        n_splits: 1,
+                        kv_mode: 1,
+                        kq_scale: 1.0 / 16.0,
+                    },
+                    (&st.qsa_tmp, o_q),
+                    (&st.qsa_tmp, o_gate),
+                    (&st.kv_k, qs * kv_lb),
+                    (&st.kv_v, qs * kv_lb),
+                    (&st.sel_idxs, 0),
+                    (&st.qsa_tmp, o_po),
+                    (&st.qsa_tmp, o_pml),
+                    (&st.qsa_tmp, o_ag),
+                );
+            }
+        });
+        let t_gqa_64k = time_cb("10L QSA gqa (64K, 8 splits)", &mut |enc| {
+            for q in &qsa_layers {
+                let qs = q.qsa_slot as u64;
+                ctx.qsa_ple().encode_qsa_gqa(
+                    enc,
+                    &QsaAttnArgs {
+                        max_ctx: 65_536,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        n_sel_padded: 2080,
+                        n_splits: 8,
+                        kv_mode: 1,
+                        kq_scale: 1.0 / 16.0,
+                    },
+                    (&st.qsa_tmp, o_q),
+                    (&st.qsa_tmp, o_gate),
+                    (&st.kv_k, qs * kv_lb),
+                    (&st.kv_v, qs * kv_lb),
+                    (&st.sel_idxs, 0),
+                    (&st.qsa_tmp, o_po),
+                    (&st.qsa_tmp, o_pml),
+                    (&st.qsa_tmp, o_ag),
+                );
+            }
+        });
+        let t_qsa_out = time_cb("10L QSA out_proj (Q5_K)", &mut |enc| {
+            for q in &qsa_layers {
+                ctx.qsa_ple().encode_qsa_out_proj(
+                    enc,
+                    &QsaOutArgs { k: 4096, n: 2048 },
+                    (weights_buf, q.attn_out_off),
+                    (&st.qsa_tmp, o_ag),
+                    (&st.scratch, off_blk_out),
+                );
+            }
+        });
+        let t_moe_gu = time_cb("40L MoE gate_up_silu", &mut |enc| {
+            for d in &layer_descs {
+                ctx.moe().encode_gate_up_silu(
+                    enc,
+                    &MoeGateUpArgs {
+                        k: 2048,
+                        n_ff: d.n_ff_exp,
+                        top_k: 8,
+                        dtype: d.moe_gate_dtype,
+                        expert_bytes: d.moe_gate_exp_bytes,
+                    },
+                    (weights_buf, d.ffn_gate_exps_off),
+                    (weights_buf, d.ffn_up_exps_off),
+                    (&st.scratch, off_mixed),
+                    (&st.scratch, off_exp_ids),
+                    (&st.scratch, off_moe_mid),
+                    32,
+                    512,
+                );
+            }
+        });
+        let t_moe_dn = time_cb("40L MoE down_merge", &mut |enc| {
+            for d in &layer_descs {
+                ctx.moe().encode_down_merge(
+                    enc,
+                    &MoeDownMergeArgs {
+                        k: d.n_ff_exp,
+                        n: 2048,
+                        top_k: 8,
+                        dtype: d.moe_down_dtype,
+                        has_shexp: 1,
+                        _pad: 0,
+                        expert_bytes: d.moe_down_exp_bytes,
+                    },
+                    (weights_buf, d.ffn_down_exps_off),
+                    (&st.scratch, off_moe_mid),
+                    (&st.scratch, off_exp_ids),
+                    (&st.scratch, off_exp_w),
+                    (&st.scratch, off_blk_out),
+                    (&st.scratch, off_blk_out),
+                    64,
+                    256,
+                );
+            }
+        });
+        let t_ple = time_cb("1L PLE proj+gate_conv", &mut |enc| {
+            let p = ple_offsets.as_ref().unwrap();
+            ctx.qsa_ple().encode_ple_proj(
+                enc,
+                &PleProjArgs {
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (weights_buf, p.key_off),
+                (weights_buf, p.value_off),
+                (&st.ple_emb_buf, 0),
+                (&st.ple_key_buf, 0),
+                (&st.ple_val_buf, 0),
+            );
+            ctx.qsa_ple().encode_ple_gate_conv(
+                enc,
+                &PleGateConvArgs {
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    conv_kernel: 4,
+                    ngram_size: 3,
+                    fuse_hc_norm: 1,
+                    rms_eps: meta.rms_eps,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (&st.ple_key_buf, 0),
+                (&st.ple_val_buf, 0),
+                (weights_buf, p.norm_key_off),
+                (weights_buf, p.norm_query_off),
+                (weights_buf, p.norm_conv_off),
+                (weights_buf, p.conv1d_off),
+                (weights_buf, layer_descs[1].hc_attn_norm_off),
+                (&st.ple_conv_state, 0),
+                (&st.scratch, 0),
+            );
+        });
+        let t_head = time_cb("output_hc + lm_head (Q5_K)", &mut |enc| {
+            ctx.qsa_ple().encode_output_hc(
+                enc,
+                &OutputHcArgs {
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    hc_lr: 256,
+                    rms_eps: meta.rms_eps,
+                },
+                (weights_buf, head.output_hc_norm_off),
+                (weights_buf, head.output_hc_down_off),
+                (weights_buf, head.output_hc_up_off),
+                (&st.scratch, 0),
+            );
+            ctx.mega().encode_mv_q5_k(
+                enc,
+                (weights_buf, head.output_weight_off),
+                (&st.scratch, off_mixed),
+                (&st.logits, 0),
+                2048,
+                248_320,
+                true,
+            );
+        });
+        let sum_pos64 = t_gdn
+            + t_qsa_hc
+            + t_qsa_proj
+            + t_qsa_prep
+            + t_gqa_64
+            + t_qsa_out
+            + t_moe_gu
+            + t_moe_dn
+            + t_ple
+            + t_head;
+        let sum_64k = sum_pos64 - t_gqa_64 + t_idx_64k + t_sel_64k + t_gqa_64k;
+        println!("[PROFILE] SUM pos=64={sum_pos64:.3} ms | SUM ctx=64K={sum_64k:.3} ms");
+    }
 
     // Quick sanity check of deterministic sparse SelectionVector helper
     let _ = qsa_build_sel_indices_ref(&[0.0; 8], 31, 4, 2048);
 
     if let Ok(json_path) = std::env::var("EVON_BENCH_JSON") {
         let report = json!({
-            "stage": "wave10_stage2c1_qwen4_full40",
+            "stage": "wave10_stage2c2_perf_sprint",
             "device": ctx.device_name(),
             "model_layers": meta.n_layers,
             "n_gdn_layers": meta.n_gdn_layers(),
@@ -977,6 +1520,8 @@ fn main() {
                 "ple_blk1_max_rel": ple_rel,
                 "qsa_blk3_6step_max_rel": qsa_par_results,
                 "output_hc_max_rel": ohc_rel,
+                "fast_l1_vs_persistent_max_rel": fast_vs_pers_rel,
+                "fast_l1_repeatability_20x_max_rel": rep_max_rel,
                 "full40_5tok_f16_vs_had_q4_0": {
                     "argmax_f16": arg_f16,
                     "argmax_had_q4_0": arg_had,
@@ -985,7 +1530,7 @@ fn main() {
                     "kld": kld_kv,
                 }
             },
-            "benchmarks": [b_short, b_64k, b_82k],
+            "benchmarks": [b_short_fast, b_short, b_64k, b_82k],
         });
         std::fs::write(&json_path, serde_json::to_string_pretty(&report).unwrap())
             .expect("write bench JSON");
