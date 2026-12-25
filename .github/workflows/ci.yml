@@ -16,7 +16,56 @@ concurrency:
 
 jobs:
   check-linux:
-    name: Linux (fmt, clippy, test, doc)
+    name: Linux (local VM — fmt, clippy, test, doc)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, ARM64, evon-local]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Rust toolchain
+        run: rustc --version && cargo --version
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --workspace
+      - name: Build docs (-D warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
+  check-macos-arm64:
+    name: macOS ARM64 (local M1 Max — Metal, clippy, test)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, evon-local]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Rust toolchain
+        run: rustc --version && cargo --version
+      - name: Validate Metal shader syntax
+        run: |
+          if xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+            mkdir -p target/metal-check
+            for f in crates/evon-metal/shaders/*.metal; do
+              base=$(basename "$f" .metal)
+              echo "Compiling $f..."
+              xcrun -sdk macosx metal -std=metal3.2 -Wall -Wextra -c "$f" -o "target/metal-check/$base.air"
+            done
+          else
+            echo "No offline xcrun metal toolchain; live Metal 3.2 compilation runs during cargo test."
+          fi
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run tests (real Apple Silicon Metal GPU)
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build -p evon-server --release
+
+  check-linux-fork-pr:
+    name: Linux (GitHub-hosted safe fork PR check)
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,31 +83,3 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps
-
-  check-macos-arm64:
-    name: macOS ARM64 (Metal, clippy, test)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Validate Metal shader syntax
-        run: |
-          if xcrun -sdk macosx -f metal >/dev/null 2>&1; then
-            mkdir -p target/metal-check
-            for f in crates/evon-metal/shaders/*.metal; do
-              base=$(basename "$f" .metal)
-              echo "Compiling $f..."
-              xcrun -sdk macosx metal -std=metal3.2 -Wall -Wextra -c "$f" -o "target/metal-check/$base.air"
-            done
-          else
-            echo "Metal toolchain not preinstalled on this runner; skipping .metal syntax check."
-          fi
-      - name: Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run tests (Metal GPU tests auto-skip if headless VM has no GPU)
-        run: cargo test --workspace
-      - name: Build release binary
-        run: cargo build -p evon-server --release
