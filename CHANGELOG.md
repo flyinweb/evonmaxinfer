@@ -5,6 +5,7 @@ All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepacha
 ## [Unreleased]
 
 ### Added
+- Wave 10 Stage 1 tail-fusion kernels: `EVDN` (`kernel_evon_rms_norm_sigmoid_mul` — 30L DeltaNet `RMSNorm + sigmoid(z) *`) and `EVFM` (`kernel_evon_ffn_merge_gated` — 40L FFN `moe + shexp * sigmoid(sg)`) with CPU references in `evon-core`, Metal kernels + live M1 Max GPU parity tests in `evon-metal`, and empirical `321.3 GB/s` bandwidth-ceiling & barrier-count profiling in `experiments/REPORT.md` (`1,909 -> 1,769` dispatches/tok, `42.85 -> 43.18 t/s`, `192/192` parity).
 - Bounded concurrency control and 2:1 tool-followup priority queue (`evon-server::queue`) with fast-fail HTTP `429 queue_full` + `Retry-After`, configurable `--queue-timeout-ms` (`503 queue_timeout`), zero-leak RAII SSE stream permit guards, and graceful `Ctrl-C`/`SIGTERM` shutdown.
 - Multi-user and multi-key API authentication (`evon-server::auth`) with `evk_` 256-bit CSPRNG keys, pure-Rust SHA-256 digest-only storage, constant-time comparison (`subtle`), atomic `0o600` persistence, per-key sliding-window RPM and `max_inflight` quotas, `/admin/keys` & `/admin/usage` endpoints (fail-closed), tenant-isolated `prompt_cache_key` derivation, and Prometheus queue/auth/per-key metrics.
 

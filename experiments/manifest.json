@@ -6,6 +6,7 @@
     "chip": "Apple M1 Max",
     "memory_gb": 64,
     "bandwidth_gbs": 400,
+    "measured_readonly_ceiling_gbs": 321.3,
     "os": "macOS 27.2.1"
   },
   "hard_gates": {
@@ -17,7 +18,11 @@
     "coding_presence_penalty": 0.0
   },
   "headline_results": {
-    "target_decode_tps_16k": 42.85,
+    "target_decode_tps_16k": 43.18,
+    "target_prefill_tps_16k": 597.27,
+    "decode_dispatches_per_token": 1769,
+    "decode_barriers_per_token": 1328,
+    "active_weights_gb_per_token": 1.92,
     "mtp_decode_tps_80k_t1": 75.75,
     "mtp_decode_tps_80k_t2_turn5": 82.47,
     "mtp_decode_tps_80k_t3_16k_out": 74.83,

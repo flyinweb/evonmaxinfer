@@ -13,7 +13,7 @@
 
 | Metric | Baseline | Evolved (Waves 0–9) | Notes |
 | :--- | ---: | ---: | :--- |
-| **16K Target-Only Decode** | `41.16 t/s` | **`42.85 t/s`** | `EVHC` + `EVBA` + `thin-dense`, `192/192 dLP=0.0` |
+| **16K Target-Only Decode** | `41.16 t/s` | **`43.18 t/s`** (`~86.4 GB/s`, `26.9%` of `321.3 GB/s` ceiling) | `EVHC`+`EVBA`+`EVDN`+`EVFM`+`thin-dense`, `-140` dispatches/tok, `192/192` |
 | **16K MTP Prefill (`n6_p5`)** | `406.89 t/s` | **`491.69–500.23 t/s`** | **`+20.8% ~ +22.9%`** (8:1 GQA `simdgroup` MMA QSA) |
 | **80K T1 Cold 64K + Tool Call** | — | **`75.75 t/s` decode / `500.81 t/s` prefill** | `Active Core 10.915 GiB`, `tool_ok=True` |
 | **80K T2 5-Turn `pi` Loop (64K→75K)** | — | **`76.5–82.47 t/s` decode** | `Active Core 11.028 GiB`, `final_edit_ok=True`, `0.0 MB` swap |
