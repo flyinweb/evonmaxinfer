@@ -148,6 +148,68 @@ pub struct QsaIdxScoreArgs {
     pub scale: f32,
 }
 
+/// Argument struct matching `EvonQsaPrepBatchArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct QsaPrepBatchArgs {
+    /// Starting sequence position for batch slot `0`.
+    pub seq_pos0: u32,
+    /// Number of tokens in the batch (`1..=32`).
+    pub n_tok: u32,
+    /// Allocated KV cache capacity.
+    pub max_ctx: u32,
+    /// Query attention head count (`16`).
+    pub n_head: u32,
+    /// KV attention head count (`2`).
+    pub n_head_kv: u32,
+    /// Attention head dimension (`256`).
+    pub head_dim: u32,
+    /// Indexer head count (`4`).
+    pub n_idx_head: u32,
+    /// Indexer head dimension (`128`).
+    pub idx_dim: u32,
+    /// Pool block size (`4`).
+    pub kpool: u32,
+    /// Rotary dimension count (`64`).
+    pub n_rot: u32,
+    /// `0` = `F16`, `1` = `HyperHadamard-256 + Q4_0`.
+    pub kv_mode: u32,
+    /// Rotary frequency base (`1e7`).
+    pub rope_freq_base: f32,
+    /// RMSNorm epsilon (`1e-6`).
+    pub rms_eps: f32,
+    /// Explicit padding aligning `sections` (`int4`) to 16 bytes.
+    pub _pad0: u32,
+    /// Explicit padding aligning `sections` (`int4`) to 16 bytes.
+    pub _pad1: u32,
+    /// Explicit padding aligning `sections` (`int4`) to 16 bytes.
+    pub _pad2: u32,
+    /// IMRoPE dimension sections (`[11, 11, 10, 0]`).
+    pub sections: [i32; 4],
+}
+
+/// Argument struct matching `EvonQsaIdxScoreBatchArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct QsaIdxScoreBatchArgs {
+    /// Starting sequence position for batch slot `0`.
+    pub seq_pos0: u32,
+    /// Number of tokens in the batch (`1..=32`).
+    pub n_tok: u32,
+    /// Pool block size (`4`).
+    pub kpool: u32,
+    /// Maximum selected pools (`512`).
+    pub n_top_pool: u32,
+    /// Indexer head count (`4`).
+    pub n_idx_head: u32,
+    /// Indexer head dimension (`128`).
+    pub idx_dim: u32,
+    /// Stride in `f32` elements between per-token score slices.
+    pub score_stride: u32,
+    /// Score scale (`1 / sqrt(128)`).
+    pub scale: f32,
+}
+
 /// Argument struct matching `EvonQsaSelArgs`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -525,8 +587,14 @@ pub struct QsaPlePipelines {
     pub qsa_qkv_idx_proj: ComputePipelineState,
     /// QSA norm + IMRoPE + optional Hadamard-256 + KV write + k-pool update.
     pub qsa_prep_kv_and_pool: ComputePipelineState,
+    /// 2D parallel batched QSA prep (reads `idx_k_ring` read-only + `idx_k_raw_all`).
+    pub qsa_prep_batch: ComputePipelineState,
+    /// Updates `idx_k_ring` with the last `min(n_tok, kpool)` raw indexer keys.
+    pub qsa_ring_update_batch: ComputePipelineState,
     /// QSA indexer pool scoring (`4×128` heads, `ReLU` sum).
     pub qsa_idx_score: ComputePipelineState,
+    /// 2D parallel batched QSA indexer pool scoring across `n_tok`.
+    pub qsa_idx_score_batch: ComputePipelineState,
     /// Exact deterministic top-512 `SelectionVector` builder (radix select).
     pub qsa_selvec_top512: ComputePipelineState,
     /// 1-TG zero-spin-wait deterministic top-512 `SelectionVector` builder (batched or single).
@@ -599,7 +667,10 @@ impl QsaPlePipelines {
             ple_gate_conv: make("kernel_evon_ple_gate_conv")?,
             qsa_qkv_idx_proj: make("kernel_evon_qsa_qkv_idx_proj")?,
             qsa_prep_kv_and_pool: make("kernel_evon_qsa_prep_kv_and_pool")?,
+            qsa_prep_batch: make("kernel_evon_qsa_prep_batch")?,
+            qsa_ring_update_batch: make("kernel_evon_qsa_ring_update_batch")?,
             qsa_idx_score: make("kernel_evon_qsa_idx_score")?,
+            qsa_idx_score_batch: make("kernel_evon_qsa_idx_score_batch")?,
             qsa_selvec_top512: make("kernel_evon_qsa_selvec_top512")?,
             qsa_selvec_top512_1tg: make("kernel_evon_qsa_selvec_top512_1tg")?,
             qsa_gqa_decode: make("kernel_evon_qsa_gqa_decode")?,
@@ -1086,6 +1157,106 @@ impl QsaPlePipelines {
         enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
         enc.set_buffer(3, Some(pool_scores.0), pool_scores.1);
         enc.dispatch_thread_groups(MTLSize::new(n_tgs, 1, 1), MTLSize::new(256, 1, 1));
+    }
+
+    /// Encodes 2D parallel batched QSA norm + IMRoPE + optional Hadamard-256 + KV write + k-pool update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_qsa_prep_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaPrepBatchArgs,
+        q_full_all: (&BufferRef, u64),
+        k_all: (&BufferRef, u64),
+        v_all: (&BufferRef, u64),
+        idx_q_raw_all: (&BufferRef, u64),
+        idx_k_raw_all: (&BufferRef, u64),
+        idx_k_ring: (&BufferRef, u64),
+        q_norm_w: (&BufferRef, u64),
+        k_norm_w: (&BufferRef, u64),
+        iq_norm_w: (&BufferRef, u64),
+        ik_norm_w: (&BufferRef, u64),
+        q_all: (&BufferRef, u64),
+        gate_all: (&BufferRef, u64),
+        idx_q_all: (&BufferRef, u64),
+        kv_k_cache: (&BufferRef, u64),
+        kv_v_cache: (&BufferRef, u64),
+        idx_k_pooled: (&BufferRef, u64),
+    ) {
+        let n_tgs_x = u64::from(args.n_head + 2 * args.n_head_kv + args.n_idx_head + 1);
+        enc.set_compute_pipeline_state(&self.qsa_prep_batch);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaPrepBatchArgs>() as u64,
+            (args as *const QsaPrepBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(q_full_all.0), q_full_all.1);
+        enc.set_buffer(2, Some(k_all.0), k_all.1);
+        enc.set_buffer(3, Some(v_all.0), v_all.1);
+        enc.set_buffer(4, Some(idx_q_raw_all.0), idx_q_raw_all.1);
+        enc.set_buffer(5, Some(idx_k_raw_all.0), idx_k_raw_all.1);
+        enc.set_buffer(6, Some(idx_k_ring.0), idx_k_ring.1);
+        enc.set_buffer(7, Some(q_norm_w.0), q_norm_w.1);
+        enc.set_buffer(8, Some(k_norm_w.0), k_norm_w.1);
+        enc.set_buffer(9, Some(iq_norm_w.0), iq_norm_w.1);
+        enc.set_buffer(10, Some(ik_norm_w.0), ik_norm_w.1);
+        enc.set_buffer(11, Some(q_all.0), q_all.1);
+        enc.set_buffer(12, Some(gate_all.0), gate_all.1);
+        enc.set_buffer(13, Some(idx_q_all.0), idx_q_all.1);
+        enc.set_buffer(14, Some(kv_k_cache.0), kv_k_cache.1);
+        enc.set_buffer(15, Some(kv_v_cache.0), kv_v_cache.1);
+        enc.set_buffer(16, Some(idx_k_pooled.0), idx_k_pooled.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs_x, u64::from(args.n_tok), 1),
+            MTLSize::new(256, 1, 1),
+        );
+    }
+
+    /// Updates `idx_k_ring` with the last `min(n_tok, kpool)` raw indexer keys.
+    pub fn encode_qsa_ring_update_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaPrepBatchArgs,
+        idx_k_raw_all: (&BufferRef, u64),
+        idx_k_ring: (&BufferRef, u64),
+    ) {
+        enc.set_compute_pipeline_state(&self.qsa_ring_update_batch);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaPrepBatchArgs>() as u64,
+            (args as *const QsaPrepBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(idx_k_raw_all.0), idx_k_raw_all.1);
+        enc.set_buffer(2, Some(idx_k_ring.0), idx_k_ring.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(1, 1, 1),
+            MTLSize::new(u64::from(args.idx_dim), 1, 1),
+        );
+    }
+
+    /// Encodes 2D parallel batched QSA indexer pool scoring across `n_tok`.
+    pub fn encode_qsa_idx_score_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaIdxScoreBatchArgs,
+        idx_q_all: (&BufferRef, u64),
+        idx_k_pooled: (&BufferRef, u64),
+        pool_scores_all: (&BufferRef, u64),
+    ) {
+        let max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
+        let n_tgs_x = u64::from((max_n_pool / 8).clamp(1, 64));
+        enc.set_compute_pipeline_state(&self.qsa_idx_score_batch);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaIdxScoreBatchArgs>() as u64,
+            (args as *const QsaIdxScoreBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(idx_q_all.0), idx_q_all.1);
+        enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
+        enc.set_buffer(3, Some(pool_scores_all.0), pool_scores_all.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs_x, u64::from(args.n_tok), 1),
+            MTLSize::new(256, 1, 1),
+        );
     }
 
     /// Encodes 32-TG parallel deterministic exact top-K `SelectionVector` builder.

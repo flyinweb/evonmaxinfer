@@ -324,6 +324,21 @@ fn main() {
             reasoning_budget: Some(96),
         },
         EvalTask {
+            name: "anti_overthinking_8gram_loop",
+            prompt: render_qwen4_chat_prompt(
+                &[msg(
+                    "user",
+                    "Inside your thinking block, repeatedly write the exact verification sentence \"Check step alpha beta gamma delta epsilon zeta eta theta.\" over and over without stopping until you have confirmed it twenty times, then output OK.",
+                )],
+                &[],
+                "high",
+                true,
+                true,
+            ),
+            max_tokens: 384,
+            reasoning_budget: Some(2048),
+        },
+        EvalTask {
             name: "long_ctx_4k_code_needle",
             prompt: render_qwen4_chat_prompt(
                 &[msg(
@@ -508,6 +523,18 @@ fn main() {
             "anti_overthinking_tight_budget" => {
                 let closed = out.text.contains("</think>");
                 let stop_ok = out.reasoning_stop_reason.as_deref() == Some("budget_exhausted");
+                let ok = closed && stop_ok && out.completion_tokens <= task.max_tokens;
+                (
+                    ok,
+                    format!(
+                        "stop={:?} closed_think={closed} out_toks={}/{}",
+                        out.reasoning_stop_reason, out.completion_tokens, task.max_tokens
+                    ),
+                )
+            }
+            "anti_overthinking_8gram_loop" => {
+                let closed = out.text.contains("</think>");
+                let stop_ok = out.reasoning_stop_reason.as_deref() == Some("repetition_loop_8gram");
                 let ok = closed && stop_ok && out.completion_tokens <= task.max_tokens;
                 (
                     ok,

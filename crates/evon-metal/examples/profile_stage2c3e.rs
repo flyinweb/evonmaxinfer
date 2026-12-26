@@ -15,8 +15,8 @@ fn main() {
     use evon_metal::{
         command_buffer_gpu_seconds, BatchLogitsMode, EvonMetalContext, ModelHeadOffsets,
         MoeDownMergeArgs, MoeGateUpArgs, PersistentMoeLayerDesc, PleGateConvArgs, PleLayerOffsets,
-        PleProjArgs, QsaAttnBatchArgs, QsaIdxScoreArgs, QsaLayerOffsets, QsaPrepArgs, QsaSelArgs,
-        QsaSelBatchArgs, Qwen4BatchScratch, Qwen4MetalState,
+        PleProjArgs, QsaAttnBatchArgs, QsaLayerOffsets, QsaSelArgs, QsaSelBatchArgs,
+        Qwen4BatchScratch, Qwen4MetalState,
     };
     use metal::MTLDispatchType;
     use serde_json::json;
@@ -276,20 +276,22 @@ fn main() {
         max_ctx,
         meta.n_vocab,
     );
-    batch.write_token_ids(&[100, 200, 300, 400, 500, 600, 700, 800]);
+    let toks: Vec<u32> = (0..32u32).map(|i| 100 + i * 37).collect();
+    batch.write_token_ids(&toks);
 
-    // Populate diverse expert IDs (worst-case all unique per token for realistic prefill overlap)
+    // Populate diverse expert IDs across all 32 batch slots
     unsafe {
         let ep = batch.exp_ids.contents().cast::<u32>();
         let wp = batch.exp_w.contents().cast::<f32>();
         let mut seen = HashSet::new();
-        for b in 0..8usize {
+        for b in 0..32usize {
             for e in 0..8usize {
-                // Mix of shared (~15%) and distinct experts to match typical B=8 coding chunks
                 let id = ((b * 7 + e * 31 + (b / 2)) % 256) as u32;
                 *ep.add(b * 16 + e) = id;
                 *wp.add(b * 16 + e) = 0.125;
-                seen.insert(id);
+                if b < 8 {
+                    seen.insert(id);
+                }
             }
         }
         println!("Synthetic B=8 expert IDs unique count: {}/64", seen.len());
@@ -332,6 +334,8 @@ fn main() {
         (3, 64, BatchLogitsMode::All),
         (8, 64, BatchLogitsMode::None),
         (8, 4096, BatchLogitsMode::None),
+        (32, 64, BatchLogitsMode::None),
+        (32, 4096, BatchLogitsMode::None),
     ] {
         let nt = n_tok as u32;
         let full_ms = {
@@ -703,70 +707,69 @@ fn main() {
             let n_top_pool = top_k_budget / kpool;
             for q in &qsa_layers {
                 let qs = q.qsa_slot as u64;
-                for b in 0..n_tok {
-                    let p_b = seq_pos + b as u32;
-                    let ring_slot = (p_b % kpool) as u64;
-                    qsa_ple.encode_copy_f32(
+                let prep_args = evon_metal::QsaPrepBatchArgs {
+                    seq_pos0: seq_pos,
+                    n_tok: nt,
+                    max_ctx: max_ctx as u32,
+                    n_head: 16,
+                    n_head_kv: 2,
+                    head_dim: 256,
+                    n_idx_head: 4,
+                    idx_dim: 128,
+                    kpool,
+                    n_rot: 64,
+                    kv_mode: QsaKvMode::HadamardQ4_0 as u32,
+                    rope_freq_base: meta.rope_freq_base,
+                    rms_eps,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                    sections: meta.rope_sections,
+                };
+                qsa_ple.encode_qsa_prep_batch(
+                    enc,
+                    &prep_args,
+                    (&batch.q_full, 0),
+                    (&batch.k, 0),
+                    (&batch.v, 0),
+                    (&batch.idx_q_raw, 0),
+                    (&batch.idx_k_raw, 0),
+                    (&state.idx_k_ring, qs * ring_layer_bytes),
+                    (&weights, q.q_norm_off),
+                    (&weights, q.k_norm_off),
+                    (&weights, q.idx_q_norm_off),
+                    (&weights, q.idx_k_norm_off),
+                    (&batch.q, 0),
+                    (&batch.gate, 0),
+                    (&batch.idx_q, 0),
+                    (&state.kv_k, qs * kv_layer_bytes),
+                    (&state.kv_v, qs * kv_layer_bytes),
+                    (&state.idx_k_pooled, qs * pooled_layer_bytes),
+                );
+                qsa_ple.encode_qsa_ring_update_batch(
+                    enc,
+                    &prep_args,
+                    (&batch.idx_k_raw, 0),
+                    (&state.idx_k_ring, qs * ring_layer_bytes),
+                );
+                let max_n_pool_idx = (seq_pos + nt) / kpool;
+                if max_n_pool_idx > n_top_pool {
+                    qsa_ple.encode_qsa_idx_score_batch(
                         enc,
-                        (&batch.idx_k_raw, (b * 128 * 4) as u64),
-                        (
-                            &state.idx_k_ring,
-                            qs * ring_layer_bytes + ring_slot * 128 * 4,
-                        ),
-                        128,
-                    );
-                    qsa_ple.encode_qsa_prep(
-                        enc,
-                        &QsaPrepArgs {
-                            seq_pos: p_b,
-                            max_ctx: max_ctx as u32,
-                            n_head: 16,
-                            n_head_kv: 2,
-                            head_dim: 256,
+                        &evon_metal::QsaIdxScoreBatchArgs {
+                            seq_pos0: seq_pos,
+                            n_tok: nt,
+                            kpool,
+                            n_top_pool,
                             n_idx_head: 4,
                             idx_dim: 128,
-                            kpool,
-                            n_rot: 64,
-                            kv_mode: QsaKvMode::HadamardQ4_0 as u32,
-                            rope_freq_base: meta.rope_freq_base,
-                            rms_eps,
-                            pos: [p_b as i32; 4],
-                            sections: meta.rope_sections,
+                            score_stride: batch.n_pools_max as u32,
+                            scale: 1.0 / 128.0f32.sqrt(),
                         },
-                        (&batch.q_full, (b * 8192 * 4) as u64),
-                        (&batch.k, (b * 512 * 4) as u64),
-                        (&batch.v, (b * 512 * 4) as u64),
-                        (&batch.idx_q_raw, (b * 512 * 4) as u64),
-                        (&state.idx_k_ring, qs * ring_layer_bytes),
-                        (&weights, q.q_norm_off),
-                        (&weights, q.k_norm_off),
-                        (&weights, q.idx_q_norm_off),
-                        (&weights, q.idx_k_norm_off),
-                        (&batch.q, (b * 4096 * 4) as u64),
-                        (&batch.gate, (b * 4096 * 4) as u64),
-                        (&batch.idx_q, (b * 512 * 4) as u64),
-                        (&state.kv_k, qs * kv_layer_bytes),
-                        (&state.kv_v, qs * kv_layer_bytes),
+                        (&batch.idx_q, 0),
                         (&state.idx_k_pooled, qs * pooled_layer_bytes),
+                        (&batch.idx_scores, 0),
                     );
-                }
-                for b in 0..n_tok {
-                    let n_kv = seq_pos + b as u32 + 1;
-                    let n_pool = n_kv / kpool;
-                    if n_pool > n_top_pool {
-                        qsa_ple.encode_qsa_idx_score(
-                            enc,
-                            &QsaIdxScoreArgs {
-                                n_pool,
-                                n_idx_head: 4,
-                                idx_dim: 128,
-                                scale: 1.0 / 128.0f32.sqrt(),
-                            },
-                            (&batch.idx_q, (b * 512 * 4) as u64),
-                            (&state.idx_k_pooled, qs * pooled_layer_bytes),
-                            (&batch.idx_scores, (b * batch.n_pools_max * 4) as u64),
-                        );
-                    }
                 }
                 let n_kv_0 = seq_pos + 1;
                 let n_pool_0 = n_kv_0 / kpool;
