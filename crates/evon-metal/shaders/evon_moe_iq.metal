@@ -2390,3 +2390,835 @@ kernel void kernel_evon_moe_dn_reduce_add(
     }
     blk_out[ulong(b) * ulong(n) + row] = s;
 }
+
+// ===========================================================================
+// Stage 2C-4E: Inline-Routed MoE GU (B<=8, -40 barriers!), Constant-LUT IQ1,
+// and Persistent Compact 128-TG Expert-Grouped MoE GU (B>=9, 0 empty TGs!)
+// ===========================================================================
+
+struct EvonMoeGateUpRoutedArgs {
+    uint k;
+    uint n_ff;
+    uint top_k;
+    uint dtype;
+    uint n_expert;
+    uint _pad0;
+    uint64_t expert_bytes;
+};
+
+// Bit-exact match to kernel_evon_moe_route_top8_batch (single simdgroup 0).
+inline void eviq_route_top8_sg0(
+        device const float *lb,
+        uint n_expert,
+        uint top_k,
+        threadgroup uint *tg_ids,
+        threadgroup float *tg_w,
+        uint lane) {
+    float p_reg[8];
+    float local_max = -INFINITY;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint idx = j * 32u + lane;
+        const float v = (idx < n_expert) ? lb[idx] : -INFINITY;
+        p_reg[j] = v;
+        local_max = max(local_max, v);
+    }
+    const float max_v = simd_max(local_max);
+    float local_sum = 0.0f;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint idx = j * 32u + lane;
+        const float e = (idx < n_expert) ? exp(p_reg[j] - max_v) : 0.0f;
+        p_reg[j] = e;
+        local_sum += e;
+    }
+    const float inv_sum = 1.0f / simd_sum(local_sum);
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint idx = j * 32u + lane;
+        p_reg[j] = (idx < n_expert) ? (p_reg[j] * inv_sum) : -2.0f;
+    }
+    float w_sum = 0.0f;
+    for (uint k = 0u; k < top_k; ++k) {
+        float best_p = -1.0f;
+        uint best_i = 0xFFFFFFFFu;
+        uint best_j = 0u;
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const float p = p_reg[j];
+            if (p > best_p) {
+                best_p = p;
+                best_i = j * 32u + lane;
+                best_j = j;
+            }
+        }
+        const float g_max = simd_max(best_p);
+        const uint g_idx = simd_min((best_p == g_max) ? best_i : 0xFFFFFFFFu);
+        if (best_i == g_idx) p_reg[best_j] = -2.0f;
+        if (lane == 0u) {
+            tg_ids[k] = g_idx;
+            tg_w[k] = g_max;
+            w_sum += g_max;
+        }
+    }
+    if (lane == 0u) {
+        const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
+        for (uint k = 0u; k < top_k; ++k) tg_w[k] *= inv_w;
+    }
+}
+
+inline float eviq_iq1_s_sub32_const(
+        device const uchar *blk,
+        uint ib32,
+        thread const float4 *y4,
+        float sumy) {
+    const float d0 = float(*(device const half *)blk);
+    device const ushort *qs16 = (device const ushort *)(blk + 2u + ib32 * 4u);
+    const ushort q01 = qs16[0];
+    const ushort q23 = qs16[1];
+    const ushort qh0 = *(device const ushort *)(blk + 34u + ib32 * 2u);
+
+    const uint g1 = EVON_IQ1S_GRID_GPU[(q01 & 0xFFu) | ((qh0 << 8u) & 0x700u)];
+    const uint g2 = EVON_IQ1S_GRID_GPU[(q01 >> 8u)   | ((qh0 << 5u) & 0x700u)];
+    const uint g3 = EVON_IQ1S_GRID_GPU[(q23 & 0xFFu) | ((qh0 << 2u) & 0x700u)];
+    const uint g4 = EVON_IQ1S_GRID_GPU[(q23 >> 8u)   | ((qh0 >> 1u) & 0x700u)];
+
+    const float sum =
+        eviq_iq1_dot8(y4[0], y4[1], g1) +
+        eviq_iq1_dot8(y4[2], y4[3], g2) +
+        eviq_iq1_dot8(y4[4], y4[5], g3) +
+        eviq_iq1_dot8(y4[6], y4[7], g4);
+    const float delta_adj = (qh0 & 0x8000u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+    return d0 * fma(sumy, delta_adj, sum) * float(2u * ((qh0 >> 12u) & 7u) + 1u);
+}
+
+inline float eviq_iq1_m_sub32_const(
+        device const uchar *blk,
+        uint ib32,
+        thread const float4 *y4,
+        float4 sumy) {
+    device const ushort *qs16 = (device const ushort *)(blk + ib32 * 4u);
+    device const ushort *qh16 = (device const ushort *)(blk + 32u + ib32 * 2u);
+    device const ushort *sc   = (device const ushort *)(blk + 48u);
+
+    const ushort sc0 = sc[0], sc1 = sc[1], sc2 = sc[2], sc3 = sc[3];
+    const ushort scale_u16 = (sc0 >> 12u) | ((sc1 >> 8u) & 0x00F0u) | ((sc2 >> 4u) & 0x0F00u) | (sc3 & 0xF000u);
+    const float d0 = float(as_type<half>(scale_u16));
+    const ushort scw = (ib32 < 2u) ? sc0 : ((ib32 < 4u) ? sc1 : ((ib32 < 6u) ? sc2 : sc3));
+
+    const ushort q01  = qs16[0];
+    const ushort q23  = qs16[1];
+    const ushort qh01 = qh16[0];
+    const uint qh0 = uint(qh01 & 0xFFu);
+    const uint qh1 = uint(qh01 >> 8u);
+
+    const uint g1 = EVON_IQ1S_GRID_GPU[(q01 & 0xFFu) | ((qh0 << 8u) & 0x700u)];
+    const uint g2 = EVON_IQ1S_GRID_GPU[(q01 >> 8u)   | ((qh0 << 4u) & 0x700u)];
+    const uint g3 = EVON_IQ1S_GRID_GPU[(q23 & 0xFFu) | ((qh1 << 8u) & 0x700u)];
+    const uint g4 = EVON_IQ1S_GRID_GPU[(q23 >> 8u)   | ((qh1 << 4u) & 0x700u)];
+
+    const float sum0 = eviq_iq1_dot8(y4[0], y4[1], g1) + eviq_iq1_dot8(y4[2], y4[3], g2);
+    const float sum1 = eviq_iq1_dot8(y4[4], y4[5], g3) + eviq_iq1_dot8(y4[6], y4[7], g4);
+
+    const float delta1 = fma(sumy.x, (qh0 & 0x08u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA),
+                             sumy.y * ((qh0 & 0x80u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA)));
+    const float delta2 = fma(sumy.z, (qh1 & 0x08u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA),
+                             sumy.w * ((qh1 & 0x80u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA)));
+    const uint sh = 6u * (ib32 & 1u);
+    return d0 * fma(sum0 + delta1, float(2u * ((scw >> sh) & 7u) + 1u),
+                    (sum1 + delta2) * float(2u * ((scw >> (sh + 3u)) & 7u) + 1u));
+}
+
+// --- Inline-routed IQ2_XXS gate+up+SiLU ---
+kernel void kernel_evon_moe_gu_iq2_xxs_routed(
+        constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
+        device const uchar *w_gate             [[buffer(1)]],
+        device const uchar *w_up               [[buffer(2)]],
+        device const float *mixed_in           [[buffer(3)]],
+        device const float *router_logits      [[buffer(4)]],
+        device uint *exp_ids_out               [[buffer(5)]],
+        device float *exp_w_out                [[buffer(6)]],
+        device float *moe_mid_out              [[buffer(7)]],
+        uint2 tg_id [[threadgroup_position_in_grid]],
+        uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid    [[thread_index_in_threadgroup]],
+        uint2 tpg2  [[threads_per_threadgroup]],
+        uint sg     [[simdgroup_index_in_threadgroup]],
+        uint n_sg   [[simdgroups_per_threadgroup]],
+        uint lane   [[thread_index_in_simdgroup]]) {
+    const uint tpg = tpg2.x;
+    const uint b = tg_id.y;
+    threadgroup ushort4 tg_grid_h[512];
+    threadgroup ushort4 tg_sgn_h[256];
+    threadgroup uint tg_ids[16];
+    threadgroup float tg_w[16];
+
+    eviq_init_iq2_h4_lut<256u>(EVON_IQ2XXS_GRID, tg_grid_h, tg_sgn_h, tid, tpg);
+    if (sg == 0u) {
+        eviq_route_top8_sg0(
+            router_logits + ulong(b) * ulong(args.n_expert),
+            args.n_expert,
+            args.top_k,
+            tg_ids,
+            tg_w,
+            lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg_id.x == 0u && sg == 0u && lane < args.top_k) {
+        exp_ids_out[ulong(b) * 16ul + lane] = tg_ids[lane];
+        exp_w_out[ulong(b) * 16ul + lane] = tg_w[lane];
+    }
+
+    const uint k = args.k;
+    const uint n_ff = args.n_ff;
+    device const float *x_b = mixed_in + ulong(b) * ulong(k);
+    device float *mid_b = moe_mid_out + ulong(b) * ulong(args.top_k * n_ff);
+    const uint total_sg = n_tgs.x * n_sg;
+    const uint sg_g = tg_id.x * n_sg + sg;
+    const uint pairs_per_exp = (n_ff + 1u) >> 1u;
+    const uint total_pairs = args.top_k * pairs_per_exp;
+    const uint nb32 = k >> 5u;
+    const ulong rb = ulong(k >> 8u) * 66ul;
+
+    for (uint pidx = sg_g; pidx < total_pairs; pidx += total_sg) {
+        const uint slot = pidx / pairs_per_exp;
+        const uint row0 = (pidx - slot * pairs_per_exp) << 1u;
+        const uint eid = tg_ids[slot];
+        const ulong base_off = ulong(eid) * args.expert_bytes;
+        device const uchar *wg = w_gate + base_off;
+        device const uchar *wu = w_up + base_off;
+        const bool has1 = (row0 + 1u < n_ff);
+        float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+        for (uint ib32 = lane; ib32 < nb32; ib32 += 32u) {
+            const uint s = ib32 & 7u;
+            const ulong boff = ulong(ib32 >> 3u) * 66ul;
+            device const float4 *x4 = (device const float4 *)(x_b + (ib32 << 5u));
+            device const uchar *bg0 = wg + ulong(row0) * rb + boff;
+            device const uchar *bu0 = wu + ulong(row0) * rb + boff;
+            device const uchar *bg1 = wg + ulong(row0 + 1u) * rb + boff;
+            device const uchar *bu1 = wu + ulong(row0 + 1u) * rb + boff;
+            const float dg0 = float(*(device const half *)bg0);
+            const float du0 = float(*(device const half *)bu0);
+            const float dg1 = has1 ? float(*(device const half *)bg1) : 0.0f;
+            const float du1 = has1 ? float(*(device const half *)bu1) : 0.0f;
+            device const ushort *qg0 = (device const ushort *)(bg0 + 2u + s * 8u);
+            device const ushort *qu0 = (device const ushort *)(bu0 + 2u + s * 8u);
+            const uint g0_a0 = uint(qg0[0]) | (uint(qg0[1]) << 16u);
+            const uint g0_a1 = uint(qg0[2]) | (uint(qg0[3]) << 16u);
+            const uint u0_a0 = uint(qu0[0]) | (uint(qu0[1]) << 16u);
+            const uint u0_a1 = uint(qu0[2]) | (uint(qu0[3]) << 16u);
+            uint g1_a0 = 0u, g1_a1 = 0u, u1_a0 = 0u, u1_a1 = 0u;
+            if (has1) {
+                device const ushort *qg1 = (device const ushort *)(bg1 + 2u + s * 8u);
+                device const ushort *qu1 = (device const ushort *)(bu1 + 2u + s * 8u);
+                g1_a0 = uint(qg1[0]) | (uint(qg1[1]) << 16u);
+                g1_a1 = uint(qg1[2]) | (uint(qg1[3]) << 16u);
+                u1_a0 = uint(qu1[0]) | (uint(qu1[1]) << 16u);
+                u1_a1 = uint(qu1[2]) | (uint(qu1[3]) << 16u);
+            }
+            float sg0 = 0.0f, su0 = 0.0f, sg1 = 0.0f, su1 = 0.0f;
+            #pragma unroll
+            for (uint l = 0u; l < 4u; ++l) {
+                const float4 ya = x4[2u * l + 0u];
+                const float4 yb = x4[2u * l + 1u];
+                const uint sh0 = 8u * l, sh1 = 7u * l;
+                {
+                    const uint gi = ((g0_a0 >> sh0) & 0xFFu) << 1u;
+                    const uint si = ((g0_a1 >> sh1) & 127u) << 1u;
+                    sg0 = fma(dot(ya, float4(as_type<half4>(tg_grid_h[gi] ^ tg_sgn_h[si]))), 1.0f, sg0);
+                    sg0 = fma(dot(yb, float4(as_type<half4>(tg_grid_h[gi + 1u] ^ tg_sgn_h[si + 1u]))), 1.0f, sg0);
+                }
+                {
+                    const uint gi = ((u0_a0 >> sh0) & 0xFFu) << 1u;
+                    const uint si = ((u0_a1 >> sh1) & 127u) << 1u;
+                    su0 = fma(dot(ya, float4(as_type<half4>(tg_grid_h[gi] ^ tg_sgn_h[si]))), 1.0f, su0);
+                    su0 = fma(dot(yb, float4(as_type<half4>(tg_grid_h[gi + 1u] ^ tg_sgn_h[si + 1u]))), 1.0f, su0);
+                }
+                if (has1) {
+                    const uint gi1 = ((g1_a0 >> sh0) & 0xFFu) << 1u;
+                    const uint si1 = ((g1_a1 >> sh1) & 127u) << 1u;
+                    sg1 = fma(dot(ya, float4(as_type<half4>(tg_grid_h[gi1] ^ tg_sgn_h[si1]))), 1.0f, sg1);
+                    sg1 = fma(dot(yb, float4(as_type<half4>(tg_grid_h[gi1 + 1u] ^ tg_sgn_h[si1 + 1u]))), 1.0f, sg1);
+                    const uint ui1 = ((u1_a0 >> sh0) & 0xFFu) << 1u;
+                    const uint usi1 = ((u1_a1 >> sh1) & 127u) << 1u;
+                    su1 = fma(dot(ya, float4(as_type<half4>(tg_grid_h[ui1] ^ tg_sgn_h[usi1]))), 1.0f, su1);
+                    su1 = fma(dot(yb, float4(as_type<half4>(tg_grid_h[ui1 + 1u] ^ tg_sgn_h[usi1 + 1u]))), 1.0f, su1);
+                }
+            }
+            ag0 = fma(dg0 * (0.5f + float(g0_a1 >> 28u)) * 0.25f, sg0, ag0);
+            au0 = fma(du0 * (0.5f + float(u0_a1 >> 28u)) * 0.25f, su0, au0);
+            if (has1) {
+                ag1 = fma(dg1 * (0.5f + float(g1_a1 >> 28u)) * 0.25f, sg1, ag1);
+                au1 = fma(du1 * (0.5f + float(u1_a1 >> 28u)) * 0.25f, su1, au1);
+            }
+        }
+        const float g0 = simd_sum(ag0), g1 = simd_sum(ag1), u0 = simd_sum(au0), u1 = simd_sum(au1);
+        if (lane == 0u) {
+            const uint out_base = slot * n_ff + row0;
+            mid_b[out_base] = eviq_silu(g0) * u0;
+            if (has1) mid_b[out_base + 1u] = eviq_silu(g1) * u1;
+        }
+    }
+}
+
+template <uint DTYPE, uint BLOCK_BYTES, bool USE_CONST_LUT>
+inline void eviq_gate_up_iq1_routed_impl(
+        constant EvonMoeGateUpRoutedArgs &args,
+        device const uchar *w_gate,
+        device const uchar *w_up,
+        device const float *mixed_in,
+        device const float *router_logits,
+        device uint *exp_ids_out,
+        device float *exp_w_out,
+        device float *moe_mid_out,
+        threadgroup uint *tg_iq1,
+        threadgroup uint *tg_ids,
+        threadgroup float *tg_w,
+        uint2 tg_id,
+        uint2 n_tgs,
+        uint tid,
+        uint tpg,
+        uint sg,
+        uint n_sg,
+        uint lane) {
+    const uint b = tg_id.y;
+    if (!USE_CONST_LUT) {
+        for (uint i = tid; i < 2048u; i += tpg) tg_iq1[i] = EVON_IQ1S_GRID_GPU[i];
+    }
+    if (sg == 0u) {
+        eviq_route_top8_sg0(
+            router_logits + ulong(b) * ulong(args.n_expert),
+            args.n_expert,
+            args.top_k,
+            tg_ids,
+            tg_w,
+            lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg_id.x == 0u && sg == 0u && lane < args.top_k) {
+        exp_ids_out[ulong(b) * 16ul + lane] = tg_ids[lane];
+        exp_w_out[ulong(b) * 16ul + lane] = tg_w[lane];
+    }
+
+    const uint k = args.k;
+    const uint n_ff = args.n_ff;
+    device const float *x_b = mixed_in + ulong(b) * ulong(k);
+    device float *mid_b = moe_mid_out + ulong(b) * ulong(args.top_k * n_ff);
+    const uint total_sg = n_tgs.x * n_sg;
+    const uint sg_g = tg_id.x * n_sg + sg;
+    const uint pairs_per_exp = (n_ff + 1u) >> 1u;
+    const uint total_pairs = args.top_k * pairs_per_exp;
+    const uint nb32 = k >> 5u;
+    const ulong rb = ulong(k >> 8u) * ulong(BLOCK_BYTES);
+
+    for (uint pidx = sg_g; pidx < total_pairs; pidx += total_sg) {
+        const uint slot = pidx / pairs_per_exp;
+        const uint row0 = (pidx - slot * pairs_per_exp) << 1u;
+        const uint eid = tg_ids[slot];
+        const ulong base_off = ulong(eid) * args.expert_bytes;
+        device const uchar *wg = w_gate + base_off;
+        device const uchar *wu = w_up + base_off;
+        const bool has1 = (row0 + 1u < n_ff);
+        float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+
+        for (uint ib32 = lane; ib32 < nb32; ib32 += 32u) {
+            const uint s = ib32 & 7u;
+            device const float4 *x4 = (device const float4 *)(x_b + (ib32 << 5u));
+            float4 y4[8];
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) y4[j] = x4[j];
+            const ulong boff = ulong(ib32 >> 3u) * ulong(BLOCK_BYTES);
+            const ulong r0o = ulong(row0) * rb + boff;
+            const ulong r1o = ulong(row0 + 1u) * rb + boff;
+            if (DTYPE == EVON_DTYPE_IQ1_S) {
+                const float4 sy = ((y4[0] + y4[1]) + (y4[2] + y4[3])) + ((y4[4] + y4[5]) + (y4[6] + y4[7]));
+                const float sumy = (sy.x + sy.y) + (sy.z + sy.w);
+                if (USE_CONST_LUT) {
+                    ag0 += eviq_iq1_s_sub32_const(wg + r0o, s, y4, sumy);
+                    au0 += eviq_iq1_s_sub32_const(wu + r0o, s, y4, sumy);
+                    if (has1) {
+                        ag1 += eviq_iq1_s_sub32_const(wg + r1o, s, y4, sumy);
+                        au1 += eviq_iq1_s_sub32_const(wu + r1o, s, y4, sumy);
+                    }
+                } else {
+                    ag0 += eviq_iq1_s_sub32_tg(wg + r0o, s, y4, sumy, tg_iq1);
+                    au0 += eviq_iq1_s_sub32_tg(wu + r0o, s, y4, sumy, tg_iq1);
+                    if (has1) {
+                        ag1 += eviq_iq1_s_sub32_tg(wg + r1o, s, y4, sumy, tg_iq1);
+                        au1 += eviq_iq1_s_sub32_tg(wu + r1o, s, y4, sumy, tg_iq1);
+                    }
+                }
+            } else {
+                const float4 s0 = y4[0] + y4[1], s1 = y4[2] + y4[3], s2 = y4[4] + y4[5], s3 = y4[6] + y4[7];
+                const float4 sumy = float4((s0.x + s0.y) + (s0.z + s0.w), (s1.x + s1.y) + (s1.z + s1.w),
+                                           (s2.x + s2.y) + (s2.z + s2.w), (s3.x + s3.y) + (s3.z + s3.w));
+                if (USE_CONST_LUT) {
+                    ag0 += eviq_iq1_m_sub32_const(wg + r0o, s, y4, sumy);
+                    au0 += eviq_iq1_m_sub32_const(wu + r0o, s, y4, sumy);
+                    if (has1) {
+                        ag1 += eviq_iq1_m_sub32_const(wg + r1o, s, y4, sumy);
+                        au1 += eviq_iq1_m_sub32_const(wu + r1o, s, y4, sumy);
+                    }
+                } else {
+                    ag0 += eviq_iq1_m_sub32_tg(wg + r0o, s, y4, sumy, tg_iq1);
+                    au0 += eviq_iq1_m_sub32_tg(wu + r0o, s, y4, sumy, tg_iq1);
+                    if (has1) {
+                        ag1 += eviq_iq1_m_sub32_tg(wg + r1o, s, y4, sumy, tg_iq1);
+                        au1 += eviq_iq1_m_sub32_tg(wu + r1o, s, y4, sumy, tg_iq1);
+                    }
+                }
+            }
+        }
+        const float g0 = simd_sum(ag0), g1 = simd_sum(ag1), u0 = simd_sum(au0), u1 = simd_sum(au1);
+        if (lane == 0u) {
+            const uint out_base = slot * n_ff + row0;
+            mid_b[out_base] = eviq_silu(g0) * u0;
+            if (has1) mid_b[out_base + 1u] = eviq_silu(g1) * u1;
+        }
+    }
+}
+
+kernel void kernel_evon_moe_gu_iq1_s_routed(
+        constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const float *router_logits [[buffer(4)]],
+        device uint *exp_ids_out [[buffer(5)]], device float *exp_w_out [[buffer(6)]],
+        device float *moe_mid_out [[buffer(7)]],
+        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_iq1[2048];
+    threadgroup uint tg_ids[16];
+    threadgroup float tg_w[16];
+    eviq_gate_up_iq1_routed_impl<EVON_DTYPE_IQ1_S, 50u, false>(
+        args, w_gate, w_up, mixed_in, router_logits, exp_ids_out, exp_w_out, moe_mid_out,
+        tg_iq1, tg_ids, tg_w, tg_id, n_tgs, tid, tpg2.x, sg, n_sg, lane);
+}
+
+kernel void kernel_evon_moe_gu_iq1_m_routed(
+        constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const float *router_logits [[buffer(4)]],
+        device uint *exp_ids_out [[buffer(5)]], device float *exp_w_out [[buffer(6)]],
+        device float *moe_mid_out [[buffer(7)]],
+        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_iq1[2048];
+    threadgroup uint tg_ids[16];
+    threadgroup float tg_w[16];
+    eviq_gate_up_iq1_routed_impl<EVON_DTYPE_IQ1_M, 56u, false>(
+        args, w_gate, w_up, mixed_in, router_logits, exp_ids_out, exp_w_out, moe_mid_out,
+        tg_iq1, tg_ids, tg_w, tg_id, n_tgs, tid, tpg2.x, sg, n_sg, lane);
+}
+
+// Constant-cache LUT variants (0 KiB tg_lut, 0 copy loop!) for clean A/B benchmarking.
+kernel void kernel_evon_moe_gu_iq1_s_const(
+        constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const float *router_logits [[buffer(4)]],
+        device uint *exp_ids_out [[buffer(5)]], device float *exp_w_out [[buffer(6)]],
+        device float *moe_mid_out [[buffer(7)]],
+        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_iq1[1]; // unused
+    threadgroup uint tg_ids[16];
+    threadgroup float tg_w[16];
+    eviq_gate_up_iq1_routed_impl<EVON_DTYPE_IQ1_S, 50u, true>(
+        args, w_gate, w_up, mixed_in, router_logits, exp_ids_out, exp_w_out, moe_mid_out,
+        tg_iq1, tg_ids, tg_w, tg_id, n_tgs, tid, tpg2.x, sg, n_sg, lane);
+}
+
+kernel void kernel_evon_moe_gu_iq1_m_const(
+        constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const float *router_logits [[buffer(4)]],
+        device uint *exp_ids_out [[buffer(5)]], device float *exp_w_out [[buffer(6)]],
+        device float *moe_mid_out [[buffer(7)]],
+        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_iq1[1]; // unused
+    threadgroup uint tg_ids[16];
+    threadgroup float tg_w[16];
+    eviq_gate_up_iq1_routed_impl<EVON_DTYPE_IQ1_M, 56u, true>(
+        args, w_gate, w_up, mixed_in, router_logits, exp_ids_out, exp_w_out, moe_mid_out,
+        tg_iq1, tg_ids, tg_w, tg_id, n_tgs, tid, tpg2.x, sg, n_sg, lane);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent compact 128-TG expert-grouped MoE GU for n_tok >= 9!
+// Zero empty TGs, decodes each active expert weight row ONCE per 4-token chunk,
+// writes directly to moe_mid (0 extra buffers, 0 reduce pass!).
+// Grid: (128, 1, 1) x (128, 1, 1)
+// ---------------------------------------------------------------------------
+template <uint DTYPE, uint BLOCK_BYTES>
+inline void eviq_gu_grp_iq1_impl(
+        constant EvonMoeGateUpArgs &args,
+        device const uchar *w_gate,
+        device const uchar *w_up,
+        device const float *mixed_in,
+        device const uint *moe_grp,
+        device float *moe_mid_out,
+        threadgroup uint *tg_iq1,
+        uint tg_id,
+        uint n_tgs,
+        uint tid,
+        uint tpg,
+        uint sg,
+        uint n_sg,
+        uint lane) {
+    for (uint i = tid; i < 2048u; i += tpg) tg_iq1[i] = EVON_IQ1S_GRID_GPU[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint n_active = moe_grp[768];
+    const uint k = args.k;
+    const uint n_ff = args.n_ff;
+    const uint pairs_per_exp = (n_ff + 1u) >> 1u;
+    const uint total_work = n_active * pairs_per_exp;
+    const uint total_sg = n_tgs * n_sg;
+    const uint sg_g = tg_id * n_sg + sg;
+    const uint nb32 = k >> 5u;
+    const ulong rb = ulong(k >> 8u) * ulong(BLOCK_BYTES);
+
+    for (uint w = sg_g; w < total_work; w += total_sg) {
+        const uint aidx = w / pairs_per_exp;
+        const uint row0 = (w - aidx * pairs_per_exp) << 1u;
+        const bool has1 = (row0 + 1u < n_ff);
+        const uint eid = moe_grp[512u + aidx];
+        const uint cnt = moe_grp[eid];
+        const uint off = moe_grp[256u + eid];
+        const ulong base_off = ulong(eid) * args.expert_bytes;
+        device const uchar *wg = w_gate + base_off;
+        device const uchar *wu = w_up + base_off;
+
+        for (uint c0 = 0u; c0 < cnt; c0 += 4u) {
+            const uint n_c = min(4u, cnt - c0);
+            uint toks[4] = {0u, 0u, 0u, 0u};
+            uint slots[4] = {0u, 0u, 0u, 0u};
+            #pragma unroll
+            for (uint t = 0u; t < 4u; ++t) {
+                if (t < n_c) {
+                    const uint packed = moe_grp[1024u + off + c0 + t];
+                    toks[t] = packed >> 4u;
+                    slots[t] = packed & 15u;
+                }
+            }
+            float ag0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float ag1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float au0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float au1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            for (uint ib32 = lane; ib32 < nb32; ib32 += 32u) {
+                const uint s = ib32 & 7u;
+                const ulong boff = ulong(ib32 >> 3u) * ulong(BLOCK_BYTES);
+                const ulong r0o = ulong(row0) * rb + boff;
+                const ulong r1o = ulong(row0 + 1u) * rb + boff;
+
+                if (DTYPE == EVON_DTYPE_IQ1_S) {
+                    device const uchar *bg0 = wg + r0o, *bu0 = wu + r0o;
+                    device const uchar *bg1 = wg + r1o, *bu1 = wu + r1o;
+                    const float dg0 = float(*(device const half *)bg0), du0 = float(*(device const half *)bu0);
+                    const float dg1 = has1 ? float(*(device const half *)bg1) : 0.0f;
+                    const float du1 = has1 ? float(*(device const half *)bu1) : 0.0f;
+                    device const ushort *qsg0 = (device const ushort *)(bg0 + 2u + s * 4u);
+                    device const ushort *qsu0 = (device const ushort *)(bu0 + 2u + s * 4u);
+                    const ushort qhg0 = *(device const ushort *)(bg0 + 34u + s * 2u);
+                    const ushort qhu0 = *(device const ushort *)(bu0 + 34u + s * 2u);
+                    const uint gg0[4] = {
+                        tg_iq1[(qsg0[0] & 0xFFu) | ((qhg0 << 8u) & 0x700u)],
+                        tg_iq1[(qsg0[0] >> 8u)   | ((qhg0 << 5u) & 0x700u)],
+                        tg_iq1[(qsg0[1] & 0xFFu) | ((qhg0 << 2u) & 0x700u)],
+                        tg_iq1[(qsg0[1] >> 8u)   | ((qhg0 >> 1u) & 0x700u)]
+                    };
+                    const uint gu0[4] = {
+                        tg_iq1[(qsu0[0] & 0xFFu) | ((qhu0 << 8u) & 0x700u)],
+                        tg_iq1[(qsu0[0] >> 8u)   | ((qhu0 << 5u) & 0x700u)],
+                        tg_iq1[(qsu0[1] & 0xFFu) | ((qhu0 << 2u) & 0x700u)],
+                        tg_iq1[(qsu0[1] >> 8u)   | ((qhu0 >> 1u) & 0x700u)]
+                    };
+                    const float sg0_m = dg0 * float(2u * ((qhg0 >> 12u) & 7u) + 1u);
+                    const float su0_m = du0 * float(2u * ((qhu0 >> 12u) & 7u) + 1u);
+                    const float dg0_adj = (qhg0 & 0x8000u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+                    const float du0_adj = (qhu0 & 0x8000u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+
+                    uint gg1[4] = {0u, 0u, 0u, 0u}, gu1[4] = {0u, 0u, 0u, 0u};
+                    float sg1_m = 0.0f, su1_m = 0.0f, dg1_adj = 0.0f, du1_adj = 0.0f;
+                    if (has1) {
+                        device const ushort *qsg1 = (device const ushort *)(bg1 + 2u + s * 4u);
+                        device const ushort *qsu1 = (device const ushort *)(bu1 + 2u + s * 4u);
+                        const ushort qhg1 = *(device const ushort *)(bg1 + 34u + s * 2u);
+                        const ushort qhu1 = *(device const ushort *)(bu1 + 34u + s * 2u);
+                        gg1[0] = tg_iq1[(qsg1[0] & 0xFFu) | ((qhg1 << 8u) & 0x700u)];
+                        gg1[1] = tg_iq1[(qsg1[0] >> 8u)   | ((qhg1 << 5u) & 0x700u)];
+                        gg1[2] = tg_iq1[(qsg1[1] & 0xFFu) | ((qhg1 << 2u) & 0x700u)];
+                        gg1[3] = tg_iq1[(qsg1[1] >> 8u)   | ((qhg1 >> 1u) & 0x700u)];
+                        gu1[0] = tg_iq1[(qsu1[0] & 0xFFu) | ((qhu1 << 8u) & 0x700u)];
+                        gu1[1] = tg_iq1[(qsu1[0] >> 8u)   | ((qhu1 << 5u) & 0x700u)];
+                        gu1[2] = tg_iq1[(qsu1[1] & 0xFFu) | ((qhu1 << 2u) & 0x700u)];
+                        gu1[3] = tg_iq1[(qsu1[1] >> 8u)   | ((qhu1 >> 1u) & 0x700u)];
+                        sg1_m = dg1 * float(2u * ((qhg1 >> 12u) & 7u) + 1u);
+                        su1_m = du1 * float(2u * ((qhu1 >> 12u) & 7u) + 1u);
+                        dg1_adj = (qhg1 & 0x8000u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+                        du1_adj = (qhu1 & 0x8000u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+                    }
+
+                    #pragma unroll
+                    for (uint t = 0u; t < 4u; ++t) {
+                        if (t < n_c) {
+                            device const float4 *x4 = (device const float4 *)(mixed_in + ulong(toks[t]) * ulong(k) + (ib32 << 5u));
+                            float4 y4[8];
+                            #pragma unroll
+                            for (uint j = 0u; j < 8u; ++j) y4[j] = x4[j];
+                            const float4 sy = ((y4[0] + y4[1]) + (y4[2] + y4[3])) + ((y4[4] + y4[5]) + (y4[6] + y4[7]));
+                            const float sumy = (sy.x + sy.y) + (sy.z + sy.w);
+                            const float vg0 = eviq_iq1_dot8(y4[0], y4[1], gg0[0]) + eviq_iq1_dot8(y4[2], y4[3], gg0[1])
+                                            + eviq_iq1_dot8(y4[4], y4[5], gg0[2]) + eviq_iq1_dot8(y4[6], y4[7], gg0[3]);
+                            const float vu0 = eviq_iq1_dot8(y4[0], y4[1], gu0[0]) + eviq_iq1_dot8(y4[2], y4[3], gu0[1])
+                                            + eviq_iq1_dot8(y4[4], y4[5], gu0[2]) + eviq_iq1_dot8(y4[6], y4[7], gu0[3]);
+                            ag0[t] = fma(sg0_m, fma(sumy, dg0_adj, vg0), ag0[t]);
+                            au0[t] = fma(su0_m, fma(sumy, du0_adj, vu0), au0[t]);
+                            if (has1) {
+                                const float vg1 = eviq_iq1_dot8(y4[0], y4[1], gg1[0]) + eviq_iq1_dot8(y4[2], y4[3], gg1[1])
+                                                + eviq_iq1_dot8(y4[4], y4[5], gg1[2]) + eviq_iq1_dot8(y4[6], y4[7], gg1[3]);
+                                const float vu1 = eviq_iq1_dot8(y4[0], y4[1], gu1[0]) + eviq_iq1_dot8(y4[2], y4[3], gu1[1])
+                                                + eviq_iq1_dot8(y4[4], y4[5], gu1[2]) + eviq_iq1_dot8(y4[6], y4[7], gu1[3]);
+                                ag1[t] = fma(sg1_m, fma(sumy, dg1_adj, vg1), ag1[t]);
+                                au1[t] = fma(su1_m, fma(sumy, du1_adj, vu1), au1[t]);
+                            }
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint t = 0u; t < 4u; ++t) {
+                        if (t < n_c) {
+                            device const float4 *x4 = (device const float4 *)(mixed_in + ulong(toks[t]) * ulong(k) + (ib32 << 5u));
+                            float4 y4[8];
+                            #pragma unroll
+                            for (uint j = 0u; j < 8u; ++j) y4[j] = x4[j];
+                            const float4 s0 = y4[0] + y4[1], s1 = y4[2] + y4[3], s2 = y4[4] + y4[5], s3 = y4[6] + y4[7];
+                            const float4 sumy = float4((s0.x + s0.y) + (s0.z + s0.w), (s1.x + s1.y) + (s1.z + s1.w),
+                                                       (s2.x + s2.y) + (s2.z + s2.w), (s3.x + s3.y) + (s3.z + s3.w));
+                            ag0[t] += eviq_iq1_m_sub32_tg(wg + r0o, s, y4, sumy, tg_iq1);
+                            au0[t] += eviq_iq1_m_sub32_tg(wu + r0o, s, y4, sumy, tg_iq1);
+                            if (has1) {
+                                ag1[t] += eviq_iq1_m_sub32_tg(wg + r1o, s, y4, sumy, tg_iq1);
+                                au1[t] += eviq_iq1_m_sub32_tg(wu + r1o, s, y4, sumy, tg_iq1);
+                            }
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint t = 0u; t < 4u; ++t) {
+                if (t < n_c) {
+                    const float g0 = simd_sum(ag0[t]), g1 = simd_sum(ag1[t]);
+                    const float u0 = simd_sum(au0[t]), u1 = simd_sum(au1[t]);
+                    if (lane == 0u) {
+                        const ulong ob = ulong(toks[t]) * ulong(args.top_k * n_ff) + ulong(slots[t] * n_ff + row0);
+                        moe_mid_out[ob] = eviq_silu(g0) * u0;
+                        if (has1) moe_mid_out[ob + 1ul] = eviq_silu(g1) * u1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+kernel void kernel_evon_moe_gu_iq2_xxs_grp(
+        constant EvonMoeGateUpArgs &args [[buffer(0)]],
+        device const uchar *w_gate       [[buffer(1)]],
+        device const uchar *w_up         [[buffer(2)]],
+        device const float *mixed_in     [[buffer(3)]],
+        device const uint *moe_grp       [[buffer(4)]],
+        device float *moe_mid_out        [[buffer(5)]],
+        uint tg_id [[threadgroup_position_in_grid]],
+        uint n_tgs [[threadgroups_per_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint tpg   [[threads_per_threadgroup]],
+        uint sg    [[simdgroup_index_in_threadgroup]],
+        uint n_sg  [[simdgroups_per_threadgroup]],
+        uint lane  [[thread_index_in_simdgroup]]) {
+    threadgroup ushort4 tg_grid_h[512];
+    threadgroup ushort4 tg_sgn_h[256];
+    eviq_init_iq2_h4_lut<256u>(EVON_IQ2XXS_GRID, tg_grid_h, tg_sgn_h, tid, tpg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint n_active = moe_grp[768];
+    const uint k = args.k;
+    const uint n_ff = args.n_ff;
+    const uint pairs_per_exp = (n_ff + 1u) >> 1u;
+    const uint total_work = n_active * pairs_per_exp;
+    const uint total_sg = n_tgs * n_sg;
+    const uint sg_g = tg_id * n_sg + sg;
+    const uint nb32 = k >> 5u;
+    const ulong rb = ulong(k >> 8u) * 66ul;
+
+    for (uint w = sg_g; w < total_work; w += total_sg) {
+        const uint aidx = w / pairs_per_exp;
+        const uint row0 = (w - aidx * pairs_per_exp) << 1u;
+        const bool has1 = (row0 + 1u < n_ff);
+        const uint eid = moe_grp[512u + aidx];
+        const uint cnt = moe_grp[eid];
+        const uint off = moe_grp[256u + eid];
+        const ulong base_off = ulong(eid) * args.expert_bytes;
+        device const uchar *wg = w_gate + base_off;
+        device const uchar *wu = w_up + base_off;
+
+        for (uint c0 = 0u; c0 < cnt; c0 += 4u) {
+            const uint n_c = min(4u, cnt - c0);
+            uint toks[4] = {0u, 0u, 0u, 0u};
+            uint slots[4] = {0u, 0u, 0u, 0u};
+            #pragma unroll
+            for (uint t = 0u; t < 4u; ++t) {
+                if (t < n_c) {
+                    const uint packed = moe_grp[1024u + off + c0 + t];
+                    toks[t] = packed >> 4u;
+                    slots[t] = packed & 15u;
+                }
+            }
+            float ag0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float ag1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float au0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float au1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            for (uint ib32 = lane; ib32 < nb32; ib32 += 32u) {
+                const uint s = ib32 & 7u;
+                const ulong boff = ulong(ib32 >> 3u) * 66ul;
+                device const uchar *bg0 = wg + ulong(row0) * rb + boff;
+                device const uchar *bu0 = wu + ulong(row0) * rb + boff;
+                device const uchar *bg1 = wg + ulong(row0 + 1u) * rb + boff;
+                device const uchar *bu1 = wu + ulong(row0 + 1u) * rb + boff;
+                device const ushort *qg0 = (device const ushort *)(bg0 + 2u + s * 8u);
+                device const ushort *qu0 = (device const ushort *)(bu0 + 2u + s * 8u);
+                const uint g0_a0 = uint(qg0[0]) | (uint(qg0[1]) << 16u);
+                const uint g0_a1 = uint(qg0[2]) | (uint(qg0[3]) << 16u);
+                const uint u0_a0 = uint(qu0[0]) | (uint(qu0[1]) << 16u);
+                const uint u0_a1 = uint(qu0[2]) | (uint(qu0[3]) << 16u);
+                const float dg0 = float(*(device const half *)bg0) * (0.5f + float(g0_a1 >> 28u)) * 0.25f;
+                const float du0 = float(*(device const half *)bu0) * (0.5f + float(u0_a1 >> 28u)) * 0.25f;
+                uint g1_a0 = 0u, g1_a1 = 0u, u1_a0 = 0u, u1_a1 = 0u;
+                float dg1 = 0.0f, du1 = 0.0f;
+                if (has1) {
+                    device const ushort *qg1 = (device const ushort *)(bg1 + 2u + s * 8u);
+                    device const ushort *qu1 = (device const ushort *)(bu1 + 2u + s * 8u);
+                    g1_a0 = uint(qg1[0]) | (uint(qg1[1]) << 16u);
+                    g1_a1 = uint(qg1[2]) | (uint(qg1[3]) << 16u);
+                    u1_a0 = uint(qu1[0]) | (uint(qu1[1]) << 16u);
+                    u1_a1 = uint(qu1[2]) | (uint(qu1[3]) << 16u);
+                    dg1 = float(*(device const half *)bg1) * (0.5f + float(g1_a1 >> 28u)) * 0.25f;
+                    du1 = float(*(device const half *)bu1) * (0.5f + float(u1_a1 >> 28u)) * 0.25f;
+                }
+                float sg0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, su0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float sg1[4] = {0.0f, 0.0f, 0.0f, 0.0f}, su1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (uint l = 0u; l < 4u; ++l) {
+                    const uint sh0 = 8u * l, sh1 = 7u * l;
+                    const uint gi = ((g0_a0 >> sh0) & 0xFFu) << 1u;
+                    const uint si = ((g0_a1 >> sh1) & 127u) << 1u;
+                    const float4 wg0a = float4(as_type<half4>(tg_grid_h[gi] ^ tg_sgn_h[si]));
+                    const float4 wg0b = float4(as_type<half4>(tg_grid_h[gi + 1u] ^ tg_sgn_h[si + 1u]));
+                    const uint ui = ((u0_a0 >> sh0) & 0xFFu) << 1u;
+                    const uint usi = ((u0_a1 >> sh1) & 127u) << 1u;
+                    const float4 wu0a = float4(as_type<half4>(tg_grid_h[ui] ^ tg_sgn_h[usi]));
+                    const float4 wu0b = float4(as_type<half4>(tg_grid_h[ui + 1u] ^ tg_sgn_h[usi + 1u]));
+                    float4 wg1a = 0.0f, wg1b = 0.0f, wu1a = 0.0f, wu1b = 0.0f;
+                    if (has1) {
+                        const uint gi1 = ((g1_a0 >> sh0) & 0xFFu) << 1u;
+                        const uint si1 = ((g1_a1 >> sh1) & 127u) << 1u;
+                        wg1a = float4(as_type<half4>(tg_grid_h[gi1] ^ tg_sgn_h[si1]));
+                        wg1b = float4(as_type<half4>(tg_grid_h[gi1 + 1u] ^ tg_sgn_h[si1 + 1u]));
+                        const uint ui1 = ((u1_a0 >> sh0) & 0xFFu) << 1u;
+                        const uint usi1 = ((u1_a1 >> sh1) & 127u) << 1u;
+                        wu1a = float4(as_type<half4>(tg_grid_h[ui1] ^ tg_sgn_h[usi1]));
+                        wu1b = float4(as_type<half4>(tg_grid_h[ui1 + 1u] ^ tg_sgn_h[usi1 + 1u]));
+                    }
+                    #pragma unroll
+                    for (uint t = 0u; t < 4u; ++t) {
+                        if (t < n_c) {
+                            device const float4 *x4 = (device const float4 *)(mixed_in + ulong(toks[t]) * ulong(k) + (ib32 << 5u));
+                            const float4 ya = x4[2u * l + 0u];
+                            const float4 yb = x4[2u * l + 1u];
+                            sg0[t] = fma(dot(ya, wg0a), 1.0f, sg0[t]);
+                            sg0[t] = fma(dot(yb, wg0b), 1.0f, sg0[t]);
+                            su0[t] = fma(dot(ya, wu0a), 1.0f, su0[t]);
+                            su0[t] = fma(dot(yb, wu0b), 1.0f, su0[t]);
+                            if (has1) {
+                                sg1[t] = fma(dot(ya, wg1a), 1.0f, sg1[t]);
+                                sg1[t] = fma(dot(yb, wg1b), 1.0f, sg1[t]);
+                                su1[t] = fma(dot(ya, wu1a), 1.0f, su1[t]);
+                                su1[t] = fma(dot(yb, wu1b), 1.0f, su1[t]);
+                            }
+                        }
+                    }
+                }
+                #pragma unroll
+                for (uint t = 0u; t < 4u; ++t) {
+                    if (t < n_c) {
+                        ag0[t] = fma(dg0, sg0[t], ag0[t]);
+                        au0[t] = fma(du0, su0[t], au0[t]);
+                        if (has1) {
+                            ag1[t] = fma(dg1, sg1[t], ag1[t]);
+                            au1[t] = fma(du1, su1[t], au1[t]);
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint t = 0u; t < 4u; ++t) {
+                if (t < n_c) {
+                    const float g0 = simd_sum(ag0[t]), g1 = simd_sum(ag1[t]);
+                    const float u0 = simd_sum(au0[t]), u1 = simd_sum(au1[t]);
+                    if (lane == 0u) {
+                        const ulong ob = ulong(toks[t]) * ulong(args.top_k * n_ff) + ulong(slots[t] * n_ff + row0);
+                        moe_mid_out[ob] = eviq_silu(g0) * u0;
+                        if (has1) moe_mid_out[ob + 1ul] = eviq_silu(g1) * u1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+kernel void kernel_evon_moe_gu_iq1_s_grp(
+        constant EvonMoeGateUpArgs &args [[buffer(0)]],
+        device const uchar *w_gate       [[buffer(1)]],
+        device const uchar *w_up         [[buffer(2)]],
+        device const float *mixed_in     [[buffer(3)]],
+        device const uint *moe_grp       [[buffer(4)]],
+        device float *moe_mid_out        [[buffer(5)]],
+        uint tg_id [[threadgroup_position_in_grid]],
+        uint n_tgs [[threadgroups_per_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint tpg   [[threads_per_threadgroup]],
+        uint sg    [[simdgroup_index_in_threadgroup]],
+        uint n_sg  [[simdgroups_per_threadgroup]],
+        uint lane  [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_lut[2048];
+    eviq_gu_grp_iq1_impl<EVON_DTYPE_IQ1_S, 50u>(
+        args, w_gate, w_up, mixed_in, moe_grp, moe_mid_out, tg_lut, tg_id, n_tgs, tid, tpg, sg, n_sg, lane);
+}
+
+kernel void kernel_evon_moe_gu_iq1_m_grp(
+        constant EvonMoeGateUpArgs &args [[buffer(0)]],
+        device const uchar *w_gate       [[buffer(1)]],
+        device const uchar *w_up         [[buffer(2)]],
+        device const float *mixed_in     [[buffer(3)]],
+        device const uint *moe_grp       [[buffer(4)]],
+        device float *moe_mid_out        [[buffer(5)]],
+        uint tg_id [[threadgroup_position_in_grid]],
+        uint n_tgs [[threadgroups_per_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint tpg   [[threads_per_threadgroup]],
+        uint sg    [[simdgroup_index_in_threadgroup]],
+        uint n_sg  [[simdgroups_per_threadgroup]],
+        uint lane  [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_lut[2048];
+    eviq_gu_grp_iq1_impl<EVON_DTYPE_IQ1_M, 56u>(
+        args, w_gate, w_up, mixed_in, moe_grp, moe_mid_out, tg_lut, tg_id, n_tgs, tid, tpg, sg, n_sg, lane);
+}
