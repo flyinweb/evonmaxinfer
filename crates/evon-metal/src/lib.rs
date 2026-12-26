@@ -54,7 +54,7 @@ pub use mega::{command_buffer_gpu_seconds, MegaPipelines, ZeroCopyMmapView};
 pub use moe::{
     build_persistent_moe_source, moe_scratch_layout, MoeDownMergeArgs, MoeGateUpArgs,
     MoeGateUpP1dArgs, MoeGateUpRoutedArgs, MoeGroupSortArgs, MoePipelines, MoeRouteArgs,
-    PersistentLayerStepArgs, PersistentMoeLayerDesc,
+    MoeRouteGroupArgs, PersistentLayerStepArgs, PersistentMoeLayerDesc,
 };
 #[cfg(target_os = "macos")]
 pub use persistent::{PersistentDecodeArgs, PersistentLayerDesc, PersistentPipelines};

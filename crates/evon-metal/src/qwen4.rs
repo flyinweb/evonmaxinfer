@@ -651,6 +651,10 @@ pub struct QsaPlePipelines {
     pub qsa_idx_score: ComputePipelineState,
     /// 2D parallel batched QSA indexer pool scoring across `n_tok`.
     pub qsa_idx_score_batch: ComputePipelineState,
+    /// Bit-exact 8-token-tiled QSA indexer pool scoring (`16 KiB` SRAM).
+    pub qsa_idx_score_tiled: ComputePipelineState,
+    /// Bit-exact 8-token-tiled paged-KV QSA indexer pool scoring (`16 KiB` SRAM).
+    pub qsa_idx_score_tiled_paged: ComputePipelineState,
     /// Exact deterministic top-512 `SelectionVector` builder (radix select).
     pub qsa_selvec_top512: ComputePipelineState,
     /// 1-TG zero-spin-wait deterministic top-512 `SelectionVector` builder (batched or single).
@@ -659,6 +663,10 @@ pub struct QsaPlePipelines {
     pub qsa_gqa_decode: ComputePipelineState,
     /// Shared-KV grouped GQA Flash-Decoding (loads K & V once per 8 query heads).
     pub qsa_gqa_grouped: ComputePipelineState,
+    /// Double-buffered grouped GQA Flash-Decoding (`2` barriers/iter, cached `pc`).
+    pub qsa_gqa_grouped_v2: ComputePipelineState,
+    /// Double-buffered paged-KV grouped GQA Flash-Decoding (`2` barriers/iter, cached `pc`).
+    pub qsa_gqa_grouped_paged_v2: ComputePipelineState,
     /// Split-KV reduction + optional inverse Hadamard-256 + sigmoid gate.
     pub qsa_gqa_reduce: ComputePipelineState,
     /// Batched split-KV reduction + optional inverse Hadamard-256 + sigmoid gate.
@@ -739,10 +747,14 @@ impl QsaPlePipelines {
             qsa_ring_update_snap_batch: make("kernel_evon_qsa_ring_update_snap_batch")?,
             qsa_idx_score: make("kernel_evon_qsa_idx_score")?,
             qsa_idx_score_batch: make("kernel_evon_qsa_idx_score_batch")?,
+            qsa_idx_score_tiled: make("kernel_evon_qsa_idx_score_tiled")?,
+            qsa_idx_score_tiled_paged: make("kernel_evon_qsa_idx_score_tiled_paged")?,
             qsa_selvec_top512: make("kernel_evon_qsa_selvec_top512")?,
             qsa_selvec_top512_1tg: make("kernel_evon_qsa_selvec_top512_1tg")?,
             qsa_gqa_decode: make("kernel_evon_qsa_gqa_decode")?,
             qsa_gqa_grouped: make("kernel_evon_qsa_gqa_grouped")?,
+            qsa_gqa_grouped_v2: make("kernel_evon_qsa_gqa_grouped_v2")?,
+            qsa_gqa_grouped_paged_v2: make("kernel_evon_qsa_gqa_grouped_paged_v2")?,
             qsa_gqa_reduce: make("kernel_evon_qsa_gqa_reduce")?,
             qsa_gqa_reduce_batch: make("kernel_evon_qsa_gqa_reduce_batch")?,
             qsa_out_proj: make("kernel_evon_qsa_out_proj")?,
@@ -1528,6 +1540,56 @@ impl QsaPlePipelines {
         );
     }
 
+    /// Encodes bit-exact 8-token-tiled QSA indexer pool scoring across `n_tok`.
+    pub fn encode_qsa_idx_score_tiled(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaIdxScoreBatchArgs,
+        idx_q_all: (&BufferRef, u64),
+        idx_k_pooled: (&BufferRef, u64),
+        pool_scores_all: (&BufferRef, u64),
+    ) {
+        let max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
+        let n_tgs_x = u64::from((max_n_pool / 8).clamp(1, 128));
+        let n_tgs_y = u64::from(args.n_tok.div_ceil(8));
+        enc.set_compute_pipeline_state(&self.qsa_idx_score_tiled);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaIdxScoreBatchArgs>() as u64,
+            (args as *const QsaIdxScoreBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(idx_q_all.0), idx_q_all.1);
+        enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
+        enc.set_buffer(3, Some(pool_scores_all.0), pool_scores_all.1);
+        enc.dispatch_thread_groups(MTLSize::new(n_tgs_x, n_tgs_y, 1), MTLSize::new(256, 1, 1));
+    }
+
+    /// Encodes bit-exact 8-token-tiled paged-KV QSA indexer pool scoring across `n_tok`.
+    pub fn encode_qsa_idx_score_tiled_paged(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaIdxScoreBatchArgs,
+        idx_q_all: (&BufferRef, u64),
+        idx_k_pooled: (&BufferRef, u64),
+        pool_scores_all: (&BufferRef, u64),
+        page_table: (&BufferRef, u64),
+    ) {
+        let max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
+        let n_tgs_x = u64::from((max_n_pool / 8).clamp(1, 128));
+        let n_tgs_y = u64::from(args.n_tok.div_ceil(8));
+        enc.set_compute_pipeline_state(&self.qsa_idx_score_tiled_paged);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaIdxScoreBatchArgs>() as u64,
+            (args as *const QsaIdxScoreBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(idx_q_all.0), idx_q_all.1);
+        enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
+        enc.set_buffer(3, Some(pool_scores_all.0), pool_scores_all.1);
+        enc.set_buffer(4, Some(page_table.0), page_table.1);
+        enc.dispatch_thread_groups(MTLSize::new(n_tgs_x, n_tgs_y, 1), MTLSize::new(256, 1, 1));
+    }
+
     /// Encodes 32-TG parallel deterministic exact top-K `SelectionVector` builder.
     pub fn encode_qsa_selvec(
         &self,
@@ -1823,6 +1885,128 @@ impl QsaPlePipelines {
             part_o_all
         };
         enc.set_compute_pipeline_state(&self.qsa_gqa_grouped_paged);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaAttnBatchArgs>() as u64,
+            (args as *const QsaAttnBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(q_all.0), q_all.1);
+        enc.set_buffer(2, Some(gate_all.0), gate_all.1);
+        enc.set_buffer(3, Some(kv_k_cache.0), kv_k_cache.1);
+        enc.set_buffer(4, Some(kv_v_cache.0), kv_v_cache.1);
+        enc.set_buffer(5, Some(sel_all.0), sel_all.1);
+        enc.set_buffer(6, Some(out_buf.0), out_buf.1);
+        enc.set_buffer(7, Some(part_ml_all.0), part_ml_all.1);
+        enc.set_buffer(8, Some(page_table.0), page_table.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(
+                u64::from(args.n_head_kv * args.n_splits),
+                u64::from(args.n_tok),
+                1,
+            ),
+            MTLSize::new(256, 1, 1),
+        );
+        if args.n_splits > 1 {
+            enc.memory_barrier_with_resources(&[part_o_all.0, part_ml_all.0]);
+            enc.set_compute_pipeline_state(&self.qsa_gqa_reduce_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<QsaAttnBatchArgs>() as u64,
+                (args as *const QsaAttnBatchArgs).cast(),
+            );
+            enc.set_buffer(1, Some(part_o_all.0), part_o_all.1);
+            enc.set_buffer(2, Some(part_ml_all.0), part_ml_all.1);
+            enc.set_buffer(3, Some(gate_all.0), gate_all.1);
+            enc.set_buffer(4, Some(out_gated_all.0), out_gated_all.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.n_head), u64::from(args.n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+    }
+
+    /// Encodes double-buffered grouped GQA Flash-Decoding v2 across `n_tok`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_qsa_gqa_grouped_v2(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaAttnBatchArgs,
+        q_all: (&BufferRef, u64),
+        gate_all: (&BufferRef, u64),
+        kv_k_cache: (&BufferRef, u64),
+        kv_v_cache: (&BufferRef, u64),
+        sel_all: (&BufferRef, u64),
+        part_o_all: (&BufferRef, u64),
+        part_ml_all: (&BufferRef, u64),
+        out_gated_all: (&BufferRef, u64),
+    ) {
+        let out_buf = if args.n_splits == 1 {
+            out_gated_all
+        } else {
+            part_o_all
+        };
+        enc.set_compute_pipeline_state(&self.qsa_gqa_grouped_v2);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaAttnBatchArgs>() as u64,
+            (args as *const QsaAttnBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(q_all.0), q_all.1);
+        enc.set_buffer(2, Some(gate_all.0), gate_all.1);
+        enc.set_buffer(3, Some(kv_k_cache.0), kv_k_cache.1);
+        enc.set_buffer(4, Some(kv_v_cache.0), kv_v_cache.1);
+        enc.set_buffer(5, Some(sel_all.0), sel_all.1);
+        enc.set_buffer(6, Some(out_buf.0), out_buf.1);
+        enc.set_buffer(7, Some(part_ml_all.0), part_ml_all.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(
+                u64::from(args.n_head_kv * args.n_splits),
+                u64::from(args.n_tok),
+                1,
+            ),
+            MTLSize::new(256, 1, 1),
+        );
+        if args.n_splits > 1 {
+            enc.memory_barrier_with_resources(&[part_o_all.0, part_ml_all.0]);
+            enc.set_compute_pipeline_state(&self.qsa_gqa_reduce_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<QsaAttnBatchArgs>() as u64,
+                (args as *const QsaAttnBatchArgs).cast(),
+            );
+            enc.set_buffer(1, Some(part_o_all.0), part_o_all.1);
+            enc.set_buffer(2, Some(part_ml_all.0), part_ml_all.1);
+            enc.set_buffer(3, Some(gate_all.0), gate_all.1);
+            enc.set_buffer(4, Some(out_gated_all.0), out_gated_all.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.n_head), u64::from(args.n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+    }
+
+    /// Encodes double-buffered paged-KV grouped GQA Flash-Decoding v2 across `n_tok`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_qsa_gqa_grouped_paged_v2(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaAttnBatchArgs,
+        q_all: (&BufferRef, u64),
+        gate_all: (&BufferRef, u64),
+        kv_k_cache: (&BufferRef, u64),
+        kv_v_cache: (&BufferRef, u64),
+        sel_all: (&BufferRef, u64),
+        part_o_all: (&BufferRef, u64),
+        part_ml_all: (&BufferRef, u64),
+        out_gated_all: (&BufferRef, u64),
+        page_table: (&BufferRef, u64),
+    ) {
+        let out_buf = if args.n_splits == 1 {
+            out_gated_all
+        } else {
+            part_o_all
+        };
+        enc.set_compute_pipeline_state(&self.qsa_gqa_grouped_paged_v2);
         enc.set_bytes(
             0,
             mem::size_of::<QsaAttnBatchArgs>() as u64,
@@ -5184,5 +5368,311 @@ mod tests {
         let rp = unsafe { std::slice::from_raw_parts(r_pool.contents().cast::<u8>(), id * 2) };
         let pp = unsafe { std::slice::from_raw_parts(p_pool.contents().cast::<u8>(), id * 2) };
         assert_eq!(rp, pp, "idx_k_pooled[0] mismatch");
+    }
+
+    #[test]
+    fn qsa_idx_score_tiled_and_gqa_v2_match_reference_bit_exact() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let qp = ctx.qsa_ple();
+        let opts = MTLResourceOptions::StorageModeShared;
+        let f32_to_f16_bits = |x: f32| -> u16 {
+            let b = x.to_bits();
+            let s = ((b >> 16) & 0x8000) as u16;
+            let e = ((b >> 23) & 0xFF) as i32 - 127 + 15;
+            if e <= 0 {
+                s
+            } else if e >= 31 {
+                s | 0x7C00
+            } else {
+                s | ((e as u16) << 10) | (((b >> 13) & 0x3FF) as u16)
+            }
+        };
+
+        let n_tok = 17usize;
+        let seq_pos0 = 3000u32;
+        let kpool = 4u32;
+        let n_top_pool = 128u32;
+        let n_head = 16u32;
+        let n_head_kv = 2u32;
+        let hd = 256u32;
+        let n_ih = 4u32;
+        let id = 128u32;
+        let n_pages = 64u32;
+        let max_ctx = n_pages * 64u32;
+        let kv_elem_bytes = 144u64;
+        let score_stride = max_ctx / kpool;
+        let sel_stride = n_top_pool * kpool + kpool + 32u32;
+        let q_stride = n_head * hd;
+
+        // Permuted page table (bijection over 64 pages)
+        let page_tbl: Vec<u32> = (0..n_pages).map(|p| (p * 17 + 5) % n_pages).collect();
+        let b_pt =
+            dev.new_buffer_with_data(page_tbl.as_ptr().cast(), (page_tbl.len() * 4) as u64, opts);
+
+        let idx_q: Vec<f32> = (0..n_tok * (n_ih * id) as usize)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+            .collect();
+        let n_phys_pools = (max_ctx / kpool) as usize;
+        let mut idx_k_lin = vec![0u16; n_phys_pools * id as usize];
+        let mut idx_k_pag = vec![0u16; n_phys_pools * id as usize];
+        for p in 0..n_phys_pools {
+            let pp = ((page_tbl[p / 16] * 16) + (p as u32 % 16)) as usize;
+            for d in 0..id as usize {
+                let f = (((p * 13 + d * 7) as f32) * 0.019).cos() * 0.25;
+                let h = f32_to_f16_bits(f);
+                idx_k_lin[p * id as usize + d] = h;
+                idx_k_pag[pp * id as usize + d] = h;
+            }
+        }
+        let b_iq = dev.new_buffer_with_data(idx_q.as_ptr().cast(), (idx_q.len() * 4) as u64, opts);
+        let b_ikl = dev.new_buffer_with_data(
+            idx_k_lin.as_ptr().cast(),
+            (idx_k_lin.len() * 2) as u64,
+            opts,
+        );
+        let b_ikp = dev.new_buffer_with_data(
+            idx_k_pag.as_ptr().cast(),
+            (idx_k_pag.len() * 2) as u64,
+            opts,
+        );
+        let sc_bytes = (n_tok * score_stride as usize * 4) as u64;
+        let sc_ref = dev.new_buffer(sc_bytes, opts);
+        let sc_til = dev.new_buffer(sc_bytes, opts);
+        let sc_pref = dev.new_buffer(sc_bytes, opts);
+        let sc_ptil = dev.new_buffer(sc_bytes, opts);
+
+        let ia = QsaIdxScoreBatchArgs {
+            seq_pos0,
+            n_tok: n_tok as u32,
+            kpool,
+            n_top_pool,
+            n_idx_head: n_ih,
+            idx_dim: id,
+            score_stride,
+            scale: 0.125,
+        };
+
+        // GQA inputs (kv_mode = 1, Q4_0)
+        let q_all: Vec<f32> = (0..n_tok * q_stride as usize)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.3)
+            .collect();
+        let gate_all: Vec<f32> = (0..n_tok * q_stride as usize)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.4)
+            .collect();
+        let kv_bytes = (n_head_kv as u64 * max_ctx as u64 * kv_elem_bytes) as usize;
+        let mut kk_lin = vec![0u8; kv_bytes];
+        let mut kv_lin = vec![0u8; kv_bytes];
+        let mut kk_pag = vec![0u8; kv_bytes];
+        let mut kv_pag = vec![0u8; kv_bytes];
+        let max_used = (seq_pos0 as usize) + n_tok + 1;
+        for kh in 0..n_head_kv as usize {
+            for pos in 0..max_used {
+                let ppos = ((page_tbl[pos / 64] as usize) << 6) | (pos & 63);
+                let lo = (kh * max_ctx as usize + pos) * kv_elem_bytes as usize;
+                let po = (kh * max_ctx as usize + ppos) * kv_elem_bytes as usize;
+                for j in 0..kv_elem_bytes as usize {
+                    let v1 = ((pos * 29 + kh * 11 + j * 13) % 251) as u8;
+                    let v2 = ((pos * 37 + kh * 7 + j * 17) % 251) as u8;
+                    kk_lin[lo + j] = v1;
+                    kk_pag[po + j] = v1;
+                    kv_lin[lo + j] = v2;
+                    kv_pag[po + j] = v2;
+                }
+                for blk in 0..8 {
+                    let dm = f32_to_f16_bits(0.05).to_le_bytes();
+                    kk_lin[lo + blk * 18..lo + blk * 18 + 2].copy_from_slice(&dm);
+                    kk_pag[po + blk * 18..po + blk * 18 + 2].copy_from_slice(&dm);
+                    kv_lin[lo + blk * 18..lo + blk * 18 + 2].copy_from_slice(&dm);
+                    kv_pag[po + blk * 18..po + blk * 18 + 2].copy_from_slice(&dm);
+                }
+            }
+        }
+        let b_qa = dev.new_buffer_with_data(q_all.as_ptr().cast(), (q_all.len() * 4) as u64, opts);
+        let b_ga =
+            dev.new_buffer_with_data(gate_all.as_ptr().cast(), (gate_all.len() * 4) as u64, opts);
+        let b_kkl = dev.new_buffer_with_data(kk_lin.as_ptr().cast(), kk_lin.len() as u64, opts);
+        let b_kvl = dev.new_buffer_with_data(kv_lin.as_ptr().cast(), kv_lin.len() as u64, opts);
+        let b_kkp = dev.new_buffer_with_data(kk_pag.as_ptr().cast(), kk_pag.len() as u64, opts);
+        let b_kvp = dev.new_buffer_with_data(kv_pag.as_ptr().cast(), kv_pag.len() as u64, opts);
+        let b_sel = dev.new_buffer((n_tok * sel_stride as usize * 4) as u64, opts);
+
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        qp.encode_qsa_idx_score_batch(enc, &ia, (&b_iq, 0), (&b_ikl, 0), (&sc_ref, 0));
+        qp.encode_qsa_idx_score_tiled(enc, &ia, (&b_iq, 0), (&b_ikl, 0), (&sc_til, 0));
+        qp.encode_qsa_idx_score_batch_paged(
+            enc,
+            &ia,
+            (&b_iq, 0),
+            (&b_ikp, 0),
+            (&sc_pref, 0),
+            (&b_pt, 0),
+        );
+        qp.encode_qsa_idx_score_tiled_paged(
+            enc,
+            &ia,
+            (&b_iq, 0),
+            (&b_ikp, 0),
+            (&sc_ptil, 0),
+            (&b_pt, 0),
+        );
+        enc.memory_barrier_with_resources(&[&sc_ref]);
+        qp.encode_qsa_selvec_1tg(
+            enc,
+            &QsaSelBatchArgs {
+                seq_pos0,
+                n_tok: n_tok as u32,
+                kpool,
+                n_top_pool,
+                score_stride,
+                sel_stride,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            (&sc_ref, 0),
+            (&b_sel, 0),
+        );
+        enc.memory_barrier_with_resources(&[&b_sel]);
+
+        let mut gqa_outs = Vec::new();
+        for n_splits in [1u32, 4u32] {
+            let part_o_stride = n_head * n_splits * hd;
+            let part_ml_stride = n_head * n_splits * 2;
+            let aa = QsaAttnBatchArgs {
+                seq_pos0,
+                n_tok: n_tok as u32,
+                max_ctx,
+                n_head,
+                n_head_kv,
+                head_dim: hd,
+                kpool,
+                n_top_pool,
+                n_splits,
+                kv_mode: 1,
+                q_stride,
+                sel_stride,
+                part_o_stride,
+                part_ml_stride,
+                kq_scale: 1.0 / (hd as f32).sqrt(),
+                _pad0: 0,
+            };
+            let po = dev.new_buffer((n_tok * part_o_stride as usize * 4) as u64, opts);
+            let pml = dev.new_buffer((n_tok * part_ml_stride as usize * 4) as u64, opts);
+            let o_r = dev.new_buffer((n_tok * q_stride as usize * 4) as u64, opts);
+            let o_v2 = dev.new_buffer((n_tok * q_stride as usize * 4) as u64, opts);
+            let o_pr = dev.new_buffer((n_tok * q_stride as usize * 4) as u64, opts);
+            let o_pv2 = dev.new_buffer((n_tok * q_stride as usize * 4) as u64, opts);
+            qp.encode_qsa_gqa_grouped(
+                enc,
+                &aa,
+                (&b_qa, 0),
+                (&b_ga, 0),
+                (&b_kkl, 0),
+                (&b_kvl, 0),
+                (&b_sel, 0),
+                (&po, 0),
+                (&pml, 0),
+                (&o_r, 0),
+            );
+            qp.encode_qsa_gqa_grouped_v2(
+                enc,
+                &aa,
+                (&b_qa, 0),
+                (&b_ga, 0),
+                (&b_kkl, 0),
+                (&b_kvl, 0),
+                (&b_sel, 0),
+                (&po, 0),
+                (&pml, 0),
+                (&o_v2, 0),
+            );
+            qp.encode_qsa_gqa_grouped_paged(
+                enc,
+                &aa,
+                (&b_qa, 0),
+                (&b_ga, 0),
+                (&b_kkp, 0),
+                (&b_kvp, 0),
+                (&b_sel, 0),
+                (&po, 0),
+                (&pml, 0),
+                (&o_pr, 0),
+                (&b_pt, 0),
+            );
+            qp.encode_qsa_gqa_grouped_paged_v2(
+                enc,
+                &aa,
+                (&b_qa, 0),
+                (&b_ga, 0),
+                (&b_kkp, 0),
+                (&b_kvp, 0),
+                (&b_sel, 0),
+                (&po, 0),
+                (&pml, 0),
+                (&o_pv2, 0),
+                (&b_pt, 0),
+            );
+            gqa_outs.push((n_splits, o_r, o_v2, o_pr, o_pv2));
+        }
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+
+        for b in 0..n_tok {
+            let np = ((seq_pos0 + b as u32 + 1) / kpool) as usize;
+            let base = b * score_stride as usize;
+            let sr = unsafe {
+                std::slice::from_raw_parts(
+                    sc_ref.contents().cast::<f32>(),
+                    n_tok * score_stride as usize,
+                )
+            };
+            let st = unsafe {
+                std::slice::from_raw_parts(
+                    sc_til.contents().cast::<f32>(),
+                    n_tok * score_stride as usize,
+                )
+            };
+            let spr = unsafe {
+                std::slice::from_raw_parts(
+                    sc_pref.contents().cast::<f32>(),
+                    n_tok * score_stride as usize,
+                )
+            };
+            let spt = unsafe {
+                std::slice::from_raw_parts(
+                    sc_ptil.contents().cast::<f32>(),
+                    n_tok * score_stride as usize,
+                )
+            };
+            assert_eq!(
+                &sr[base..base + np],
+                &st[base..base + np],
+                "idx_score tiled b={b}"
+            );
+            assert_eq!(
+                &sr[base..base + np],
+                &spr[base..base + np],
+                "idx_score paged b={b}"
+            );
+            assert_eq!(
+                &sr[base..base + np],
+                &spt[base..base + np],
+                "idx_score tiled_paged b={b}"
+            );
+        }
+        let n_out = n_tok * q_stride as usize;
+        for (ns, o_r, o_v2, o_pr, o_pv2) in gqa_outs {
+            let sr = unsafe { std::slice::from_raw_parts(o_r.contents().cast::<u8>(), n_out * 4) };
+            let sv = unsafe { std::slice::from_raw_parts(o_v2.contents().cast::<u8>(), n_out * 4) };
+            let spr =
+                unsafe { std::slice::from_raw_parts(o_pr.contents().cast::<u8>(), n_out * 4) };
+            let spv =
+                unsafe { std::slice::from_raw_parts(o_pv2.contents().cast::<u8>(), n_out * 4) };
+            assert_eq!(sr, sv, "gqa_v2 bit-exact mismatch n_splits={ns}");
+            assert_eq!(sr, spr, "gqa_paged bit-exact mismatch n_splits={ns}");
+            assert_eq!(sr, spv, "gqa_paged_v2 bit-exact mismatch n_splits={ns}");
+        }
     }
 }

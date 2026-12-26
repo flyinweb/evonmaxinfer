@@ -108,6 +108,20 @@ pub struct MoeGateUpP1dArgs {
     pub expert_bytes: u64,
 }
 
+/// Argument struct matching `EvonMoeRouteGroupArgs` in `evon_moe_iq.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeRouteGroupArgs {
+    /// Batch token count (`1..=32`).
+    pub n_tok: u32,
+    /// Active top-K experts (`8`).
+    pub top_k: u32,
+    /// Total number of experts (`256`).
+    pub n_expert: u32,
+    /// Explicit padding.
+    pub _pad: u32,
+}
+
 /// Argument struct matching `EvonMoeGateUpRoutedArgs` in `evon_moe_iq.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -362,6 +376,20 @@ pub struct MoePipelines {
     pub dn_iq2_xs: ComputePipelineState,
     /// Deterministic atomic-free expert-grouping sort for batched MoE prefill.
     pub moe_group_sort: ComputePipelineState,
+    /// Fused 8-simdgroup parallel top-8 router + deterministic group sort.
+    pub moe_route_and_group_sort_batch: ComputePipelineState,
+    /// Low-reg exact-FP32 grouped `NR0=4` `IQ2_XXS` `gate + up + SiLU`.
+    pub gu_iq2_xxs_grp2_nr4: ComputePipelineState,
+    /// Low-reg exact-FP32 grouped `NR0=8` `IQ2_XXS` `gate + up + SiLU`.
+    pub gu_iq2_xxs_grp2_nr8: ComputePipelineState,
+    /// Low-reg exact-FP32 grouped `NR0=4` `IQ1_S` `gate + up + SiLU`.
+    pub gu_iq1_s_grp2_nr4: ComputePipelineState,
+    /// Low-reg exact-FP32 grouped `NR0=8` `IQ1_S` `gate + up + SiLU`.
+    pub gu_iq1_s_grp2_nr8: ComputePipelineState,
+    /// Low-reg exact-FP32 grouped `NR0=4` `IQ1_M` `gate + up + SiLU`.
+    pub gu_iq1_m_grp2_nr4: ComputePipelineState,
+    /// Low-reg exact-FP32 grouped `NR0=8` `IQ1_M` `gate + up + SiLU`.
+    pub gu_iq1_m_grp2_nr8: ComputePipelineState,
     /// Expert-grouped `IQ2_XXS` `gate + up + SiLU` (reads each active expert ONCE per 4-token tile).
     pub gu_iq2_xxs_grouped: ComputePipelineState,
     /// Expert-grouped `IQ2_XXS` `down` writing per-`(tok, slot)` partial rows.
@@ -439,6 +467,16 @@ impl MoePipelines {
             dn_iq2_xxs: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs")?,
             dn_iq2_xs: make(lib_moe, "kernel_evon_moe_dn_iq2_xs")?,
             moe_group_sort: make(lib_moe, "kernel_evon_moe_group_sort")?,
+            moe_route_and_group_sort_batch: make(
+                lib_moe,
+                "kernel_evon_moe_route_and_group_sort_batch",
+            )?,
+            gu_iq2_xxs_grp2_nr4: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_grp2_nr4")?,
+            gu_iq2_xxs_grp2_nr8: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_grp2_nr8")?,
+            gu_iq1_s_grp2_nr4: make(lib_moe, "kernel_evon_moe_gu_iq1_s_grp2_nr4")?,
+            gu_iq1_s_grp2_nr8: make(lib_moe, "kernel_evon_moe_gu_iq1_s_grp2_nr8")?,
+            gu_iq1_m_grp2_nr4: make(lib_moe, "kernel_evon_moe_gu_iq1_m_grp2_nr4")?,
+            gu_iq1_m_grp2_nr8: make(lib_moe, "kernel_evon_moe_gu_iq1_m_grp2_nr8")?,
             gu_iq2_xxs_grouped: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_grouped")?,
             dn_iq2_xxs_grouped: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_grouped")?,
             dn_reduce_add: make(lib_moe, "kernel_evon_moe_dn_reduce_add")?,
@@ -1159,6 +1197,71 @@ impl MoePipelines {
         enc.set_buffer(1, Some(exp_ids.0), exp_ids.1);
         enc.set_buffer(2, Some(moe_grp.0), moe_grp.1);
         enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+    }
+
+    /// Encodes fused parallel top-8 router + deterministic atomic-free group sort (`1 TG x 256`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_route_and_group_sort_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeRouteGroupArgs,
+        router_logits: (&BufferRef, u64),
+        exp_ids_out: (&BufferRef, u64),
+        exp_w_out: (&BufferRef, u64),
+        moe_grp: (&BufferRef, u64),
+    ) {
+        assert!(args.n_tok * args.top_k <= 256);
+        assert!(args.n_expert <= 256);
+        enc.set_compute_pipeline_state(&self.moe_route_and_group_sort_batch);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeRouteGroupArgs>() as u64,
+            (args as *const MoeRouteGroupArgs).cast(),
+        );
+        enc.set_buffer(1, Some(router_logits.0), router_logits.1);
+        enc.set_buffer(2, Some(exp_ids_out.0), exp_ids_out.1);
+        enc.set_buffer(3, Some(exp_w_out.0), exp_w_out.1);
+        enc.set_buffer(4, Some(moe_grp.0), moe_grp.1);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+    }
+
+    /// Encodes low-register exact-FP32 grouped `NR0=4/8` MoE `gate + up + SiLU`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gate_up_silu_grp2_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        nr0: u32,
+        args: &MoeGateUpArgs,
+        w_gate: (&BufferRef, u64),
+        w_up: (&BufferRef, u64),
+        mixed: (&BufferRef, u64),
+        moe_grp: (&BufferRef, u64),
+        moe_mid: (&BufferRef, u64),
+        n_tgs: u64,
+        threads_per_tg: u64,
+    ) {
+        let pipe = match (args.dtype, nr0) {
+            (16, 4) => &self.gu_iq2_xxs_grp2_nr4,
+            (16, 8) => &self.gu_iq2_xxs_grp2_nr8,
+            (19, 4) => &self.gu_iq1_s_grp2_nr4,
+            (19, 8) => &self.gu_iq1_s_grp2_nr8,
+            (29, 4) => &self.gu_iq1_m_grp2_nr4,
+            (29, 8) => &self.gu_iq1_m_grp2_nr8,
+            other => panic!("unsupported gu_grp2 config {other:?}"),
+        };
+        let tpg = threads_per_tg.min(pipe.max_total_threads_per_threadgroup());
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeGateUpArgs>() as u64,
+            (args as *const MoeGateUpArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_gate.0), w_gate.1);
+        enc.set_buffer(2, Some(w_up.0), w_up.1);
+        enc.set_buffer(3, Some(mixed.0), mixed.1);
+        enc.set_buffer(4, Some(moe_grp.0), moe_grp.1);
+        enc.set_buffer(5, Some(moe_mid.0), moe_mid.1);
+        enc.dispatch_thread_groups(MTLSize::new(n_tgs, 1, 1), MTLSize::new(tpg, 1, 1));
     }
 
     /// Encodes expert-grouped `IQ2_XXS` `gate + up + SiLU` (`grid.y = min(n_tok * top_k, 256)`).
@@ -2470,6 +2573,217 @@ mod tests {
                 ("routed_nr4_h4", &b_r4),
                 ("routed_nr8_h4", &b_r8),
             ] {
+                let sv =
+                    unsafe { std::slice::from_raw_parts(buf.contents().cast::<f32>(), out_len) };
+                let e = sr
+                    .iter()
+                    .zip(sv.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max)
+                    / (1.0 + mx);
+                assert!(e < 1e-6, "moe_gu_{nm} dt={dt_id} norm_err={e:.3e}");
+            }
+        }
+    }
+
+    #[test]
+    fn moe_route_group_and_grp2_nr4_match_direct_all_dtypes() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let m = ctx.moe();
+        let opts = MTLResourceOptions::StorageModeShared;
+        let k = 256usize;
+        let n_ff = 66usize;
+        let n_exp = 32usize;
+        let top_k = 8usize;
+        let n_tok = 16usize;
+        let out_len = n_tok * top_k * n_ff;
+
+        let x: Vec<f32> = (0..n_tok * k)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.4)
+            .collect();
+        // Skewed logits so active experts span counts 1..=6 (exercises both n_c==1 and n_c>=2)
+        let logits: Vec<f32> = (0..n_tok * n_exp)
+            .map(|i| {
+                let b = i / n_exp;
+                let e = i % n_exp;
+                let bias = if e < 4 {
+                    3.0
+                } else if e < 12 {
+                    1.0 + ((b + e) % 3) as f32 * 0.6
+                } else {
+                    0.0
+                };
+                bias + ((i as f32) * 0.27).cos() * 1.4
+            })
+            .collect();
+        let bx = dev.new_buffer_with_data(x.as_ptr().cast(), (x.len() * 4) as u64, opts);
+        let blog =
+            dev.new_buffer_with_data(logits.as_ptr().cast(), (logits.len() * 4) as u64, opts);
+
+        let bi_ref = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+        let bw_ref = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+        let bi_grp = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+        let bw_grp = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+        let b_mg_ref = dev.new_buffer(1280 * 4, opts);
+        let b_mg_f = dev.new_buffer(1280 * 4, opts);
+
+        let cb0 = ctx.queue().new_command_buffer();
+        let enc0 = cb0.new_compute_command_encoder();
+        enc0.set_compute_pipeline_state(&m.route_top8);
+        let route_args = [n_exp as u32, top_k as u32, 0u32, 0u32];
+        for b in 0..n_tok {
+            enc0.set_bytes(0, 16, route_args.as_ptr().cast());
+            enc0.set_buffer(1, Some(&blog), (b * n_exp * 4) as u64);
+            enc0.set_buffer(2, Some(&bi_ref), (b * 16 * 4) as u64);
+            enc0.set_buffer(3, Some(&bw_ref), (b * 16 * 4) as u64);
+            enc0.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(32, 1, 1));
+        }
+        enc0.memory_barrier_with_resources(&[&bi_ref]);
+        m.encode_moe_group_sort(
+            enc0,
+            &MoeGroupSortArgs {
+                n_tok: n_tok as u32,
+                top_k: top_k as u32,
+                n_expert: n_exp as u32,
+                _pad: 0,
+            },
+            (&bi_ref, 0),
+            (&b_mg_ref, 0),
+        );
+        m.encode_route_and_group_sort_batch(
+            enc0,
+            &MoeRouteGroupArgs {
+                n_tok: n_tok as u32,
+                top_k: top_k as u32,
+                n_expert: n_exp as u32,
+                _pad: 0,
+            },
+            (&blog, 0),
+            (&bi_grp, 0),
+            (&bw_grp, 0),
+            (&b_mg_f, 0),
+        );
+        enc0.end_encoding();
+        cb0.commit();
+        cb0.wait_until_completed();
+
+        let ri = unsafe { std::slice::from_raw_parts(bi_ref.contents().cast::<u32>(), n_tok * 16) };
+        let gi = unsafe { std::slice::from_raw_parts(bi_grp.contents().cast::<u32>(), n_tok * 16) };
+        let rw = unsafe { std::slice::from_raw_parts(bw_ref.contents().cast::<f32>(), n_tok * 16) };
+        let gw = unsafe { std::slice::from_raw_parts(bw_grp.contents().cast::<f32>(), n_tok * 16) };
+        for b in 0..n_tok {
+            assert_eq!(
+                &ri[b * 16..b * 16 + top_k],
+                &gi[b * 16..b * 16 + top_k],
+                "route ids b={b}"
+            );
+            assert_eq!(
+                &rw[b * 16..b * 16 + top_k],
+                &gw[b * 16..b * 16 + top_k],
+                "route w b={b}"
+            );
+        }
+        let mgr = unsafe { std::slice::from_raw_parts(b_mg_ref.contents().cast::<u32>(), 1280) };
+        let mgf = unsafe { std::slice::from_raw_parts(b_mg_f.contents().cast::<u32>(), 1280) };
+        assert_eq!(&mgr[..n_exp], &mgf[..n_exp], "moe_grp counts");
+        assert_eq!(
+            &mgr[256..256 + n_exp],
+            &mgf[256..256 + n_exp],
+            "moe_grp offs"
+        );
+        let n_act = mgr[768] as usize;
+        assert_eq!(n_act, mgf[768] as usize, "moe_grp n_active");
+        assert_eq!(
+            &mgr[512..512 + n_act],
+            &mgf[512..512 + n_act],
+            "moe_grp active_eids"
+        );
+        assert_eq!(
+            &mgr[1024..1024 + n_tok * top_k],
+            &mgf[1024..1024 + n_tok * top_k],
+            "moe_grp pairs"
+        );
+        let max_cnt = mgr[..n_exp].iter().copied().max().unwrap_or(0);
+        let min_pos_cnt = mgr[..n_exp]
+            .iter()
+            .copied()
+            .filter(|&c| c > 0)
+            .min()
+            .unwrap_or(0);
+        assert!(
+            min_pos_cnt == 1 && max_cnt >= 4,
+            "expected counts spanning 1..>=4, got {min_pos_cnt}..={max_cnt}"
+        );
+
+        for (dt_id, bb) in [(16u32, 66usize), (19u32, 50usize), (29u32, 56usize)] {
+            let exp_bytes = n_ff * bb;
+            let wg: Vec<u8> = (0..n_exp * exp_bytes)
+                .map(|i| ((i * 73 + dt_id as usize * 19 + 11) % 256) as u8)
+                .collect();
+            let wu: Vec<u8> = (0..n_exp * exp_bytes)
+                .map(|i| ((i * 41 + dt_id as usize * 29 + 7) % 256) as u8)
+                .collect();
+            let bwg = dev.new_buffer_with_data(wg.as_ptr().cast(), wg.len() as u64, opts);
+            let bwu = dev.new_buffer_with_data(wu.as_ptr().cast(), wu.len() as u64, opts);
+            let b_ref = dev.new_buffer((out_len * 4) as u64, opts);
+            let b_g4 = dev.new_buffer((out_len * 4) as u64, opts);
+            let b_g8 = dev.new_buffer((out_len * 4) as u64, opts);
+
+            let gu_args = MoeGateUpArgs {
+                k: k as u32,
+                n_ff: n_ff as u32,
+                top_k: top_k as u32,
+                dtype: dt_id,
+                expert_bytes: exp_bytes as u64,
+            };
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            m.encode_gate_up_silu_nr_batch(
+                enc,
+                4,
+                false,
+                &gu_args,
+                (&bwg, 0),
+                (&bwu, 0),
+                (&bx, 0),
+                (&bi_ref, 0),
+                (&b_ref, 0),
+                n_tok as u32,
+                16,
+                128,
+            );
+            m.encode_gate_up_silu_grp2_batch(
+                enc,
+                4,
+                &gu_args,
+                (&bwg, 0),
+                (&bwu, 0),
+                (&bx, 0),
+                (&b_mg_f, 0),
+                (&b_g4, 0),
+                76,
+                128,
+            );
+            m.encode_gate_up_silu_grp2_batch(
+                enc,
+                8,
+                &gu_args,
+                (&bwg, 0),
+                (&bwu, 0),
+                (&bx, 0),
+                (&b_mg_f, 0),
+                (&b_g8, 0),
+                76,
+                128,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+
+            let sr = unsafe { std::slice::from_raw_parts(b_ref.contents().cast::<f32>(), out_len) };
+            let mx = sr.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            for (nm, buf) in [("grp2_nr4", &b_g4), ("grp2_nr8", &b_g8)] {
                 let sv =
                     unsafe { std::slice::from_raw_parts(buf.contents().cast::<f32>(), out_len) };
                 let e = sr
