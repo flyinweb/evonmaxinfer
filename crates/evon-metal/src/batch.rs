@@ -265,6 +265,10 @@ mod macos {
         pub mm_q4_k_mma_f16_b8: ComputePipelineState,
         pub mm_q4_k_mma_b32: ComputePipelineState,
         pub mm_q4_k_mma32_hw_b32: ComputePipelineState,
+        pub mm_q4_k_mma32_2x2_b32: ComputePipelineState,
+        pub mm_q4_k_mma64_nt_b32: ComputePipelineState,
+        pub mm_q5_k_mma32_2x2_b32: ComputePipelineState,
+        pub hc_up_mix_q4_k_mma32_2x2_b32: ComputePipelineState,
         pub mm_q4_k_mma64_b32: ComputePipelineState,
         pub mm_q4_k_mma64_f16_b32: ComputePipelineState,
         pub mm_q8_0_f32: ComputePipelineState,
@@ -364,6 +368,10 @@ mod macos {
                 mm_q4_k_mma_f16_b8: p("kernel_evon_mm_q4_k_mma_f16_b8")?,
                 mm_q4_k_mma_b32: p("kernel_evon_mm_q4_k_mma_b32")?,
                 mm_q4_k_mma32_hw_b32: p("kernel_evon_mm_q4_k_mma32_hw_b32")?,
+                mm_q4_k_mma32_2x2_b32: p("kernel_evon_mm_q4_k_mma32_2x2_b32")?,
+                mm_q4_k_mma64_nt_b32: p("kernel_evon_mm_q4_k_mma64_nt_b32")?,
+                mm_q5_k_mma32_2x2_b32: p("kernel_evon_mm_q5_k_mma32_2x2_b32")?,
+                hc_up_mix_q4_k_mma32_2x2_b32: p("kernel_evon_hc_up_mix_q4_k_mma32_2x2_b32")?,
                 mm_q4_k_mma64_b32: p("kernel_evon_mm_q4_k_mma64_b32")?,
                 mm_q4_k_mma64_f16_b32: p("kernel_evon_mm_q4_k_mma64_f16_b32")?,
                 mm_q8_0_f32: p("kernel_evon_mm_q8_0_f32_b8")?,
@@ -613,7 +621,7 @@ mod macos {
                 )
             } else if args.n_tok >= 9 {
                 (
-                    &self.hc_up_mix_q4_k_mma_b32,
+                    &self.hc_up_mix_q4_k_mma32_2x2_b32,
                     u64::from(args.n_embd.div_ceil(32)),
                 )
             } else {
@@ -670,7 +678,7 @@ mod macos {
                         128u64,
                     ),
                     _ => (
-                        &self.mm_q4_k_mma_b32,
+                        &self.mm_q4_k_mma32_2x2_b32,
                         u64::from(n.div_ceil(32)),
                         1u64,
                         128u64,
@@ -706,7 +714,7 @@ mod macos {
                         128u64,
                     ),
                     _ => (
-                        &self.mm_q5_k_mma_b32,
+                        &self.mm_q5_k_mma32_2x2_b32,
                         u64::from(n.div_ceil(32)),
                         1u64,
                         128u64,
@@ -743,6 +751,40 @@ mod macos {
             enc.set_buffer(2, Some(x.0), x.1);
             enc.set_buffer(3, Some(y.0), y.1);
             enc.dispatch_thread_groups(MTLSize::new(gx, gy, 1), MTLSize::new(tpg, 1, 1));
+        }
+
+        /// Encodes scalar `BF16` GEMM directly (bypassing `mm_bf16_mma_b32`) so PLE
+        /// preserves identical FP32 summation order across `B=1..32` batches.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_mm_bf16_scalar(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            n_tok: u32,
+            k: u32,
+            n: u32,
+            w: (&BufferRef, u64),
+            x: (&BufferRef, u64),
+            y: (&BufferRef, u64),
+        ) {
+            let args = EvbMmArgs {
+                n_tok,
+                k,
+                n,
+                _pad: 0,
+            };
+            enc.set_compute_pipeline_state(&self.mm_bf16_f32);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbMmArgs>() as u64,
+                (&args as *const EvbMmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(w.0), w.1);
+            enc.set_buffer(2, Some(x.0), x.1);
+            enc.set_buffer(3, Some(y.0), y.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(n.div_ceil(4)), u64::from(n_tok.div_ceil(8)), 1),
+                MTLSize::new(128, 1, 1),
+            );
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1814,12 +1856,12 @@ mod macos {
             let ring_snap_stride = (batch.n_qsa as u64) * ring_layer_bytes;
             let conv_snap_stride = (batch.n_gdn * 3 * 8192) as u32;
             let ssm_snap_stride = (batch.n_gdn * 32 * 16_384) as u32;
-            let ple_conv_floats = 9 * 8192;
 
             for (il, desc) in layer_descs.iter().enumerate() {
                 let is_ple = ple.is_some_and(|p| p.layer_idx == il);
                 if il > 0 {
                     if is_ple {
+                        let p = ple.unwrap();
                         bt.encode_hc_post_norm_batch(
                             enc,
                             &EvbHcNormArgs {
@@ -1827,7 +1869,7 @@ mod macos {
                                 n_embd: 2048,
                                 hc_mult: 4,
                                 save_h_out: 0,
-                                skip_norm: 0,
+                                skip_norm: 1,
                                 rms_eps,
                                 _pad0: 0,
                                 _pad1: 0,
@@ -1839,85 +1881,54 @@ mod macos {
                             (&batch.xn, 0),
                             (&batch.res_hc, 0),
                         );
+                        bt.encode_mm_bf16_scalar(
+                            enc,
+                            nt,
+                            2048,
+                            8192,
+                            (weights, p.key_off),
+                            (batch.ple_emb_buf(staging_slot), 0),
+                            (&batch.q_full, 0),
+                        );
+                        bt.encode_mm_bf16_scalar(
+                            enc,
+                            nt,
+                            2048,
+                            2048,
+                            (weights, p.value_off),
+                            (batch.ple_emb_buf(staging_slot), 0),
+                            (&batch.mixed, 0),
+                        );
+                        bm(enc, &[&batch.res_hc, &batch.q_full, &batch.mixed]);
+                        qsa_ple.encode_ple_gate_conv_batch(
+                            enc,
+                            &crate::PleGateConvBatchArgs {
+                                n_tok: nt,
+                                batch_offset: 0,
+                                n_snaps: n_snaps as u32,
+                                n_embd: 2048,
+                                hc_mult: 4,
+                                conv_kernel: 4,
+                                ngram_size: 3,
+                                fuse_hc_norm: 1,
+                                rms_eps,
+                                _pad0: 0,
+                                _pad1: 0,
+                                _pad2: 0,
+                            },
+                            (&batch.q_full, 0),
+                            (&batch.mixed, 0),
+                            (weights, p.norm_key_off),
+                            (weights, p.norm_query_off),
+                            (weights, p.norm_conv_off),
+                            (weights, p.conv1d_off),
+                            (weights, desc.hc_attn_norm_off),
+                            (&self.ple_conv_state, 0),
+                            (&batch.res_hc, 0),
+                            (&batch.xn, 0),
+                            (&batch.ple_conv_snap, 0),
+                        );
                         b2(enc, &batch.res_hc, &batch.xn);
-
-                        let p = ple.unwrap();
-                        for b in 0..n_tok {
-                            let boff = (b * 8192 * 4) as u64;
-                            let poff = (b * 2048 * 4) as u64;
-                            qsa_ple.encode_copy_f32(
-                                enc,
-                                (&batch.res_hc, boff),
-                                (&self.scratch, 0),
-                                8192,
-                            );
-                            qsa_ple.encode_copy_f32(
-                                enc,
-                                (batch.ple_emb_buf(staging_slot), poff),
-                                (&self.ple_emb_buf, 0),
-                                2048,
-                            );
-                            b2(enc, &self.scratch, &self.ple_emb_buf);
-                            qsa_ple.encode_ple_proj(
-                                enc,
-                                &crate::PleProjArgs {
-                                    n_embd: 2048,
-                                    hc_mult: 4,
-                                    _pad0: 0,
-                                    _pad1: 0,
-                                },
-                                (weights, p.key_off),
-                                (weights, p.value_off),
-                                (&self.ple_emb_buf, 0),
-                                (&self.ple_key_buf, 0),
-                                (&self.ple_val_buf, 0),
-                            );
-                            b2(enc, &self.ple_key_buf, &self.ple_val_buf);
-                            qsa_ple.encode_ple_gate_conv(
-                                enc,
-                                &crate::PleGateConvArgs {
-                                    n_embd: 2048,
-                                    hc_mult: 4,
-                                    conv_kernel: 4,
-                                    ngram_size: 3,
-                                    fuse_hc_norm: 1,
-                                    rms_eps,
-                                    _pad0: 0,
-                                    _pad1: 0,
-                                },
-                                (&self.ple_key_buf, 0),
-                                (&self.ple_val_buf, 0),
-                                (weights, p.norm_key_off),
-                                (weights, p.norm_query_off),
-                                (weights, p.norm_conv_off),
-                                (weights, p.conv1d_off),
-                                (weights, desc.hc_attn_norm_off),
-                                (&self.ple_conv_state, 0),
-                                (&self.scratch, 0),
-                            );
-                            b2(enc, &self.scratch, &self.ple_conv_state);
-                            qsa_ple.encode_copy_f32(
-                                enc,
-                                (&self.scratch, 0),
-                                (&batch.res_hc, boff),
-                                8192,
-                            );
-                            qsa_ple.encode_copy_f32(
-                                enc,
-                                (&self.scratch, 8192 * 4),
-                                (&batch.xn, boff),
-                                8192,
-                            );
-                            if b < n_snaps {
-                                qsa_ple.encode_copy_f32(
-                                    enc,
-                                    (&self.ple_conv_state, 0),
-                                    (&batch.ple_conv_snap, (b * ple_conv_floats * 4) as u64),
-                                    ple_conv_floats as u32,
-                                );
-                            }
-                            bm(enc, &[&batch.res_hc, &batch.xn, &batch.ple_conv_snap]);
-                        }
                     } else {
                         bt.encode_hc_post_norm_batch(
                             enc,
@@ -2297,9 +2308,9 @@ mod macos {
                             ],
                         );
 
-                        // When n_snaps == 0 (all prefill chunks & B=1 decode), run 2D parallel
-                        // prep_batch + ring_update_batch instead of O(n_tok) serial launches.
-                        if n_snaps == 0 {
+                        // Stage 2C-4I: always run 2D parallel prep_batch + ring_update(_snap)_batch
+                        // (replaces O(n_tok) serial launches & barriers even when n_snaps > 0).
+                        {
                             let prep_args = crate::QsaPrepBatchArgs {
                                 seq_pos0: seq_pos,
                                 n_tok: nt,
@@ -2374,106 +2385,29 @@ mod macos {
                                     &batch.idx_q,
                                 ],
                             );
-                            qsa_ple.encode_qsa_ring_update_batch(
-                                enc,
-                                &prep_args,
-                                (&batch.idx_k_raw, 0),
-                                (&self.idx_k_ring, qs * ring_layer_bytes),
-                            );
-                        } else {
-                            // Sequential KV + ring + pool update when intermediate snapshots are needed
-                            for b in 0..n_tok {
-                                let p_b = seq_pos + b as u32;
-                                let ring_slot = (p_b % kpool) as u64;
-                                qsa_ple.encode_copy_f32(
+                            if n_snaps > 0 {
+                                qsa_ple.encode_qsa_ring_update_snap_batch(
                                     enc,
-                                    (&batch.idx_k_raw, (b * 128 * 4) as u64),
-                                    (
-                                        &self.idx_k_ring,
-                                        qs * ring_layer_bytes + ring_slot * 128 * 4,
-                                    ),
-                                    128,
+                                    &crate::QsaRingSnapArgs {
+                                        seq_pos0: seq_pos,
+                                        n_tok: nt,
+                                        kpool,
+                                        idx_dim: 128,
+                                        n_snaps: n_snaps as u32,
+                                        snap_stride_floats: (ring_snap_stride / 4) as u32,
+                                        layer_ring_off_floats: (qs * ring_layer_bytes / 4) as u32,
+                                        _pad0: 0,
+                                    },
+                                    (&batch.idx_k_raw, 0),
+                                    (&self.idx_k_ring, qs * ring_layer_bytes),
+                                    (&batch.idx_k_ring_snap, 0),
                                 );
-                                b1(enc, &self.idx_k_ring);
-                                if b < n_snaps {
-                                    qsa_ple.encode_copy_f32(
-                                        enc,
-                                        (&self.idx_k_ring, qs * ring_layer_bytes),
-                                        (
-                                            &batch.idx_k_ring_snap,
-                                            (b as u64) * ring_snap_stride + qs * ring_layer_bytes,
-                                        ),
-                                        4 * 128,
-                                    );
-                                }
-                                let prep_args = QsaPrepArgs {
-                                    seq_pos: p_b,
-                                    max_ctx: kv_stride_ctx,
-                                    n_head: 16,
-                                    n_head_kv: 2,
-                                    head_dim: 256,
-                                    n_idx_head: 4,
-                                    idx_dim: 128,
-                                    kpool,
-                                    n_rot: 64,
-                                    kv_mode: self.kv_mode as u32,
-                                    rope_freq_base,
-                                    rms_eps,
-                                    pos: [p_b as i32; 4],
-                                    sections: rope_sections,
-                                };
-                                if let Some(pt) = pt_buf {
-                                    qsa_ple.encode_qsa_prep_paged(
-                                        enc,
-                                        &prep_args,
-                                        (&batch.q_full, (b * 8192 * 4) as u64),
-                                        (&batch.k, (b * 512 * 4) as u64),
-                                        (&batch.v, (b * 512 * 4) as u64),
-                                        (&batch.idx_q_raw, (b * 512 * 4) as u64),
-                                        (&self.idx_k_ring, qs * ring_layer_bytes),
-                                        (weights, q.q_norm_off),
-                                        (weights, q.k_norm_off),
-                                        (weights, q.idx_q_norm_off),
-                                        (weights, q.idx_k_norm_off),
-                                        (&batch.q, (b * 4096 * 4) as u64),
-                                        (&batch.gate, (b * 4096 * 4) as u64),
-                                        (&batch.idx_q, (b * 512 * 4) as u64),
-                                        (kv_k_buf, qs * kv_layer_bytes),
-                                        (kv_v_buf, qs * kv_layer_bytes),
-                                        (pooled_buf, qs * pooled_layer_bytes),
-                                        (pt, 0),
-                                    );
-                                } else {
-                                    qsa_ple.encode_qsa_prep(
-                                        enc,
-                                        &prep_args,
-                                        (&batch.q_full, (b * 8192 * 4) as u64),
-                                        (&batch.k, (b * 512 * 4) as u64),
-                                        (&batch.v, (b * 512 * 4) as u64),
-                                        (&batch.idx_q_raw, (b * 512 * 4) as u64),
-                                        (&self.idx_k_ring, qs * ring_layer_bytes),
-                                        (weights, q.q_norm_off),
-                                        (weights, q.k_norm_off),
-                                        (weights, q.idx_q_norm_off),
-                                        (weights, q.idx_k_norm_off),
-                                        (&batch.q, (b * 4096 * 4) as u64),
-                                        (&batch.gate, (b * 4096 * 4) as u64),
-                                        (&batch.idx_q, (b * 512 * 4) as u64),
-                                        (kv_k_buf, qs * kv_layer_bytes),
-                                        (kv_v_buf, qs * kv_layer_bytes),
-                                        (pooled_buf, qs * pooled_layer_bytes),
-                                    );
-                                }
-                                bm(
+                            } else {
+                                qsa_ple.encode_qsa_ring_update_batch(
                                     enc,
-                                    &[
-                                        kv_k_buf,
-                                        kv_v_buf,
-                                        pooled_buf,
-                                        &batch.q,
-                                        &batch.gate,
-                                        &batch.idx_q,
-                                    ],
+                                    &prep_args,
+                                    (&batch.idx_k_raw, 0),
+                                    (&self.idx_k_ring, qs * ring_layer_bytes),
                                 );
                             }
                         }
@@ -2765,10 +2699,12 @@ mod macos {
                         (&batch.shexp_gate, 0),
                         (&batch.blk_out, 0),
                     );
-                    let (gu_nr, gu_ng, gu_tpg) = match n_tok {
-                        1 => (8u32, 64u64, 128u64),
-                        2 => (4, 64, 128),
-                        3 => (4, 32, 128),
+                    let (gu_nr, gu_ng, gu_tpg) = match (n_tok, desc.moe_gate_dtype) {
+                        (1, _) => (8u32, 64u64, 128u64),
+                        (2, 19) => (8, 64, 128),
+                        (2, _) => (4, 64, 128),
+                        (3, 19 | 29) => (8, 32, 128),
+                        (3, _) => (4, 32, 128),
                         _ => (8, 32, 256),
                     };
                     moe.encode_gate_up_silu_routed_nr_batch(
@@ -2800,7 +2736,7 @@ mod macos {
                         &[&batch.moe_mid, &batch.exp_ids, &batch.exp_w, &batch.blk_out],
                     );
                 } else {
-                    // Stage 2C-4H A/B: exact-FP32 hoisted-y4 NR0=4 (128x128) beats old NR0=2 (32x512).
+                    // Stage 2C-4H/I A/B: exact-FP32 hoisted-y4 NR0=4 (8 for IQ1_M) direct (128x128).
                     bt.encode_moe_route_top8_batch(
                         enc,
                         &EvbRouteTop8Args {
@@ -2824,9 +2760,14 @@ mod macos {
                     );
                     b1(enc, &batch.exp_ids);
 
+                    let gu_nr = if desc.moe_gate_dtype == 29 {
+                        8u32
+                    } else {
+                        4u32
+                    };
                     moe.encode_gate_up_silu_nr_batch(
                         enc,
-                        4,
+                        gu_nr,
                         false,
                         &MoeGateUpArgs {
                             k: 2048,
@@ -3333,7 +3274,8 @@ mod macos {
 
             // 2D parallel prep_batch + ring_update_batch when n_snaps == 0
             let ring_bytes = (4 * 128 * 4) as u64;
-            if n_snaps == 0 {
+            // Stage 2C-4I: always run parallel prep_batch + ring_update(_snap)_batch.
+            {
                 let prep_args = crate::QsaPrepBatchArgs {
                     seq_pos0: mtp_pos,
                     n_tok: nt,
@@ -3384,75 +3326,29 @@ mod macos {
                         &mb.idx_q,
                     ],
                 );
-                qsa_ple.encode_qsa_ring_update_batch(
-                    enc,
-                    &prep_args,
-                    (&mb.idx_k_raw, 0),
-                    (&self.idx_k_ring, 0),
-                );
-            } else {
-                for b in 0..n_tok {
-                    let p_b = mtp_pos + b as u32;
-                    let ring_slot = (p_b % kpool) as u64;
-                    qsa_ple.encode_copy_f32(
+                if n_snaps > 0 {
+                    qsa_ple.encode_qsa_ring_update_snap_batch(
                         enc,
-                        (&mb.idx_k_raw, (b * 128 * 4) as u64),
-                        (&self.idx_k_ring, ring_slot * 128 * 4),
-                        128,
-                    );
-                    b1(enc, &self.idx_k_ring);
-                    if b < n_snaps {
-                        qsa_ple.encode_copy_f32(
-                            enc,
-                            (&self.idx_k_ring, 0),
-                            (&mb.idx_k_ring_snap, (b as u64) * ring_bytes),
-                            4 * 128,
-                        );
-                    }
-                    qsa_ple.encode_qsa_prep(
-                        enc,
-                        &QsaPrepArgs {
-                            seq_pos: p_b,
-                            max_ctx: self.max_ctx as u32,
-                            n_head: 16,
-                            n_head_kv: 2,
-                            head_dim: 256,
-                            n_idx_head: 4,
-                            idx_dim: 128,
+                        &crate::QsaRingSnapArgs {
+                            seq_pos0: mtp_pos,
+                            n_tok: nt,
                             kpool,
-                            n_rot: 64,
-                            kv_mode: self.kv_mode as u32,
-                            rope_freq_base,
-                            rms_eps,
-                            pos: [p_b as i32; 4],
-                            sections: rope_sections,
+                            idx_dim: 128,
+                            n_snaps: n_snaps as u32,
+                            snap_stride_floats: (ring_bytes / 4) as u32,
+                            layer_ring_off_floats: 0,
+                            _pad0: 0,
                         },
-                        (&mb.q_full, (b * 8192 * 4) as u64),
-                        (&mb.k, (b * 512 * 4) as u64),
-                        (&mb.v, (b * 512 * 4) as u64),
-                        (&mb.idx_q_raw, (b * 512 * 4) as u64),
+                        (&mb.idx_k_raw, 0),
                         (&self.idx_k_ring, 0),
-                        (weights, mtp.q_norm_off),
-                        (weights, mtp.k_norm_off),
-                        (weights, mtp.idx_q_norm_off),
-                        (weights, mtp.idx_k_norm_off),
-                        (&mb.q, (b * 4096 * 4) as u64),
-                        (&mb.gate, (b * 4096 * 4) as u64),
-                        (&mb.idx_q, (b * 512 * 4) as u64),
-                        (&self.kv_k, 0),
-                        (&self.kv_v, 0),
-                        (&self.idx_k_pooled, 0),
+                        (&mb.idx_k_ring_snap, 0),
                     );
-                    bm(
+                } else {
+                    qsa_ple.encode_qsa_ring_update_batch(
                         enc,
-                        &[
-                            &self.kv_k,
-                            &self.kv_v,
-                            &self.idx_k_pooled,
-                            &mb.q,
-                            &mb.gate,
-                            &mb.idx_q,
-                        ],
+                        &prep_args,
+                        (&mb.idx_k_raw, 0),
+                        (&self.idx_k_ring, 0),
                     );
                 }
             }
@@ -4037,7 +3933,79 @@ mod macos {
 
         for (il, desc) in layer_descs.iter().enumerate() {
             let is_ple = ple.is_some_and(|p| p.layer_idx == il);
-            if il > 0 {
+            if is_ple {
+                let p = ple.unwrap();
+                bt.encode_hc_post_norm_batch(
+                    enc,
+                    &EvbHcNormArgs {
+                        n_tok: nt,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        save_h_out: 0,
+                        skip_norm: 1,
+                        rms_eps,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&batch.res_hc, 0),
+                    (&batch.blk_out, 0),
+                    (&batch.inj, 0),
+                    (weights, desc.hc_attn_norm_off),
+                    (&batch.xn, 0),
+                    (&batch.res_hc, 0),
+                );
+                bt.encode_mm_bf16_scalar(
+                    enc,
+                    nt,
+                    2048,
+                    8192,
+                    (weights, p.key_off),
+                    (batch.ple_emb_buf(0), 0),
+                    (&batch.q_full, 0),
+                );
+                bt.encode_mm_bf16_scalar(
+                    enc,
+                    nt,
+                    2048,
+                    2048,
+                    (weights, p.value_off),
+                    (batch.ple_emb_buf(0), 0),
+                    (&batch.mixed, 0),
+                );
+                bm(enc, &[&batch.res_hc, &batch.q_full, &batch.mixed]);
+                for run in runs {
+                    let slot = &slots[run.slot_id];
+                    qsa_ple.encode_ple_gate_conv_batch(
+                        enc,
+                        &crate::PleGateConvBatchArgs {
+                            n_tok: run.len as u32,
+                            batch_offset: run.batch_offset as u32,
+                            n_snaps: 0,
+                            n_embd: 2048,
+                            hc_mult: 4,
+                            conv_kernel: 4,
+                            ngram_size: 3,
+                            fuse_hc_norm: 1,
+                            rms_eps,
+                            _pad0: 0,
+                            _pad1: 0,
+                            _pad2: 0,
+                        },
+                        (&batch.q_full, 0),
+                        (&batch.mixed, 0),
+                        (weights, p.norm_key_off),
+                        (weights, p.norm_query_off),
+                        (weights, p.norm_conv_off),
+                        (weights, p.conv1d_off),
+                        (weights, desc.hc_attn_norm_off),
+                        (&slot.ple_conv_state, 0),
+                        (&batch.res_hc, 0),
+                        (&batch.xn, 0),
+                        (&batch.ple_conv_snap, 0),
+                    );
+                }
+                b2(enc, &batch.res_hc, &batch.xn);
+            } else if il > 0 {
                 bt.encode_hc_post_norm_batch(
                     enc,
                     &EvbHcNormArgs {
@@ -4058,85 +4026,6 @@ mod macos {
                     (&batch.res_hc, 0),
                 );
                 b2(enc, &batch.res_hc, &batch.xn);
-
-                if is_ple {
-                    let p = ple.unwrap();
-                    for run in runs {
-                        let slot = &slots[run.slot_id];
-                        for j in 0..run.len {
-                            let b = run.batch_offset + j;
-                            let boff = (b * 8192 * 4) as u64;
-                            let poff = (b * 2048 * 4) as u64;
-                            qsa_ple.encode_copy_f32(
-                                enc,
-                                (&batch.res_hc, boff),
-                                (&slot.scratch, 0),
-                                8192,
-                            );
-                            qsa_ple.encode_copy_f32(
-                                enc,
-                                (batch.ple_emb_buf(0), poff),
-                                (&slot.ple_emb_buf, 0),
-                                2048,
-                            );
-                            b2(enc, &slot.scratch, &slot.ple_emb_buf);
-                            qsa_ple.encode_ple_proj(
-                                enc,
-                                &crate::PleProjArgs {
-                                    n_embd: 2048,
-                                    hc_mult: 4,
-                                    _pad0: 0,
-                                    _pad1: 0,
-                                },
-                                (weights, p.key_off),
-                                (weights, p.value_off),
-                                (&slot.ple_emb_buf, 0),
-                                (&slot.ple_key_buf, 0),
-                                (&slot.ple_val_buf, 0),
-                            );
-                            b2(enc, &slot.ple_key_buf, &slot.ple_val_buf);
-                            qsa_ple.encode_ple_gate_conv(
-                                enc,
-                                &crate::PleGateConvArgs {
-                                    n_embd: 2048,
-                                    hc_mult: 4,
-                                    conv_kernel: 4,
-                                    ngram_size: 3,
-                                    fuse_hc_norm: 1,
-                                    rms_eps,
-                                    _pad0: 0,
-                                    _pad1: 0,
-                                },
-                                (&slot.ple_key_buf, 0),
-                                (&slot.ple_val_buf, 0),
-                                (weights, p.norm_key_off),
-                                (weights, p.norm_query_off),
-                                (weights, p.norm_conv_off),
-                                (weights, p.conv1d_off),
-                                (weights, desc.hc_attn_norm_off),
-                                (&slot.ple_conv_state, 0),
-                                (&slot.scratch, 0),
-                            );
-                            b2(enc, &slot.scratch, &slot.ple_conv_state);
-                            qsa_ple.encode_copy_f32(
-                                enc,
-                                (&slot.scratch, 0),
-                                (&batch.res_hc, boff),
-                                8192,
-                            );
-                            qsa_ple.encode_copy_f32(
-                                enc,
-                                (&slot.scratch, 8192 * 4),
-                                (&batch.xn, boff),
-                                8192,
-                            );
-                            bm(
-                                enc,
-                                &[&batch.res_hc, &batch.xn, &slot.scratch, &slot.ple_emb_buf],
-                            );
-                        }
-                    }
-                }
             }
 
             // Shared Attn HC down (Q8_0) -> up_mix (Q4_K)
@@ -4806,10 +4695,12 @@ mod macos {
                     (&batch.shexp_gate, 0),
                     (&batch.blk_out, 0),
                 );
-                let (gu_nr, gu_ng, gu_tpg) = match n_tok {
-                    1 => (8u32, 64u64, 128u64),
-                    2 => (4, 64, 128),
-                    3 => (4, 32, 128),
+                let (gu_nr, gu_ng, gu_tpg) = match (n_tok, desc.moe_gate_dtype) {
+                    (1, _) => (8u32, 64u64, 128u64),
+                    (2, 19) => (8, 64, 128),
+                    (2, _) => (4, 64, 128),
+                    (3, 19 | 29) => (8, 32, 128),
+                    (3, _) => (4, 32, 128),
                     _ => (8, 32, 256),
                 };
                 moe.encode_gate_up_silu_routed_nr_batch(
@@ -4864,9 +4755,14 @@ mod macos {
                 );
                 b1(enc, &batch.exp_ids);
 
+                let gu_nr = if desc.moe_gate_dtype == 29 {
+                    8u32
+                } else {
+                    4u32
+                };
                 moe.encode_gate_up_silu_nr_batch(
                     enc,
-                    4,
+                    gu_nr,
                     false,
                     &MoeGateUpArgs {
                         k: 2048,
@@ -6511,5 +6407,166 @@ mod tests {
             ) < 1e-4,
             "shexp_dn_hw_b32"
         );
+    }
+
+    #[test]
+    fn mma32_2x2_and_mma64_nt_fp32_match_reference() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        let opts = MTLResourceOptions::StorageModeShared;
+
+        let max_rel = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| (x - y).abs() / (1e-3 + x.abs().max(y.abs())))
+                .fold(0.0f32, f32::max)
+        };
+        let fill_bytes = |len: usize, seed: usize, blk: usize, dm_bits: u16| -> Vec<u8> {
+            let mut v = vec![0u8; len];
+            for (i, b) in v.iter_mut().enumerate() {
+                *b = ((i * 73 + seed * 19 + 11) % 256) as u8;
+            }
+            for off in (0..len).step_by(blk) {
+                if off + 4 <= len {
+                    v[off..off + 2].copy_from_slice(&dm_bits.to_le_bytes());
+                    v[off + 2..off + 4].copy_from_slice(&dm_bits.to_le_bytes());
+                }
+            }
+            v
+        };
+
+        let k = 512usize;
+        let n = 66usize;
+        let x: Vec<f32> = (0..32 * k)
+            .map(|i| (i as f32 * 0.017).sin() * 0.3)
+            .collect();
+        let w_q4 = fill_bytes(n * (k / 256) * 144, 17, 144, 0x2C00);
+        let w_q5 = fill_bytes(n * (k / 256) * 176, 31, 176, 0x2C00);
+        let bx = dev.new_buffer_with_data(x.as_ptr().cast(), (x.len() * 4) as u64, opts);
+        let bw4 = dev.new_buffer_with_data(w_q4.as_ptr().cast(), w_q4.len() as u64, opts);
+        let bw5 = dev.new_buffer_with_data(w_q5.as_ptr().cast(), w_q5.len() as u64, opts);
+
+        for n_tok in [17usize, 32usize] {
+            let out_len = n_tok * n;
+            let args = EvbMmArgs {
+                n_tok: n_tok as u32,
+                k: k as u32,
+                n: n as u32,
+                _pad: 0,
+            };
+            for (nm, bw, ref_p, new_p, gx, tpg) in [
+                (
+                    "q4_2x2",
+                    &bw4,
+                    &bt.mm_q4_k_mma_b32,
+                    &bt.mm_q4_k_mma32_2x2_b32,
+                    n.div_ceil(32) as u64,
+                    128u64,
+                ),
+                (
+                    "q4_mma64_nt",
+                    &bw4,
+                    &bt.mm_q4_k_mma_b32,
+                    &bt.mm_q4_k_mma64_nt_b32,
+                    n.div_ceil(64) as u64,
+                    256u64,
+                ),
+                (
+                    "q5_2x2",
+                    &bw5,
+                    &bt.mm_q5_k_mma_b32,
+                    &bt.mm_q5_k_mma32_2x2_b32,
+                    n.div_ceil(32) as u64,
+                    128u64,
+                ),
+            ] {
+                let by_r = dev.new_buffer((out_len * 4) as u64, opts);
+                let by_n = dev.new_buffer((out_len * 4) as u64, opts);
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                for (pso, g, t, out) in [
+                    (ref_p, n.div_ceil(32) as u64, 128u64, &by_r),
+                    (new_p, gx, tpg, &by_n),
+                ] {
+                    enc.set_compute_pipeline_state(pso);
+                    enc.set_bytes(
+                        0,
+                        mem::size_of::<EvbMmArgs>() as u64,
+                        (&args as *const EvbMmArgs).cast(),
+                    );
+                    enc.set_buffer(1, Some(bw), 0);
+                    enc.set_buffer(2, Some(&bx), 0);
+                    enc.set_buffer(3, Some(out), 0);
+                    enc.dispatch_thread_groups(MTLSize::new(g, 1, 1), MTLSize::new(t, 1, 1));
+                }
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                let sr =
+                    unsafe { std::slice::from_raw_parts(by_r.contents().cast::<f32>(), out_len) };
+                let sn =
+                    unsafe { std::slice::from_raw_parts(by_n.contents().cast::<f32>(), out_len) };
+                let e = max_rel(sr, sn);
+                assert!(e < 1e-4, "{nm} n_tok={n_tok} max_rel={e:.3e}");
+            }
+
+            // hc_up_mix 2x2
+            let up_embd = 66usize;
+            let lo: Vec<f32> = (0..n_tok * 256)
+                .map(|i| (i as f32 * 0.015).sin() * 0.3)
+                .collect();
+            let xn: Vec<f32> = (0..n_tok * up_embd * 4)
+                .map(|i| (i as f32 * 0.011).cos() * 0.4)
+                .collect();
+            let w_up = fill_bytes(4 * up_embd * 144, 53, 144, 0x2C00);
+            let b_lo = dev.new_buffer_with_data(lo.as_ptr().cast(), (lo.len() * 4) as u64, opts);
+            let b_xn = dev.new_buffer_with_data(xn.as_ptr().cast(), (xn.len() * 4) as u64, opts);
+            let b_wu = dev.new_buffer_with_data(w_up.as_ptr().cast(), w_up.len() as u64, opts);
+            let b_r = dev.new_buffer((n_tok * up_embd * 4) as u64, opts);
+            let b_n = dev.new_buffer((n_tok * up_embd * 4) as u64, opts);
+            let ua = EvbHcUpArgs {
+                n_tok: n_tok as u32,
+                n_embd: up_embd as u32,
+                hc_mult: 4,
+                hc_lr: 256,
+                inv_hc: 0.25,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            for (pso, out) in [
+                (&bt.hc_up_mix_q4_k_mma_b32, &b_r),
+                (&bt.hc_up_mix_q4_k_mma32_2x2_b32, &b_n),
+            ] {
+                enc.set_compute_pipeline_state(pso);
+                enc.set_bytes(
+                    0,
+                    mem::size_of::<EvbHcUpArgs>() as u64,
+                    (&ua as *const EvbHcUpArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&b_wu), 0);
+                enc.set_buffer(2, Some(&b_lo), 0);
+                enc.set_buffer(3, Some(&b_xn), 0);
+                enc.set_buffer(4, Some(out), 0);
+                enc.dispatch_thread_groups(
+                    MTLSize::new(up_embd.div_ceil(32) as u64, 1, 1),
+                    MTLSize::new(128, 1, 1),
+                );
+            }
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let sr = unsafe {
+                std::slice::from_raw_parts(b_r.contents().cast::<f32>(), n_tok * up_embd)
+            };
+            let sn = unsafe {
+                std::slice::from_raw_parts(b_n.contents().cast::<f32>(), n_tok * up_embd)
+            };
+            let e = max_rel(sr, sn);
+            assert!(e < 1e-4, "hc_up_2x2 n_tok={n_tok} max_rel={e:.3e}");
+        }
     }
 }

@@ -336,6 +336,24 @@ pub struct MoePipelines {
     pub gu_iq1_m_routed_nr8: ComputePipelineState,
     /// Exact-FP32 hoisted-`y4` `NR0=8` zero-`I2F` select inline-routed MoE GU (`IQ1_M`).
     pub gu_iq1_m_routed_nr8_sel: ComputePipelineState,
+    /// Read-only `32 KiB` `constant half4[4096]` LUT for zero-`I2F` / zero-`tg`-SRAM `IQ1_S`/`IQ1_M`.
+    pub iq1_grid_h4_buf: metal::Buffer,
+    /// Exact-FP32 `NR0=4` zero-`I2F` `constant half4` direct MoE GU (`IQ1_S`).
+    pub gu_iq1_s_nr4_h4: ComputePipelineState,
+    /// Exact-FP32 `NR0=8` zero-`I2F` `constant half4` direct MoE GU (`IQ1_S`).
+    pub gu_iq1_s_nr8_h4: ComputePipelineState,
+    /// Exact-FP32 `NR0=4` zero-`I2F` `constant half4` direct MoE GU (`IQ1_M`).
+    pub gu_iq1_m_nr4_h4: ComputePipelineState,
+    /// Exact-FP32 `NR0=8` zero-`I2F` `constant half4` direct MoE GU (`IQ1_M`).
+    pub gu_iq1_m_nr8_h4: ComputePipelineState,
+    /// Exact-FP32 `NR0=4` zero-`I2F` `constant half4` inline-routed MoE GU (`IQ1_S`).
+    pub gu_iq1_s_routed_nr4_h4: ComputePipelineState,
+    /// Exact-FP32 `NR0=8` zero-`I2F` `constant half4` inline-routed MoE GU (`IQ1_S`).
+    pub gu_iq1_s_routed_nr8_h4: ComputePipelineState,
+    /// Exact-FP32 `NR0=4` zero-`I2F` `constant half4` inline-routed MoE GU (`IQ1_M`).
+    pub gu_iq1_m_routed_nr4_h4: ComputePipelineState,
+    /// Exact-FP32 `NR0=8` zero-`I2F` `constant half4` inline-routed MoE GU (`IQ1_M`).
+    pub gu_iq1_m_routed_nr8_h4: ComputePipelineState,
     /// Fused top-8 sparse MoE `down + weighted sum + EVFM merge` (generic fallback, e.g. `Q4_K`).
     pub down_merge: ComputePipelineState,
     /// Specialized `IQ2_XXS` `down + weighted sum + EVFM merge` (`2 KiB tg_grid`).
@@ -408,6 +426,15 @@ impl MoePipelines {
             gu_iq1_m_routed_nr4: make(lib_moe, "kernel_evon_moe_gu_iq1_m_routed_nr4")?,
             gu_iq1_m_routed_nr8: make(lib_moe, "kernel_evon_moe_gu_iq1_m_routed_nr8")?,
             gu_iq1_m_routed_nr8_sel: make(lib_moe, "kernel_evon_moe_gu_iq1_m_routed_nr8_sel")?,
+            iq1_grid_h4_buf: build_iq1_grid_h4_buf(device),
+            gu_iq1_s_nr4_h4: make(lib_moe, "kernel_evon_moe_gu_iq1_s_nr4_h4")?,
+            gu_iq1_s_nr8_h4: make(lib_moe, "kernel_evon_moe_gu_iq1_s_nr8_h4")?,
+            gu_iq1_m_nr4_h4: make(lib_moe, "kernel_evon_moe_gu_iq1_m_nr4_h4")?,
+            gu_iq1_m_nr8_h4: make(lib_moe, "kernel_evon_moe_gu_iq1_m_nr8_h4")?,
+            gu_iq1_s_routed_nr4_h4: make(lib_moe, "kernel_evon_moe_gu_iq1_s_routed_nr4_h4")?,
+            gu_iq1_s_routed_nr8_h4: make(lib_moe, "kernel_evon_moe_gu_iq1_s_routed_nr8_h4")?,
+            gu_iq1_m_routed_nr4_h4: make(lib_moe, "kernel_evon_moe_gu_iq1_m_routed_nr4_h4")?,
+            gu_iq1_m_routed_nr8_h4: make(lib_moe, "kernel_evon_moe_gu_iq1_m_routed_nr8_h4")?,
             down_merge: make(lib_moe, "kernel_evon_moe_down_merge")?,
             dn_iq2_xxs: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs")?,
             dn_iq2_xs: make(lib_moe, "kernel_evon_moe_dn_iq2_xs")?,
@@ -878,6 +905,132 @@ impl MoePipelines {
         enc.set_buffer(5, Some(exp_ids_out.0), exp_ids_out.1);
         enc.set_buffer(6, Some(exp_w_out.0), exp_w_out.1);
         enc.set_buffer(7, Some(moe_mid_out.0), moe_mid_out.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs, u64::from(n_tok), 1),
+            MTLSize::new(tpg, 1, 1),
+        );
+    }
+
+    /// Encodes exact-FP32 `NR0=4/8` zero-`I2F` `constant half4` direct MoE GU for `IQ1_S`/`IQ1_M`
+    /// (falls back cleanly to `gu_iq2_xxs_nr{4,8}` for `dtype == 16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gate_up_silu_nr_h4_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        nr0: u32,
+        args: &MoeGateUpArgs,
+        w_gate: (&BufferRef, u64),
+        w_up: (&BufferRef, u64),
+        mixed: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        moe_mid: (&BufferRef, u64),
+        n_tok: u32,
+        n_tgs: u64,
+        threads_per_tg: u64,
+    ) {
+        if args.dtype == 16 {
+            self.encode_gate_up_silu_nr_batch(
+                enc,
+                nr0,
+                false,
+                args,
+                w_gate,
+                w_up,
+                mixed,
+                exp_ids,
+                moe_mid,
+                n_tok,
+                n_tgs,
+                threads_per_tg,
+            );
+            return;
+        }
+        let pipe = match (args.dtype, nr0) {
+            (19, 4) => &self.gu_iq1_s_nr4_h4,
+            (19, 8) => &self.gu_iq1_s_nr8_h4,
+            (29, 4) => &self.gu_iq1_m_nr4_h4,
+            (29, 8) => &self.gu_iq1_m_nr8_h4,
+            other => panic!("unsupported gu_nr_h4 config {other:?}"),
+        };
+        let tpg = threads_per_tg.min(pipe.max_total_threads_per_threadgroup());
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeGateUpArgs>() as u64,
+            (args as *const MoeGateUpArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_gate.0), w_gate.1);
+        enc.set_buffer(2, Some(w_up.0), w_up.1);
+        enc.set_buffer(3, Some(mixed.0), mixed.1);
+        enc.set_buffer(4, Some(exp_ids.0), exp_ids.1);
+        enc.set_buffer(5, Some(moe_mid.0), moe_mid.1);
+        enc.set_buffer(6, Some(&self.iq1_grid_h4_buf), 0);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs, u64::from(n_tok), 1),
+            MTLSize::new(tpg, 1, 1),
+        );
+    }
+
+    /// Encodes exact-FP32 `NR0=4/8` zero-`I2F` `constant half4` inline-routed MoE GU for `IQ1_S`/`IQ1_M`
+    /// (falls back cleanly to `gu_iq2_xxs_routed_nr{4,8}` for `dtype == 16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gate_up_silu_routed_nr_h4_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        nr0: u32,
+        args: &MoeGateUpRoutedArgs,
+        w_gate: (&BufferRef, u64),
+        w_up: (&BufferRef, u64),
+        mixed: (&BufferRef, u64),
+        router_logits: (&BufferRef, u64),
+        exp_ids_out: (&BufferRef, u64),
+        exp_w_out: (&BufferRef, u64),
+        moe_mid_out: (&BufferRef, u64),
+        n_tok: u32,
+        n_tgs: u64,
+        threads_per_tg: u64,
+    ) {
+        if args.dtype == 16 {
+            self.encode_gate_up_silu_routed_nr_batch(
+                enc,
+                nr0,
+                false,
+                args,
+                w_gate,
+                w_up,
+                mixed,
+                router_logits,
+                exp_ids_out,
+                exp_w_out,
+                moe_mid_out,
+                n_tok,
+                n_tgs,
+                threads_per_tg,
+            );
+            return;
+        }
+        let pipe = match (args.dtype, nr0) {
+            (19, 4) => &self.gu_iq1_s_routed_nr4_h4,
+            (19, 8) => &self.gu_iq1_s_routed_nr8_h4,
+            (29, 4) => &self.gu_iq1_m_routed_nr4_h4,
+            (29, 8) => &self.gu_iq1_m_routed_nr8_h4,
+            other => panic!("unsupported gu_routed_nr_h4 config {other:?}"),
+        };
+        let tpg = threads_per_tg.min(pipe.max_total_threads_per_threadgroup());
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeGateUpRoutedArgs>() as u64,
+            (args as *const MoeGateUpRoutedArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_gate.0), w_gate.1);
+        enc.set_buffer(2, Some(w_up.0), w_up.1);
+        enc.set_buffer(3, Some(mixed.0), mixed.1);
+        enc.set_buffer(4, Some(router_logits.0), router_logits.1);
+        enc.set_buffer(5, Some(exp_ids_out.0), exp_ids_out.1);
+        enc.set_buffer(6, Some(exp_w_out.0), exp_w_out.1);
+        enc.set_buffer(7, Some(moe_mid_out.0), moe_mid_out.1);
+        enc.set_buffer(8, Some(&self.iq1_grid_h4_buf), 0);
         enc.dispatch_thread_groups(
             MTLSize::new(n_tgs, u64::from(n_tok), 1),
             MTLSize::new(tpg, 1, 1),
@@ -2164,4 +2317,196 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn moe_gu_iq1_h4_matches_direct_bit_exact() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let m = ctx.moe();
+        let opts = MTLResourceOptions::StorageModeShared;
+        let k = 256usize;
+        let n_ff = 66usize;
+        let n_exp = 16usize;
+        let top_k = 8usize;
+        let n_tok = 3usize;
+        let out_len = n_tok * top_k * n_ff;
+
+        let x: Vec<f32> = (0..n_tok * k)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.4)
+            .collect();
+        let logits: Vec<f32> = (0..n_tok * n_exp)
+            .map(|i| ((i as f32) * 0.19).cos() * 2.0)
+            .collect();
+        let bx = dev.new_buffer_with_data(x.as_ptr().cast(), (x.len() * 4) as u64, opts);
+        let blog =
+            dev.new_buffer_with_data(logits.as_ptr().cast(), (logits.len() * 4) as u64, opts);
+
+        for (dt_id, bb) in [(19u32, 50usize), (29u32, 56usize)] {
+            let exp_bytes = n_ff * bb;
+            let wg: Vec<u8> = (0..n_exp * exp_bytes)
+                .map(|i| ((i * 73 + dt_id as usize * 19 + 11) % 256) as u8)
+                .collect();
+            let wu: Vec<u8> = (0..n_exp * exp_bytes)
+                .map(|i| ((i * 41 + dt_id as usize * 29 + 7) % 256) as u8)
+                .collect();
+            let bwg = dev.new_buffer_with_data(wg.as_ptr().cast(), wg.len() as u64, opts);
+            let bwu = dev.new_buffer_with_data(wu.as_ptr().cast(), wu.len() as u64, opts);
+
+            let bi = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+            let bw = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+            let bi_r = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+            let bw_r = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+            let b_ref = dev.new_buffer((out_len * 4) as u64, opts);
+            let b_d4 = dev.new_buffer((out_len * 4) as u64, opts);
+            let b_d8 = dev.new_buffer((out_len * 4) as u64, opts);
+            let b_r4 = dev.new_buffer((out_len * 4) as u64, opts);
+            let b_r8 = dev.new_buffer((out_len * 4) as u64, opts);
+
+            let gu_args = MoeGateUpArgs {
+                k: k as u32,
+                n_ff: n_ff as u32,
+                top_k: top_k as u32,
+                dtype: dt_id,
+                expert_bytes: exp_bytes as u64,
+            };
+            let rtd_args = MoeGateUpRoutedArgs {
+                k: k as u32,
+                n_ff: n_ff as u32,
+                top_k: top_k as u32,
+                dtype: dt_id,
+                n_expert: n_exp as u32,
+                _pad0: 0,
+                expert_bytes: exp_bytes as u64,
+            };
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&m.route_top8);
+            let route_args = [n_exp as u32, top_k as u32, 0u32, 0u32];
+            for b in 0..n_tok {
+                enc.set_bytes(0, 16, route_args.as_ptr().cast());
+                enc.set_buffer(1, Some(&blog), (b * n_exp * 4) as u64);
+                enc.set_buffer(2, Some(&bi), (b * 16 * 4) as u64);
+                enc.set_buffer(3, Some(&bw), (b * 16 * 4) as u64);
+                enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(32, 1, 1));
+            }
+            enc.memory_barrier_with_resources(&[&bi]);
+            m.encode_gate_up_silu_batch(
+                enc,
+                &gu_args,
+                (&bwg, 0),
+                (&bwu, 0),
+                (&bx, 0),
+                (&bi, 0),
+                (&b_ref, 0),
+                n_tok as u32,
+                16,
+                128,
+            );
+            m.encode_gate_up_silu_nr_h4_batch(
+                enc,
+                4,
+                &gu_args,
+                (&bwg, 0),
+                (&bwu, 0),
+                (&bx, 0),
+                (&bi, 0),
+                (&b_d4, 0),
+                n_tok as u32,
+                16,
+                128,
+            );
+            m.encode_gate_up_silu_nr_h4_batch(
+                enc,
+                8,
+                &gu_args,
+                (&bwg, 0),
+                (&bwu, 0),
+                (&bx, 0),
+                (&bi, 0),
+                (&b_d8, 0),
+                n_tok as u32,
+                16,
+                128,
+            );
+            m.encode_gate_up_silu_routed_nr_h4_batch(
+                enc,
+                4,
+                &rtd_args,
+                (&bwg, 0),
+                (&bwu, 0),
+                (&bx, 0),
+                (&blog, 0),
+                (&bi_r, 0),
+                (&bw_r, 0),
+                (&b_r4, 0),
+                n_tok as u32,
+                16,
+                128,
+            );
+            m.encode_gate_up_silu_routed_nr_h4_batch(
+                enc,
+                8,
+                &rtd_args,
+                (&bwg, 0),
+                (&bwu, 0),
+                (&bx, 0),
+                (&blog, 0),
+                (&bi_r, 0),
+                (&bw_r, 0),
+                (&b_r8, 0),
+                n_tok as u32,
+                16,
+                128,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+
+            let sr = unsafe { std::slice::from_raw_parts(b_ref.contents().cast::<f32>(), out_len) };
+            let mx = sr.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            for (nm, buf) in [
+                ("nr4_h4", &b_d4),
+                ("nr8_h4", &b_d8),
+                ("routed_nr4_h4", &b_r4),
+                ("routed_nr8_h4", &b_r8),
+            ] {
+                let sv =
+                    unsafe { std::slice::from_raw_parts(buf.contents().cast::<f32>(), out_len) };
+                let e = sr
+                    .iter()
+                    .zip(sv.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max)
+                    / (1.0 + mx);
+                assert!(e < 1e-6, "moe_gu_{nm} dt={dt_id} norm_err={e:.3e}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn build_iq1_grid_h4_buf(device: &DeviceRef) -> metal::Buffer {
+    #[inline]
+    fn nib_to_f16(n: u8) -> u16 {
+        match n & 0x0F {
+            0 => 0x0000,
+            1 => 0x3C00,
+            2 => 0x4000,
+            v => panic!("unexpected IQ1 nibble {v}"),
+        }
+    }
+    let mut table = vec![0u16; 2048 * 8];
+    for (i, &g) in evon_core::iq_tables::IQ1S_GRID_GPU.iter().enumerate() {
+        let b = g.to_le_bytes();
+        let base = i * 8;
+        for j in 0..4 {
+            table[base + j] = nib_to_f16(b[j] & 0x0F);
+            table[base + 4 + j] = nib_to_f16(b[j] >> 4);
+        }
+    }
+    device.new_buffer_with_data(
+        table.as_ptr().cast(),
+        (table.len() * std::mem::size_of::<u16>()) as u64,
+        metal::MTLResourceOptions::StorageModeShared,
+    )
 }

@@ -78,6 +78,58 @@ pub struct PleGateConvArgs {
     pub _pad1: u32,
 }
 
+/// Argument struct matching `EvonPleGateConvBatchArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PleGateConvBatchArgs {
+    /// Number of tokens in this contiguous run (`>= 1`).
+    pub n_tok: u32,
+    /// Starting token index inside `key_batch`, `val_batch`, `res_hc_batch`, `xn_batch`.
+    pub batch_offset: u32,
+    /// Number of rollback snapshots (`0..=SNAP_MAX`).
+    pub n_snaps: u32,
+    /// Model embedding dimension (`2048`).
+    pub n_embd: u32,
+    /// Hyper-connection stream count (`4`).
+    pub hc_mult: u32,
+    /// Depthwise conv kernel width (`4`).
+    pub conv_kernel: u32,
+    /// N-gram dilation stride (`3`).
+    pub ngram_size: u32,
+    /// Non-zero to fuse `next_hc_norm_w` into `xn_batch`.
+    pub fuse_hc_norm: u32,
+    /// RMSNorm epsilon (`1e-6`).
+    pub rms_eps: f32,
+    /// Explicit padding.
+    pub _pad0: u32,
+    /// Explicit padding.
+    pub _pad1: u32,
+    /// Explicit padding.
+    pub _pad2: u32,
+}
+
+/// Argument struct matching `EvonQsaRingSnapArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct QsaRingSnapArgs {
+    /// Starting sequence position for batch token `0`.
+    pub seq_pos0: u32,
+    /// Number of tokens in the batch (`1..=BATCH_MAX`).
+    pub n_tok: u32,
+    /// Pool block size (`4`).
+    pub kpool: u32,
+    /// Indexer key dimension (`128`).
+    pub idx_dim: u32,
+    /// Number of rollback snapshots (`0..=SNAP_MAX`).
+    pub n_snaps: u32,
+    /// Stride in `f32` between snapshot slots (`snap_idx`).
+    pub snap_stride_floats: u32,
+    /// Offset in `f32` for this QSA layer inside each snapshot slot.
+    pub layer_ring_off_floats: u32,
+    /// Explicit padding.
+    pub _pad0: u32,
+}
+
 /// Argument struct matching `EvonQsaProjArgs`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -583,6 +635,8 @@ pub struct QsaPlePipelines {
     pub ple_proj: ComputePipelineState,
     /// PLE gating, dilated causal conv1d, state shift, residual add, and fused next `hc_attn_norm`.
     pub ple_gate_conv: ComputePipelineState,
+    /// Batched PLE gate + dilated causal conv1d + optional snapshots & next `hc_attn_norm`.
+    pub ple_gate_conv_batch: ComputePipelineState,
     /// Combined QSA `attn_q/k/v` (`Q5_K`) + `indexer.q/k` (`BF16`) projections.
     pub qsa_qkv_idx_proj: ComputePipelineState,
     /// QSA norm + IMRoPE + optional Hadamard-256 + KV write + k-pool update.
@@ -591,6 +645,8 @@ pub struct QsaPlePipelines {
     pub qsa_prep_batch: ComputePipelineState,
     /// Updates `idx_k_ring` with the last `min(n_tok, kpool)` raw indexer keys.
     pub qsa_ring_update_batch: ComputePipelineState,
+    /// Updates `idx_k_ring` sequentially while capturing `n_snaps` ring snapshots inline.
+    pub qsa_ring_update_snap_batch: ComputePipelineState,
     /// QSA indexer pool scoring (`4×128` heads, `ReLU` sum).
     pub qsa_idx_score: ComputePipelineState,
     /// 2D parallel batched QSA indexer pool scoring across `n_tok`.
@@ -675,10 +731,12 @@ impl QsaPlePipelines {
             token_embd_iq4_nl: make("kernel_evon_token_embd_iq4_nl")?,
             ple_proj: make("kernel_evon_ple_proj")?,
             ple_gate_conv: make("kernel_evon_ple_gate_conv")?,
+            ple_gate_conv_batch: make("kernel_evon_ple_gate_conv_batch")?,
             qsa_qkv_idx_proj: make("kernel_evon_qsa_qkv_idx_proj")?,
             qsa_prep_kv_and_pool: make("kernel_evon_qsa_prep_kv_and_pool")?,
             qsa_prep_batch: make("kernel_evon_qsa_prep_batch")?,
             qsa_ring_update_batch: make("kernel_evon_qsa_ring_update_batch")?,
+            qsa_ring_update_snap_batch: make("kernel_evon_qsa_ring_update_snap_batch")?,
             qsa_idx_score: make("kernel_evon_qsa_idx_score")?,
             qsa_idx_score_batch: make("kernel_evon_qsa_idx_score_batch")?,
             qsa_selvec_top512: make("kernel_evon_qsa_selvec_top512")?,
@@ -1326,6 +1384,71 @@ impl QsaPlePipelines {
         enc.dispatch_thread_groups(
             MTLSize::new(n_tgs_x, u64::from(args.n_tok), 1),
             MTLSize::new(256, 1, 1),
+        );
+    }
+
+    /// Encodes batched PLE gate + dilated causal conv1d + optional snapshots & next `hc_attn_norm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_ple_gate_conv_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &PleGateConvBatchArgs,
+        key_batch: (&BufferRef, u64),
+        val_batch: (&BufferRef, u64),
+        norm_key_w: (&BufferRef, u64),
+        norm_query_w: (&BufferRef, u64),
+        norm_conv_w: (&BufferRef, u64),
+        conv1d_f16: (&BufferRef, u64),
+        next_hc_norm_w: (&BufferRef, u64),
+        ple_conv_state: (&BufferRef, u64),
+        res_hc_batch: (&BufferRef, u64),
+        xn_batch: (&BufferRef, u64),
+        ple_conv_snap: (&BufferRef, u64),
+    ) {
+        enc.set_compute_pipeline_state(&self.ple_gate_conv_batch);
+        enc.set_bytes(
+            0,
+            mem::size_of::<PleGateConvBatchArgs>() as u64,
+            (args as *const PleGateConvBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(key_batch.0), key_batch.1);
+        enc.set_buffer(2, Some(val_batch.0), val_batch.1);
+        enc.set_buffer(3, Some(norm_key_w.0), norm_key_w.1);
+        enc.set_buffer(4, Some(norm_query_w.0), norm_query_w.1);
+        enc.set_buffer(5, Some(norm_conv_w.0), norm_conv_w.1);
+        enc.set_buffer(6, Some(conv1d_f16.0), conv1d_f16.1);
+        enc.set_buffer(7, Some(next_hc_norm_w.0), next_hc_norm_w.1);
+        enc.set_buffer(8, Some(ple_conv_state.0), ple_conv_state.1);
+        enc.set_buffer(9, Some(res_hc_batch.0), res_hc_batch.1);
+        enc.set_buffer(10, Some(xn_batch.0), xn_batch.1);
+        enc.set_buffer(11, Some(ple_conv_snap.0), ple_conv_snap.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(args.hc_mult), 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    }
+
+    /// Updates `idx_k_ring` sequentially while capturing `n_snaps` ring snapshots inline.
+    pub fn encode_qsa_ring_update_snap_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaRingSnapArgs,
+        idx_k_raw_all: (&BufferRef, u64),
+        idx_k_ring: (&BufferRef, u64),
+        idx_k_ring_snap: (&BufferRef, u64),
+    ) {
+        enc.set_compute_pipeline_state(&self.qsa_ring_update_snap_batch);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaRingSnapArgs>() as u64,
+            (args as *const QsaRingSnapArgs).cast(),
+        );
+        enc.set_buffer(1, Some(idx_k_raw_all.0), idx_k_raw_all.1);
+        enc.set_buffer(2, Some(idx_k_ring.0), idx_k_ring.1);
+        enc.set_buffer(3, Some(idx_k_ring_snap.0), idx_k_ring_snap.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(1, 1, 1),
+            MTLSize::new(u64::from(args.idx_dim), 1, 1),
         );
     }
 
@@ -4639,5 +4762,427 @@ mod tests {
         check_page_eq(&gpu_pool.kv_k, phys_max_ctx, page_kv_bytes, 7, 3);
         check_page_eq(&gpu_pool.kv_v, phys_max_ctx, page_kv_bytes, 7, 3);
         check_page_eq(&gpu_pool.idx_k_pooled, total_pages * 16, 16 * id * 2, 7, 3);
+    }
+
+    #[test]
+    fn ple_gate_conv_batch_matches_serial_with_snaps() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let opts = MTLResourceOptions::StorageModeShared;
+        let q = ctx.qsa_ple();
+
+        let n_tok = 4usize;
+        let n_snaps = 2usize;
+        let n_embd = 64usize;
+        let hc_mult = 4usize;
+        let hc_dim = n_embd * hc_mult;
+        let conv_kernel = 4usize;
+        let ngram_size = 3usize;
+        let hist = (conv_kernel - 1) * ngram_size;
+        let rms_eps = 1e-6f32;
+
+        let mk_f32 = |len: usize, seed: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| ((i as f32 + seed) * 0.137).sin() * 0.4)
+                .collect()
+        };
+        let key_all = mk_f32(n_tok * hc_dim, 1.0);
+        let val_all = mk_f32(n_tok * n_embd, 2.0);
+        let res_init = mk_f32(n_tok * hc_dim, 3.0);
+        let state_init = mk_f32(hist * hc_dim, 4.0);
+        let nk_w = mk_f32(hc_dim, 5.0);
+        let nq_w = mk_f32(hc_dim, 6.0);
+        let nc_w = mk_f32(hc_dim, 7.0);
+        let next_w = mk_f32(hc_dim, 8.0);
+        let f32_to_f16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+            let mant = bits & 0x7FFFFF;
+            if exp <= 0 {
+                sign
+            } else if exp >= 31 {
+                sign | 0x7C00
+            } else {
+                sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+            }
+        };
+        let conv_f16: Vec<u16> = (0..hc_dim * conv_kernel)
+            .map(|i| f32_to_f16(((i as f32) * 0.071).cos() * 0.25))
+            .collect();
+
+        let b_key =
+            dev.new_buffer_with_data(key_all.as_ptr().cast(), (key_all.len() * 4) as u64, opts);
+        let b_val =
+            dev.new_buffer_with_data(val_all.as_ptr().cast(), (val_all.len() * 4) as u64, opts);
+        let b_nk = dev.new_buffer_with_data(nk_w.as_ptr().cast(), (nk_w.len() * 4) as u64, opts);
+        let b_nq = dev.new_buffer_with_data(nq_w.as_ptr().cast(), (nq_w.len() * 4) as u64, opts);
+        let b_nc = dev.new_buffer_with_data(nc_w.as_ptr().cast(), (nc_w.len() * 4) as u64, opts);
+        let b_nw =
+            dev.new_buffer_with_data(next_w.as_ptr().cast(), (next_w.len() * 4) as u64, opts);
+        let b_cw =
+            dev.new_buffer_with_data(conv_f16.as_ptr().cast(), (conv_f16.len() * 2) as u64, opts);
+
+        let b_st_ref = dev.new_buffer_with_data(
+            state_init.as_ptr().cast(),
+            (state_init.len() * 4) as u64,
+            opts,
+        );
+        let b_scr = dev.new_buffer((16_384 * 4) as u64, opts);
+        let mut res_ref = vec![0.0f32; n_tok * hc_dim];
+        let mut xn_ref = vec![0.0f32; n_tok * hc_dim];
+        let mut snap_ref = vec![0.0f32; n_snaps * hist * hc_dim];
+
+        for b in 0..n_tok {
+            unsafe {
+                let sp = b_scr.contents().cast::<f32>();
+                std::ptr::copy_nonoverlapping(res_init[b * hc_dim..].as_ptr(), sp, hc_dim);
+            }
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            q.encode_ple_gate_conv(
+                enc,
+                &PleGateConvArgs {
+                    n_embd: n_embd as u32,
+                    hc_mult: hc_mult as u32,
+                    conv_kernel: conv_kernel as u32,
+                    ngram_size: ngram_size as u32,
+                    fuse_hc_norm: 1,
+                    rms_eps,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (&b_key, (b * hc_dim * 4) as u64),
+                (&b_val, (b * n_embd * 4) as u64),
+                (&b_nk, 0),
+                (&b_nq, 0),
+                (&b_nc, 0),
+                (&b_cw, 0),
+                (&b_nw, 0),
+                (&b_st_ref, 0),
+                (&b_scr, 0),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            unsafe {
+                let sp = b_scr.contents().cast::<f32>();
+                res_ref[b * hc_dim..(b + 1) * hc_dim]
+                    .copy_from_slice(std::slice::from_raw_parts(sp, hc_dim));
+                xn_ref[b * hc_dim..(b + 1) * hc_dim]
+                    .copy_from_slice(std::slice::from_raw_parts(sp.add(8192), hc_dim));
+                if b < n_snaps {
+                    let stp = b_st_ref.contents().cast::<f32>();
+                    snap_ref[b * hist * hc_dim..(b + 1) * hist * hc_dim]
+                        .copy_from_slice(std::slice::from_raw_parts(stp, hist * hc_dim));
+                }
+            }
+        }
+
+        let b_st_bat = dev.new_buffer_with_data(
+            state_init.as_ptr().cast(),
+            (state_init.len() * 4) as u64,
+            opts,
+        );
+        let b_res_bat =
+            dev.new_buffer_with_data(res_init.as_ptr().cast(), (res_init.len() * 4) as u64, opts);
+        let b_xn_bat = dev.new_buffer((n_tok * hc_dim * 4) as u64, opts);
+        let b_sn_bat = dev.new_buffer((n_snaps * hist * hc_dim * 4) as u64, opts);
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        q.encode_ple_gate_conv_batch(
+            enc,
+            &PleGateConvBatchArgs {
+                n_tok: n_tok as u32,
+                batch_offset: 0,
+                n_snaps: n_snaps as u32,
+                n_embd: n_embd as u32,
+                hc_mult: hc_mult as u32,
+                conv_kernel: conv_kernel as u32,
+                ngram_size: ngram_size as u32,
+                fuse_hc_norm: 1,
+                rms_eps,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            },
+            (&b_key, 0),
+            (&b_val, 0),
+            (&b_nk, 0),
+            (&b_nq, 0),
+            (&b_nc, 0),
+            (&b_cw, 0),
+            (&b_nw, 0),
+            (&b_st_bat, 0),
+            (&b_res_bat, 0),
+            (&b_xn_bat, 0),
+            (&b_sn_bat, 0),
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+
+        let max_d = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let s_res = unsafe {
+            std::slice::from_raw_parts(b_res_bat.contents().cast::<f32>(), res_ref.len())
+        };
+        let s_xn =
+            unsafe { std::slice::from_raw_parts(b_xn_bat.contents().cast::<f32>(), xn_ref.len()) };
+        let s_st_r = unsafe {
+            std::slice::from_raw_parts(b_st_ref.contents().cast::<f32>(), state_init.len())
+        };
+        let s_st_b = unsafe {
+            std::slice::from_raw_parts(b_st_bat.contents().cast::<f32>(), state_init.len())
+        };
+        let s_sn = unsafe {
+            std::slice::from_raw_parts(b_sn_bat.contents().cast::<f32>(), snap_ref.len())
+        };
+        assert!(
+            max_d(&res_ref, s_res) < 1e-6,
+            "ple res_hc diff={}",
+            max_d(&res_ref, s_res)
+        );
+        assert!(
+            max_d(&xn_ref, s_xn) < 1e-6,
+            "ple xn diff={}",
+            max_d(&xn_ref, s_xn)
+        );
+        assert!(
+            max_d(s_st_r, s_st_b) < 1e-6,
+            "ple state diff={}",
+            max_d(s_st_r, s_st_b)
+        );
+        assert!(
+            max_d(&snap_ref, s_sn) < 1e-6,
+            "ple snap diff={}",
+            max_d(&snap_ref, s_sn)
+        );
+    }
+
+    #[test]
+    fn qsa_prep_batch_with_ring_snap_matches_serial() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let opts = MTLResourceOptions::StorageModeShared;
+        let qp = ctx.qsa_ple();
+
+        let seq_pos0 = 2u32;
+        let n_tok = 3usize;
+        let n_snaps = 2usize;
+        let max_ctx = 64usize;
+        let n_head = 16usize;
+        let n_head_kv = 2usize;
+        let hd = 256usize;
+        let n_ih = 4usize;
+        let id = 128usize;
+        let kpool = 4u32;
+        let kv_elem_bytes = 144usize;
+        let rms_eps = 1e-6f32;
+        let rope_freq_base = 1e7f32;
+        let sections = [11i32, 11, 10, 0];
+
+        let mk = |len: usize, seed: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| ((i as f32 + seed) * 0.113).sin() * 0.5)
+                .collect()
+        };
+        let q_full = mk(n_tok * n_head * hd * 2, 1.0);
+        let k_in = mk(n_tok * n_head_kv * hd, 2.0);
+        let v_in = mk(n_tok * n_head_kv * hd, 3.0);
+        let iq_raw = mk(n_tok * n_ih * id, 4.0);
+        let ik_raw = mk(n_tok * id, 5.0);
+        let ring_init = mk(4 * id, 6.0);
+        let qn = mk(hd, 7.0);
+        let kn = mk(hd, 8.0);
+        let iqn = mk(id, 9.0);
+        let ikn = mk(id, 10.0);
+
+        let b_qf =
+            dev.new_buffer_with_data(q_full.as_ptr().cast(), (q_full.len() * 4) as u64, opts);
+        let b_k = dev.new_buffer_with_data(k_in.as_ptr().cast(), (k_in.len() * 4) as u64, opts);
+        let b_v = dev.new_buffer_with_data(v_in.as_ptr().cast(), (v_in.len() * 4) as u64, opts);
+        let b_iqr =
+            dev.new_buffer_with_data(iq_raw.as_ptr().cast(), (iq_raw.len() * 4) as u64, opts);
+        let b_ikr =
+            dev.new_buffer_with_data(ik_raw.as_ptr().cast(), (ik_raw.len() * 4) as u64, opts);
+        let b_qn = dev.new_buffer_with_data(qn.as_ptr().cast(), (qn.len() * 4) as u64, opts);
+        let b_kn = dev.new_buffer_with_data(kn.as_ptr().cast(), (kn.len() * 4) as u64, opts);
+        let b_iqn = dev.new_buffer_with_data(iqn.as_ptr().cast(), (iqn.len() * 4) as u64, opts);
+        let b_ikn = dev.new_buffer_with_data(ikn.as_ptr().cast(), (ikn.len() * 4) as u64, opts);
+
+        let r_ring = dev.new_buffer_with_data(
+            ring_init.as_ptr().cast(),
+            (ring_init.len() * 4) as u64,
+            opts,
+        );
+        let r_snap = dev.new_buffer((n_snaps * 4 * id * 4) as u64, opts);
+        let r_q = dev.new_buffer((n_tok * n_head * hd * 4) as u64, opts);
+        let r_g = dev.new_buffer((n_tok * n_head * hd * 4) as u64, opts);
+        let r_iq = dev.new_buffer((n_tok * n_ih * id * 4) as u64, opts);
+        let r_kk = dev.new_buffer((n_head_kv * max_ctx * kv_elem_bytes) as u64, opts);
+        let r_kv = dev.new_buffer((n_head_kv * max_ctx * kv_elem_bytes) as u64, opts);
+        let r_pool = dev.new_buffer(((max_ctx / 4) * id * 2) as u64, opts);
+
+        for b in 0..n_tok {
+            let p_b = seq_pos0 + b as u32;
+            let slot = (p_b % kpool) as u64;
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            qp.encode_copy_f32(
+                enc,
+                (&b_ikr, (b * id * 4) as u64),
+                (&r_ring, slot * id as u64 * 4),
+                id as u32,
+            );
+            enc.memory_barrier_with_resources(&[&r_ring]);
+            if b < n_snaps {
+                qp.encode_copy_f32(
+                    enc,
+                    (&r_ring, 0),
+                    (&r_snap, (b * 4 * id * 4) as u64),
+                    (4 * id) as u32,
+                );
+            }
+            qp.encode_qsa_prep(
+                enc,
+                &QsaPrepArgs {
+                    seq_pos: p_b,
+                    max_ctx: max_ctx as u32,
+                    n_head: n_head as u32,
+                    n_head_kv: n_head_kv as u32,
+                    head_dim: hd as u32,
+                    n_idx_head: n_ih as u32,
+                    idx_dim: id as u32,
+                    kpool,
+                    n_rot: 64,
+                    kv_mode: 1,
+                    rope_freq_base,
+                    rms_eps,
+                    pos: [p_b as i32; 4],
+                    sections,
+                },
+                (&b_qf, (b * n_head * hd * 2 * 4) as u64),
+                (&b_k, (b * n_head_kv * hd * 4) as u64),
+                (&b_v, (b * n_head_kv * hd * 4) as u64),
+                (&b_iqr, (b * n_ih * id * 4) as u64),
+                (&r_ring, 0),
+                (&b_qn, 0),
+                (&b_kn, 0),
+                (&b_iqn, 0),
+                (&b_ikn, 0),
+                (&r_q, (b * n_head * hd * 4) as u64),
+                (&r_g, (b * n_head * hd * 4) as u64),
+                (&r_iq, (b * n_ih * id * 4) as u64),
+                (&r_kk, 0),
+                (&r_kv, 0),
+                (&r_pool, 0),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+        }
+
+        let p_ring = dev.new_buffer_with_data(
+            ring_init.as_ptr().cast(),
+            (ring_init.len() * 4) as u64,
+            opts,
+        );
+        let p_snap = dev.new_buffer((n_snaps * 4 * id * 4) as u64, opts);
+        let p_q = dev.new_buffer((n_tok * n_head * hd * 4) as u64, opts);
+        let p_g = dev.new_buffer((n_tok * n_head * hd * 4) as u64, opts);
+        let p_iq = dev.new_buffer((n_tok * n_ih * id * 4) as u64, opts);
+        let p_kk = dev.new_buffer((n_head_kv * max_ctx * kv_elem_bytes) as u64, opts);
+        let p_kv = dev.new_buffer((n_head_kv * max_ctx * kv_elem_bytes) as u64, opts);
+        let p_pool = dev.new_buffer(((max_ctx / 4) * id * 2) as u64, opts);
+
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        qp.encode_qsa_prep_batch(
+            enc,
+            &QsaPrepBatchArgs {
+                seq_pos0,
+                n_tok: n_tok as u32,
+                max_ctx: max_ctx as u32,
+                n_head: n_head as u32,
+                n_head_kv: n_head_kv as u32,
+                head_dim: hd as u32,
+                n_idx_head: n_ih as u32,
+                idx_dim: id as u32,
+                kpool,
+                n_rot: 64,
+                kv_mode: 1,
+                rope_freq_base,
+                rms_eps,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+                sections,
+            },
+            (&b_qf, 0),
+            (&b_k, 0),
+            (&b_v, 0),
+            (&b_iqr, 0),
+            (&b_ikr, 0),
+            (&p_ring, 0),
+            (&b_qn, 0),
+            (&b_kn, 0),
+            (&b_iqn, 0),
+            (&b_ikn, 0),
+            (&p_q, 0),
+            (&p_g, 0),
+            (&p_iq, 0),
+            (&p_kk, 0),
+            (&p_kv, 0),
+            (&p_pool, 0),
+        );
+        enc.memory_barrier_with_resources(&[&p_kk, &p_kv, &p_pool, &p_q, &p_g, &p_iq]);
+        qp.encode_qsa_ring_update_snap_batch(
+            enc,
+            &QsaRingSnapArgs {
+                seq_pos0,
+                n_tok: n_tok as u32,
+                kpool,
+                idx_dim: id as u32,
+                n_snaps: n_snaps as u32,
+                snap_stride_floats: (4 * id) as u32,
+                layer_ring_off_floats: 0,
+                _pad0: 0,
+            },
+            (&b_ikr, 0),
+            (&p_ring, 0),
+            (&p_snap, 0),
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+
+        let approx_f32 = |a: &metal::Buffer, b: &metal::Buffer, n: usize, nm: &str| {
+            let fa = unsafe { std::slice::from_raw_parts(a.contents().cast::<f32>(), n / 4) };
+            let fb = unsafe { std::slice::from_raw_parts(b.contents().cast::<f32>(), n / 4) };
+            let d = fa
+                .iter()
+                .zip(fb.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(d < 1e-6, "{nm} max_abs={d:.3e}");
+        };
+        let eq_bytes = |a: &metal::Buffer, b: &metal::Buffer, n: usize, nm: &str| {
+            let sa = unsafe { std::slice::from_raw_parts(a.contents().cast::<u8>(), n) };
+            let sb = unsafe { std::slice::from_raw_parts(b.contents().cast::<u8>(), n) };
+            assert_eq!(sa, sb, "{nm} byte mismatch");
+        };
+        approx_f32(&r_q, &p_q, n_tok * n_head * hd * 4, "q");
+        eq_bytes(&r_g, &p_g, n_tok * n_head * hd * 4, "gate");
+        approx_f32(&r_iq, &p_iq, n_tok * n_ih * id * 4, "idx_q");
+        eq_bytes(&r_ring, &p_ring, 4 * id * 4, "idx_k_ring");
+        eq_bytes(&r_snap, &p_snap, n_snaps * 4 * id * 4, "idx_k_ring_snap");
+        let rp = unsafe { std::slice::from_raw_parts(r_pool.contents().cast::<u8>(), id * 2) };
+        let pp = unsafe { std::slice::from_raw_parts(p_pool.contents().cast::<u8>(), id * 2) };
+        assert_eq!(rp, pp, "idx_k_pooled[0] mismatch");
     }
 }

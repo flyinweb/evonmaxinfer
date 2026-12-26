@@ -4326,3 +4326,205 @@ kernel void kernel_evon_qsa_gqa_grouped_paged(
         }
     }
 }
+
+// ===========================================================================
+// Stage 2C-4I Workstream A: Batched PLE Gate + Conv1D + Next hc_attn_norm
+// Grid: (hc_mult=4, 1, 1) x (256, 1, 1)
+// ===========================================================================
+struct EvonPleGateConvBatchArgs {
+    uint n_tok;
+    uint batch_offset;
+    uint n_snaps;
+    uint n_embd;
+    uint hc_mult;
+    uint conv_kernel;
+    uint ngram_size;
+    uint fuse_hc_norm;
+    float rms_eps;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+kernel void kernel_evon_ple_gate_conv_batch(
+        constant EvonPleGateConvBatchArgs &args [[buffer(0)]],
+        device const float *key_batch           [[buffer(1)]],
+        device const float *val_batch           [[buffer(2)]],
+        device const float *norm_key_w          [[buffer(3)]],
+        device const float *norm_query_w        [[buffer(4)]],
+        device const float *norm_conv_w         [[buffer(5)]],
+        device const uchar *conv1d_f16          [[buffer(6)]],
+        device const float *next_hc_norm_w      [[buffer(7)]],
+        device float *ple_conv_state            [[buffer(8)]],
+        device float *res_hc_batch              [[buffer(9)]],
+        device float *xn_batch                  [[buffer(10)]],
+        device float *ple_conv_snap             [[buffer(11)]],
+        uint s    [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint tpg  [[threads_per_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint n_embd = args.n_embd;
+    const uint hc_dim = n_embd * args.hc_mult;
+    const uint base = s * n_embd;
+    const uint n_sg = tpg >> 5u;
+    const uint hist = (args.conv_kernel - 1u) * args.ngram_size;
+
+    threadgroup float tg_red[32];
+    threadgroup float tg_s[4];
+
+    for (uint b = 0u; b < args.n_tok; ++b) {
+        const uint bo = args.batch_offset + b;
+        device const float *key_in = key_batch + ulong(bo) * ulong(hc_dim);
+        device const float *val_in = val_batch + ulong(bo) * ulong(n_embd);
+        device float *res_hc = res_hc_batch + ulong(bo) * ulong(hc_dim) + base;
+        device float *xn = xn_batch + ulong(bo) * ulong(hc_dim) + base;
+
+        // 1. RMS stats for key & query streams
+        float k_sq = 0.0f, q_sq = 0.0f;
+        for (uint j = tid; j < n_embd; j += tpg) {
+            const float kv = key_in[base + j];
+            const float qv = res_hc[j];
+            k_sq = fma(kv, kv, k_sq);
+            q_sq = fma(qv, qv, q_sq);
+        }
+        k_sq = simd_sum(k_sq);
+        q_sq = simd_sum(q_sq);
+        if (lane == 0u) { tg_red[sg] = k_sq; tg_red[16u + sg] = q_sq; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float tk = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
+            const float tq = simd_sum(lane < n_sg ? tg_red[16u + lane] : 0.0f);
+            if (lane == 0u) {
+                tg_s[0] = 1.0f / sqrt(tk / float(n_embd) + args.rms_eps);
+                tg_s[1] = 1.0f / sqrt(tq / float(n_embd) + args.rms_eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. Dot(key_n, query_n) / sqrt(n_embd) -> signed-sqrt sigmoid gate
+        const float inv_k = tg_s[0];
+        const float inv_q = tg_s[1];
+        float dot_acc = 0.0f;
+        for (uint j = tid; j < n_embd; j += tpg) {
+            const float kn = (key_in[base + j] * inv_k) * norm_key_w[base + j];
+            const float qn = (res_hc[j] * inv_q) * norm_query_w[base + j];
+            dot_acc = fma(kn, qn, dot_acc);
+        }
+        dot_acc = simd_sum(dot_acc);
+        if (lane == 0u) tg_red[sg] = dot_acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float td = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f) / sqrt(float(n_embd));
+            if (lane == 0u) {
+                const float sgn = (td > 0.0f) ? 1.0f : ((td < 0.0f) ? -1.0f : 0.0f);
+                tg_s[2] = evq_sigmoid(sgn * sqrt(max(fabs(td), 1.0e-6f)));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Gated value RMS stat
+        const float gate_s = tg_s[2];
+        float g_sq = 0.0f;
+        for (uint j = tid; j < n_embd; j += tpg) {
+            const float gv = val_in[j] * gate_s;
+            g_sq = fma(gv, gv, g_sq);
+        }
+        g_sq = simd_sum(g_sq);
+        if (lane == 0u) tg_red[sg] = g_sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float tg = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
+            if (lane == 0u) tg_s[3] = 1.0f / sqrt(tg / float(n_embd) + args.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. Dilated causal depthwise conv1d + shift state + optional snapshot + res_hc update
+        const float inv_g = tg_s[3];
+        float r_sq = 0.0f;
+        for (uint j = tid; j < n_embd; j += tpg) {
+            const uint c = base + j;
+            const float gv = val_in[j] * gate_s;
+            const float ng = (gv * inv_g) * norm_conv_w[c];
+
+            device const half *wc = (device const half *)(conv1d_f16 + ulong(c) * ulong(args.conv_kernel) * 2ul);
+            float acc = 0.0f;
+            for (uint k = 0u; k < args.conv_kernel; ++k) {
+                const float xk = (k + 1u == args.conv_kernel)
+                    ? ng
+                    : ple_conv_state[ulong(k * args.ngram_size) * ulong(hc_dim) + ulong(c)];
+                acc = fma(float(wc[k]), xk, acc);
+            }
+            const float conv_out = evq_silu(acc);
+
+            for (uint t = 0u; t + 1u < hist; ++t) {
+                ple_conv_state[ulong(t) * ulong(hc_dim) + ulong(c)] =
+                    ple_conv_state[ulong(t + 1u) * ulong(hc_dim) + ulong(c)];
+            }
+            ple_conv_state[ulong(hist - 1u) * ulong(hc_dim) + ulong(c)] = ng;
+
+            if (b < args.n_snaps) {
+                for (uint t = 0u; t < hist; ++t) {
+                    ple_conv_snap[(ulong(b) * ulong(hist) + ulong(t)) * ulong(hc_dim) + ulong(c)] =
+                        ple_conv_state[ulong(t) * ulong(hc_dim) + ulong(c)];
+                }
+            }
+
+            const float rv = res_hc[j] + gv + conv_out;
+            res_hc[j] = rv;
+            r_sq = fma(rv, rv, r_sq);
+        }
+        if (args.fuse_hc_norm != 0u) {
+            r_sq = simd_sum(r_sq);
+            if (lane == 0u) tg_red[sg] = r_sq;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                const float tr = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
+                if (lane == 0u) tg_s[0] = 1.0f / sqrt(tr / float(n_embd) + args.rms_eps);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float inv_r = tg_s[0];
+            for (uint j = tid; j < n_embd; j += tpg) {
+                xn[j] = (res_hc[j] * inv_r) * next_hc_norm_w[base + j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ===========================================================================
+// Stage 2C-4I Workstream B: Batched QSA ring update with inline snapshots
+// Grid: (1, 1, 1) x (128, 1, 1)
+// ===========================================================================
+struct EvonQsaRingSnapArgs {
+    uint seq_pos0;
+    uint n_tok;
+    uint kpool;
+    uint idx_dim;
+    uint n_snaps;
+    uint snap_stride_floats;
+    uint layer_ring_off_floats;
+    uint _pad0;
+};
+
+kernel void kernel_evon_qsa_ring_update_snap_batch(
+        constant EvonQsaRingSnapArgs &args [[buffer(0)]],
+        device const float *idx_k_raw_all  [[buffer(1)]],
+        device float *idx_k_ring           [[buffer(2)]],
+        device float *idx_k_ring_snap      [[buffer(3)]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    const uint id = args.idx_dim;
+    if (tid >= id) return;
+    for (uint b = 0u; b < args.n_tok; ++b) {
+        const uint slot = (args.seq_pos0 + b) % args.kpool;
+        idx_k_ring[ulong(slot) * ulong(id) + tid] = idx_k_raw_all[ulong(b) * ulong(id) + tid];
+        if (b < args.n_snaps) {
+            const ulong dst_base = ulong(b) * ulong(args.snap_stride_floats)
+                + ulong(args.layer_ring_off_floats);
+            for (uint s = 0u; s < args.kpool; ++s) {
+                idx_k_ring_snap[dst_base + ulong(s) * ulong(id) + tid] =
+                    idx_k_ring[ulong(s) * ulong(id) + tid];
+            }
+        }
+    }
+}
