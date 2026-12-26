@@ -1,0 +1,15 @@
+{
+  "device_name": "Apple M2 Max",
+  "iters": 25,
+  "measured_readonly_ceiling_gbs": 346.48009834811756,
+  "measured_readonly_ceiling_pct_nominal": 86.62002458702938,
+  "methodology": "contiguous 128-bit float4 read-only StorageModeShared buffer, non-zero page touch, zero barriers, conditional sink write, median of 25 timed command buffers after 5 warmup",
+  "nominal_gbs": 400.0,
+  "probe_256mib_gbs": 344.95882130102876,
+  "probe_256mib_ms": 0.7781666663504438,
+  "probe_256mib_pct_nominal": 86.23970532525718,
+  "probe_512mib_gbs": 346.48009834811756,
+  "probe_512mib_ms": 1.549499998873216,
+  "probe_512mib_pct_nominal": 86.62002458702938,
+  "warmup": 5
+}

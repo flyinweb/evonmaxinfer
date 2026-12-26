@@ -35,11 +35,13 @@ jobs:
         run: cargo doc --workspace --no-deps
 
   check-macos-arm64:
-    name: macOS ARM64 (local M1 Max — Metal, clippy, test)
+    name: macOS ARM64 (local Apple Silicon — Metal, clippy, test)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, macOS, ARM64, evon-local]
     steps:
       - uses: actions/checkout@v4
+      - name: Ensure cargo bin is on PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Show Rust toolchain
         run: rustc --version && cargo --version
       - name: Validate Metal shader syntax
