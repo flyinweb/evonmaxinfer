@@ -100,9 +100,10 @@ mod macos {
     use metal::{Buffer, MTLDispatchType};
 
     use crate::{
-        BatchLogitsMode, EvonMetalContext, MetalError, ModelHeadOffsets, MtpBatchScratch,
-        MtpLayerOffsets, MtpMetalState, PersistentMoeLayerDesc, PleLayerOffsets, QsaLayerOffsets,
-        Qwen4BatchScratch, Qwen4MetalState, BATCH_MAX,
+        encode_full_40l_forward_multislot, BatchLogitsMode, BatchSlotRun, BatchTokenEntry,
+        EvonMetalContext, MetalError, ModelHeadOffsets, MtpBatchScratch, MtpLayerOffsets,
+        MtpMetalState, PersistentMoeLayerDesc, PleLayerOffsets, QsaLayerOffsets, Qwen4BatchScratch,
+        Qwen4MetalState, BATCH_MAX, MAX_LOGITS_SLOTS,
     };
 
     use super::{GenerateOptions, GenerateOutput, PrefillStats};
@@ -263,9 +264,9 @@ mod macos {
     pub struct Qwen4NativeEngine {
         /// Metal compute context and precompiled shaders.
         pub ctx: EvonMetalContext,
-        /// Target 40L unified-memory execution state.
-        pub state: Qwen4MetalState,
-        /// Dedicated `blk.40` MTP draft layer state.
+        /// Per-slot target 40L unified-memory execution states (`len() == max_slots`).
+        pub slots: Vec<Qwen4MetalState>,
+        /// Dedicated `blk.40` MTP draft layer state (single-stream slot `0`).
         pub mtp_state: MtpMetalState,
         /// Target 40L multi-token batch scratch + 2-slot rollback snapshots.
         pub batch: Qwen4BatchScratch,
@@ -284,9 +285,9 @@ mod macos {
         pub tokenizer: Qwen4Tokenizer,
         /// Shard 1 backing mmap (kept alive strictly after `weights_buf` drops).
         _s1: GgufFile,
-        /// Active sequence token history (used for Engram PLE n-gram hashing).
-        token_history: Vec<i32>,
-        /// Next target sequence position index.
+        /// Per-slot active sequence token histories (used for Engram PLE n-gram hashing).
+        slot_histories: Vec<Vec<i32>>,
+        /// Next target sequence position index (single-stream slot `0`).
         seq_pos: usize,
         /// Next `blk.40` MTP sequence position index (`target_pos - 1` when synced).
         mtp_pos: usize,
@@ -295,24 +296,57 @@ mod macos {
         /// Corresponding target `h_out` vectors (`8192` floats each) for `mtp_sync_toks`.
         mtp_sync_h: Vec<f32>,
         /// `true` iff `batch.h_out_ring[BATCH_MAX]` holds exact `h_target[seq_pos - 1]` and
-        /// live target/MTP state matches `token_history[..seq_pos]`.
+        /// live target/MTP state matches `slot_histories[0][..seq_pos]`.
         live_h_prev_valid: bool,
-        /// Maximum context length allocated.
+        /// Maximum context length allocated per slot.
         max_ctx: usize,
     }
 
     impl Qwen4NativeEngine {
-        /// Loads both GGUF shards read-only and initializes all Metal execution states.
+        /// Samples one token from `logits` using the exact engine sampling rules.
+        #[must_use]
+        pub fn sample_logits(logits: &[f32], opts: &GenerateOptions, rng: &mut u64) -> u32 {
+            sample_token(logits, opts, rng)
+        }
+
+        /// Returns the current process physical memory footprint in GiB (`ri_phys_footprint`).
+        #[must_use]
+        pub fn phys_footprint_gib() -> f64 {
+            phys_footprint_gib()
+        }
+
+        /// Loads both GGUF shards read-only and initializes a single-slot Metal execution state.
         pub fn load(
             model_dir: impl AsRef<Path>,
             max_ctx: usize,
             kv_mode: QsaKvMode,
         ) -> Result<Self, MetalError> {
+            Self::load_concurrent(model_dir, max_ctx, kv_mode, 1)
+        }
+
+        /// Loads both GGUF shards read-only and initializes `max_slots` independent execution
+        /// states sized to stay within the 12.0 GiB Apple Silicon active-core ceiling.
+        pub fn load_concurrent(
+            model_dir: impl AsRef<Path>,
+            max_ctx: usize,
+            kv_mode: QsaKvMode,
+            max_slots: usize,
+        ) -> Result<Self, MetalError> {
+            let max_slots = max_slots.clamp(1, MAX_LOGITS_SLOTS);
             let dir = model_dir.as_ref();
             let s1 = GgufFile::open(dir.join("evon-00001-of-00002.gguf"))?;
             let s2 = GgufFile::open(dir.join("evon-00002-of-00002.gguf"))?;
             let meta = Qwen4GgufMeta::from_gguf(&s1)?;
             let tokenizer = Qwen4Tokenizer::from_gguf(&s1)?;
+            let shard1_gib = (s1.as_bytes().len() as f64) / (1024.0 * 1024.0 * 1024.0);
+            let slot_ctx = if max_slots > 1 {
+                let pool =
+                    evon_kv::PagedKvPool::for_memory_budget(11.6, shard1_gib, 0.28, max_slots);
+                let per_slot = (pool.capacity_tokens() / max_slots) & !63;
+                max_ctx.min(per_slot.max(256))
+            } else {
+                max_ctx
+            };
             let ctx = EvonMetalContext::new()?;
             let zview = ctx.map_zero_copy(s1.as_bytes())?;
             let weights_buf = zview.single_buffer()?;
@@ -484,29 +518,33 @@ mod macos {
                 moe_dn_exp_bytes: m_lde / (meta.n_expert as u64),
             };
 
-            let state = Qwen4MetalState::new(
-                ctx.device(),
-                &layer_descs,
-                meta.n_gdn_layers(),
-                meta.n_qsa_layers(),
-                max_ctx,
-                kv_mode,
-                meta.n_vocab,
-            );
-            let mtp_state = MtpMetalState::new(ctx.device(), max_ctx, kv_mode, meta.n_vocab);
+            let slots: Vec<Qwen4MetalState> = (0..max_slots)
+                .map(|_| {
+                    Qwen4MetalState::new(
+                        ctx.device(),
+                        &layer_descs,
+                        meta.n_gdn_layers(),
+                        meta.n_qsa_layers(),
+                        slot_ctx,
+                        kv_mode,
+                        meta.n_vocab,
+                    )
+                })
+                .collect();
+            let mtp_state = MtpMetalState::new(ctx.device(), slot_ctx, kv_mode, meta.n_vocab);
             let batch = Qwen4BatchScratch::new(
                 ctx.device(),
                 meta.n_gdn_layers(),
                 meta.n_qsa_layers(),
-                max_ctx,
+                slot_ctx,
                 meta.n_vocab,
             );
-            let mtp_batch = MtpBatchScratch::new(ctx.device(), max_ctx);
+            let mtp_batch = MtpBatchScratch::new(ctx.device(), slot_ctx);
             drop(zview);
 
             Ok(Self {
                 ctx,
-                state,
+                slots,
                 mtp_state,
                 batch,
                 mtp_batch,
@@ -520,41 +558,58 @@ mod macos {
                 meta,
                 tokenizer,
                 _s1: s1,
-                token_history: Vec::new(),
+                slot_histories: (0..max_slots).map(|_| Vec::new()).collect(),
                 seq_pos: 0,
                 mtp_pos: 0,
                 mtp_sync_toks: Vec::new(),
                 mtp_sync_h: Vec::new(),
                 live_h_prev_valid: false,
-                max_ctx,
+                max_ctx: slot_ctx,
             })
         }
 
-        /// Returns the maximum allocated context length.
+        /// Returns the maximum allocated context length per slot.
         #[must_use]
         pub fn max_ctx(&self) -> usize {
             self.max_ctx
         }
 
+        /// Returns the number of allocated concurrent sequence slots.
+        #[must_use]
+        pub fn max_slots(&self) -> usize {
+            self.slots.len()
+        }
+
         /// Returns the total KV + recurrent + batch scratch + snapshot memory in bytes.
         #[must_use]
         pub fn state_bytes(&self) -> u64 {
-            self.state.state_bytes()
+            let slots_bytes: u64 = self.slots.iter().map(Qwen4MetalState::state_bytes).sum();
+            slots_bytes
                 + self.mtp_state.state_bytes()
                 + self.batch.total_bytes()
                 + self.mtp_batch.total_bytes()
         }
 
-        /// Resets recurrent and KV cache states for a fresh sequence.
+        /// Resets recurrent and KV cache state for a single concurrent slot.
+        pub fn reset_slot(&mut self, slot_id: usize) {
+            assert!(slot_id < self.slots.len(), "slot_id out of range");
+            self.slots[slot_id].reset();
+            self.slot_histories[slot_id].clear();
+            if slot_id == 0 {
+                self.mtp_state.reset();
+                self.seq_pos = 0;
+                self.mtp_pos = 0;
+                self.mtp_sync_toks.clear();
+                self.mtp_sync_h.clear();
+                self.live_h_prev_valid = false;
+            }
+        }
+
+        /// Resets recurrent and KV cache states across all slots for fresh sequences.
         pub fn reset(&mut self) {
-            self.state.reset();
-            self.mtp_state.reset();
-            self.token_history.clear();
-            self.seq_pos = 0;
-            self.mtp_pos = 0;
-            self.mtp_sync_toks.clear();
-            self.mtp_sync_h.clear();
-            self.live_h_prev_valid = false;
+            for slot_id in 0..self.slots.len() {
+                self.reset_slot(slot_id);
+            }
         }
 
         fn flush_mtp_sync_chunks(&mut self, max_take: usize) {
@@ -601,21 +656,176 @@ mod macos {
             }
         }
 
-        fn gather_ple(&mut self, pos: usize) -> Result<Vec<f32>, MetalError> {
+        fn gather_ple_from_history(
+            ple_cache: &mut EngramPleCache,
+            meta: &Qwen4GgufMeta,
+            history: &[i32],
+            pos: usize,
+        ) -> Result<Vec<f32>, MetalError> {
             let ids = qwen4_ple_ngram_hashes(
-                &self.token_history,
+                history,
                 pos,
-                self.meta.ple_eos_token_id,
-                &self.meta.ple_layer_multipliers,
-                &self.meta.ple_head_vocab_sizes,
-                &self.meta.ple_head_offsets,
-                self.meta.ple_heads_per_ngram,
+                meta.ple_eos_token_id,
+                &meta.ple_layer_multipliers,
+                &meta.ple_head_vocab_sizes,
+                &meta.ple_head_offsets,
+                meta.ple_heads_per_ngram,
             );
-            let mut out = vec![0.0f32; self.meta.n_embd];
+            let mut out = vec![0.0f32; meta.n_embd];
             for (h, &rid) in ids.iter().enumerate() {
-                let raw = self.ple_cache.get_row(rid as usize)?;
-                let dst = &mut out[h * self.meta.ple_head_dim..(h + 1) * self.meta.ple_head_dim];
+                let raw = ple_cache.get_row(rid as usize)?;
+                let dst = &mut out[h * meta.ple_head_dim..(h + 1) * meta.ple_head_dim];
                 dequantize_iq4_nl_row(raw, dst)?;
+            }
+            Ok(out)
+        }
+
+        fn gather_ple(&mut self, pos: usize) -> Result<Vec<f32>, MetalError> {
+            Self::gather_ple_from_history(
+                &mut self.ple_cache,
+                &self.meta,
+                &self.slot_histories[0],
+                pos,
+            )
+        }
+
+        /// Executes one heterogeneous multi-slot forward step across `entries` (`1..=BATCH_MAX`),
+        /// sharing a single read of dense and MoE weights across all active slots.
+        ///
+        /// Returns `(slot_id, argmax_token, optional_logits)` for every entry with
+        /// `entry.wants_logits == true` (in packed batch order).
+        #[allow(clippy::type_complexity)]
+        pub fn step_multislot(
+            &mut self,
+            entries: &[BatchTokenEntry],
+            read_logits: bool,
+        ) -> Result<Vec<(usize, u32, Option<Vec<f32>>)>, MetalError> {
+            if entries.is_empty() || entries.len() > BATCH_MAX {
+                return Err(MetalError::Runtime(format!(
+                    "multislot batch length {} out of range 1..={BATCH_MAX}",
+                    entries.len()
+                )));
+            }
+
+            // Group entries into contiguous per-slot runs (zero reorder when already grouped by
+            // ContinuousBatchScheduler, safe grouping for arbitrary caller ordering).
+            let mut slot_order: Vec<usize> = Vec::with_capacity(self.slots.len());
+            let mut per_slot: Vec<Vec<BatchTokenEntry>> = vec![Vec::new(); self.slots.len()];
+            for &entry in entries {
+                if entry.slot_id >= self.slots.len() {
+                    return Err(MetalError::Runtime(format!(
+                        "slot_id {} out of range (max_slots={})",
+                        entry.slot_id,
+                        self.slots.len()
+                    )));
+                }
+                if (entry.seq_pos as usize) >= self.max_ctx {
+                    return Err(MetalError::Runtime(format!(
+                        "slot {} context limit reached ({}/{})",
+                        entry.slot_id, entry.seq_pos, self.max_ctx
+                    )));
+                }
+                if per_slot[entry.slot_id].is_empty() {
+                    slot_order.push(entry.slot_id);
+                }
+                per_slot[entry.slot_id].push(entry);
+            }
+
+            let mut packed_entries: Vec<BatchTokenEntry> = Vec::with_capacity(entries.len());
+            let mut runs: Vec<BatchSlotRun> = Vec::with_capacity(slot_order.len());
+            let mut logit_indices: Vec<usize> = Vec::with_capacity(MAX_LOGITS_SLOTS);
+            let mut logit_slots: Vec<usize> = Vec::with_capacity(MAX_LOGITS_SLOTS);
+
+            for &slot_id in &slot_order {
+                let grp = &mut per_slot[slot_id];
+                grp.sort_by_key(|e| e.seq_pos);
+                let expected_pos = self.slot_histories[slot_id].len() as u32;
+                if grp[0].seq_pos != expected_pos {
+                    return Err(MetalError::Runtime(format!(
+                        "slot {slot_id} seq_pos mismatch: expected {expected_pos}, got {}",
+                        grp[0].seq_pos
+                    )));
+                }
+                for (j, e) in grp.iter().enumerate() {
+                    if e.seq_pos != expected_pos + j as u32 {
+                        return Err(MetalError::Runtime(format!(
+                            "slot {slot_id} non-contiguous seq_pos in batch"
+                        )));
+                    }
+                }
+                let batch_offset = packed_entries.len();
+                for &e in grp.iter() {
+                    let b_idx = packed_entries.len();
+                    if e.wants_logits {
+                        logit_indices.push(b_idx);
+                        logit_slots.push(e.slot_id);
+                    }
+                    self.slot_histories[slot_id].push(e.token_id as i32);
+                    packed_entries.push(e);
+                }
+                runs.push(BatchSlotRun {
+                    slot_id,
+                    batch_offset,
+                    len: grp.len(),
+                    seq_pos: expected_pos,
+                });
+            }
+
+            if logit_indices.len() > MAX_LOGITS_SLOTS {
+                return Err(MetalError::Runtime(format!(
+                    "multislot requested {} logits slots (max {MAX_LOGITS_SLOTS})",
+                    logit_indices.len()
+                )));
+            }
+
+            let packed_toks: Vec<u32> = packed_entries.iter().map(|e| e.token_id).collect();
+            self.batch.write_token_ids(&packed_toks);
+            for (b_idx, e) in packed_entries.iter().enumerate() {
+                let pe = Self::gather_ple_from_history(
+                    &mut self.ple_cache,
+                    &self.meta,
+                    &self.slot_histories[e.slot_id],
+                    e.seq_pos as usize,
+                )?;
+                self.batch.write_ple_emb(b_idx, &pe);
+            }
+
+            self.live_h_prev_valid = false;
+            let cb = self.ctx.queue().new_command_buffer();
+            let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+            encode_full_40l_forward_multislot(
+                &self.ctx,
+                enc,
+                &mut self.slots,
+                &self.batch,
+                &self.weights_buf,
+                &self.layer_descs,
+                &self.qsa_layers,
+                self.ple_offsets.as_ref(),
+                &self.head,
+                &runs,
+                &logit_indices,
+                self.meta.rope_sections,
+                self.meta.rope_freq_base,
+                self.meta.indexer_top_k as u32,
+                self.meta.indexer_kpool as u32,
+                self.meta.n_expert as u32,
+                self.meta.n_expert_used as u32,
+                self.meta.rms_eps,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+
+            let mut out = Vec::with_capacity(logit_slots.len());
+            for (out_i, &slot_id) in logit_slots.iter().enumerate() {
+                let tok = self.batch.read_argmax_slot(out_i);
+                let logits = if read_logits {
+                    Some(self.batch.read_logits_slot(out_i))
+                } else {
+                    None
+                };
+                out.push((slot_id, tok, logits));
             }
             Ok(out)
         }
@@ -659,11 +869,11 @@ mod macos {
             let can_reuse_prefix = self.live_h_prev_valid
                 && self.seq_pos > 0
                 && self.seq_pos < tokens.len()
-                && self.token_history.len() == self.seq_pos
+                && self.slot_histories[0].len() == self.seq_pos
                 && (!sync_mtp || self.mtp_pos + self.mtp_sync_toks.len() + 1 == self.seq_pos)
                 && tokens[..self.seq_pos]
                     .iter()
-                    .zip(self.token_history.iter())
+                    .zip(self.slot_histories[0].iter())
                     .all(|(&a, &b)| a as i32 == b);
             let t0 = Instant::now();
             let cached_tokens = if can_reuse_prefix {
@@ -672,12 +882,12 @@ mod macos {
                 }
                 self.seq_pos
             } else {
-                self.reset();
+                self.reset_slot(0);
                 0
             };
             self.live_h_prev_valid = false;
             let extra = tokens.len() - cached_tokens;
-            self.token_history.reserve(extra + 64);
+            self.slot_histories[0].reserve(extra + 64);
 
             // Double-buffered async prefill pipeline (in-flight = 2): overlaps CPU PLE gather
             // and command-buffer encoding of chunk `i` with GPU execution of chunk `i - 1`.
@@ -693,7 +903,7 @@ mod macos {
                 let is_last = off + nb == tokens.len();
                 let chunk = &tokens[off..off + nb];
                 for &tok in chunk {
-                    self.token_history.push(tok as i32);
+                    self.slot_histories[0].push(tok as i32);
                 }
                 self.batch.write_token_ids_slot(slot, chunk);
                 for b in 0..nb {
@@ -703,7 +913,7 @@ mod macos {
                 let cb = self.ctx.queue().new_command_buffer();
                 let enc =
                     cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                self.state.encode_full_40l_forward_batch_staged(
+                self.slots[0].encode_full_40l_forward_batch_staged(
                     &self.ctx,
                     enc,
                     &self.batch,
@@ -867,13 +1077,13 @@ mod macos {
                 )));
             }
             let pos = self.seq_pos;
-            self.token_history.push(token as i32);
+            self.slot_histories[0].push(token as i32);
             self.batch.write_token_ids(&[token]);
             let pe = self.gather_ple(pos)?;
             self.batch.write_ple_emb(0, &pe);
             let cb = self.ctx.queue().new_command_buffer();
             let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-            self.state.encode_full_40l_forward_batch(
+            self.slots[0].encode_full_40l_forward_batch(
                 &self.ctx,
                 enc,
                 &self.batch,
@@ -912,13 +1122,13 @@ mod macos {
                 )));
             }
             let pos = self.seq_pos;
-            self.token_history.push(token as i32);
+            self.slot_histories[0].push(token as i32);
             self.batch.write_token_ids(&[token]);
             let pe = self.gather_ple(pos)?;
             self.batch.write_ple_emb(0, &pe);
             let cb = self.ctx.queue().new_command_buffer();
             let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-            self.state.encode_full_40l_forward_batch(
+            self.slots[0].encode_full_40l_forward_batch(
                 &self.ctx,
                 enc,
                 &self.batch,
@@ -1165,7 +1375,7 @@ mod macos {
                 let enc =
                     cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
                 if n_tok == 1 && !use_batch_for_1 {
-                    self.state.encode_full_40l_forward_fast_ex(
+                    self.slots[0].encode_full_40l_forward_fast_ex(
                         &self.ctx,
                         enc,
                         &self.weights_buf,
@@ -1186,7 +1396,7 @@ mod macos {
                         true,
                     );
                 } else {
-                    self.state.encode_full_40l_forward_batch(
+                    self.slots[0].encode_full_40l_forward_batch(
                         &self.ctx,
                         enc,
                         &self.batch,
@@ -1434,7 +1644,7 @@ mod macos {
                     {
                         // Single-token target step via batch path (keeps h_out_ring[0] valid)
                         let p = self.seq_pos;
-                        self.token_history.push(last_tok as i32);
+                        self.slot_histories[0].push(last_tok as i32);
                         self.batch.write_token_ids(&[last_tok]);
                         let pe = self.gather_ple(p)?;
                         self.batch.write_ple_emb(0, &pe);
@@ -1442,7 +1652,7 @@ mod macos {
                         let enc = cb.compute_command_encoder_with_dispatch_type(
                             MTLDispatchType::Concurrent,
                         );
-                        self.state.encode_full_40l_forward_batch(
+                        self.slots[0].encode_full_40l_forward_batch(
                             &self.ctx,
                             enc,
                             &self.batch,
@@ -1507,8 +1717,7 @@ mod macos {
                     for &(dt, _) in &drafts {
                         ver_toks.push(dt);
                     }
-                    self.token_history
-                        .extend(ver_toks.iter().map(|&t| t as i32));
+                    self.slot_histories[0].extend(ver_toks.iter().map(|&t| t as i32));
                     self.batch.write_token_ids(&ver_toks);
                     for i in 0..n_ver {
                         let pe = self.gather_ple(p + i)?;
@@ -1517,7 +1726,7 @@ mod macos {
                     let cb = self.ctx.queue().new_command_buffer();
                     let enc =
                         cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                    self.state.encode_full_40l_forward_batch(
+                    self.slots[0].encode_full_40l_forward_batch(
                         &self.ctx,
                         enc,
                         &self.batch,
@@ -1620,12 +1829,11 @@ mod macos {
                         let n_keep = n_acc.saturating_sub(1);
                         if n_keep < k_eff {
                             let cb_rb = self.ctx.queue().new_command_buffer();
-                            self.state
-                                .restore_batch_snapshot(cb_rb, &self.batch, n_keep);
+                            self.slots[0].restore_batch_snapshot(cb_rb, &self.batch, n_keep);
                             cb_rb.commit();
                             cb_rb.wait_until_completed();
                         }
-                        self.token_history.truncate(p + n_keep + 1);
+                        self.slot_histories[0].truncate(p + n_keep + 1);
                         self.seq_pos = p + n_keep + 1;
                         for (i, &(draft_tok, _)) in drafts.iter().enumerate().take(n_keep) {
                             self.mtp_sync_toks.push(draft_tok);
@@ -1655,7 +1863,7 @@ mod macos {
                     // 4. Roll back target state if any draft was rejected
                     if n_acc < k_eff {
                         let cb_rb = self.ctx.queue().new_command_buffer();
-                        self.state.restore_batch_snapshot(cb_rb, &self.batch, n_acc);
+                        self.slots[0].restore_batch_snapshot(cb_rb, &self.batch, n_acc);
                         cb_rb.commit();
                         cb_rb.wait_until_completed();
                     }
@@ -1689,8 +1897,8 @@ mod macos {
                         }
                     }
 
-                    // Truncate token_history to exact committed prefix `[0 .. p + n_acc + 1]`
-                    self.token_history.truncate(p + n_acc + 1);
+                    // Truncate slot history to exact committed prefix `[0 .. p + n_acc + 1]`
+                    self.slot_histories[0].truncate(p + n_acc + 1);
                     self.seq_pos = p + n_acc + 1;
 
                     // Record accepted drafts to sync `blk.40` MTP on the next draft call

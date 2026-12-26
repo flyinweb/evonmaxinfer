@@ -2,11 +2,15 @@
 //! dedicated worker OS thread (zero `unsafe impl Send` for Metal objects).
 
 #[cfg(target_os = "macos")]
+use std::collections::VecDeque;
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::sync::mpsc;
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 use async_trait::async_trait;
@@ -19,9 +23,15 @@ use evon_gguf::{
     render_qwen4_chat_prompt, ChatTemplateMessage, ChatTemplateTool, ChatTemplateToolCall,
 };
 #[cfg(target_os = "macos")]
-use evon_metal::{GenerateOptions, GenerateOutput, Qwen4NativeEngine};
+use evon_metal::{
+    ContinuousBatchScheduler, GenerateOptions, GenerateOutput, Qwen4NativeEngine, BATCH_MAX,
+    MAX_LOGITS_SLOTS,
+};
 #[cfg(target_os = "macos")]
-use evon_sampler::{parse_qwen_tool_calls, validate_tool_call_against_schema, ToolSchemaRef};
+use evon_sampler::{
+    parse_qwen_tool_calls, validate_tool_call_against_schema, ReasoningBudgetSampler, StopReason,
+    ToolSchemaRef,
+};
 #[cfg(target_os = "macos")]
 use futures_util::stream;
 #[cfg(target_os = "macos")]
@@ -54,14 +64,374 @@ pub struct NativeMetalBackend {
 }
 
 #[cfg(target_os = "macos")]
+struct ActiveRequest {
+    request_id: u64,
+    prompt_tokens: usize,
+    opts: GenerateOptions,
+    stream_tx: Option<tokio::sync::mpsc::UnboundedSender<Result<String, String>>>,
+    reply: Option<tokio::sync::oneshot::Sender<Result<GenerateOutput, String>>>,
+    rng: u64,
+    started_at: Instant,
+    first_token_at: Option<Instant>,
+    prefill_ms: f64,
+    prefill_tok_s: f64,
+    generated: Vec<u32>,
+    raw_bytes: Vec<u8>,
+    emitted_len: usize,
+    finish_reason: String,
+    reasoning_sampler: Option<ReasoningBudgetSampler>,
+}
+
+#[cfg(target_os = "macos")]
+impl ActiveRequest {
+    fn format_stop(&self) -> Option<String> {
+        self.reasoning_sampler.as_ref().and_then(|s| {
+            s.last_stop_reason().map(|r| match r {
+                StopReason::BudgetExhausted => "budget_exhausted".to_string(),
+                StopReason::RepetitionLoop8Gram => "repetition_loop_8gram".to_string(),
+            })
+        })
+    }
+
+    fn emit_token(&mut self, engine: &Qwen4NativeEngine, tok: u32) {
+        self.raw_bytes
+            .extend_from_slice(engine.tokenizer.decode_token_bytes(tok));
+        let full_str = String::from_utf8_lossy(&self.raw_bytes);
+        if let Some(delta) = full_str.get(self.emitted_len..) {
+            if !delta.is_empty() && !delta.ends_with('\u{FFFD}') {
+                if let Some(tx) = &self.stream_tx {
+                    let _ = tx.send(Ok(delta.to_string()));
+                }
+                self.emitted_len = full_str.len();
+            }
+        }
+    }
+
+    fn fail(mut self, err: String) {
+        if let Some(tx) = self.stream_tx.take() {
+            let _ = tx.send(Err(err.clone()));
+        }
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Err(err));
+        }
+    }
+
+    fn finish(mut self, engine: &Qwen4NativeEngine) {
+        let decode_ms = self
+            .first_token_at
+            .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+        let decode_toks = self.generated.len().saturating_sub(1);
+        let decode_tok_s = if decode_ms > 0.0 {
+            (decode_toks as f64) / (decode_ms / 1e3)
+        } else {
+            0.0
+        };
+        let text = engine.tokenizer.decode(&self.generated, false);
+        let out = GenerateOutput {
+            completion_tokens: self.generated.len(),
+            token_ids: self.generated.clone(),
+            text,
+            prompt_tokens: self.prompt_tokens,
+            cached_prompt_tokens: 0,
+            ttft_ms: self.prefill_ms,
+            prefill_tok_s: self.prefill_tok_s,
+            decode_ms,
+            decode_tok_s,
+            mtp_drafted: 0,
+            mtp_accepted: 0,
+            finish_reason: self.finish_reason.clone(),
+            reasoning_stop_reason: self.format_stop(),
+            phys_footprint_gib: Qwen4NativeEngine::phys_footprint_gib(),
+        };
+        // Drop stream_tx before sending reply so SSE observes EOF with final finish_reason.
+        drop(self.stream_tx.take());
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Ok(out));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn build_reasoning_sampler(
+    engine: &Qwen4NativeEngine,
+    prompt_tokens: &[u32],
+    budget: usize,
+) -> ReasoningBudgetSampler {
+    let start_seq: Vec<i32> = engine
+        .tokenizer
+        .encode("<think>", true)
+        .into_iter()
+        .map(|t| t as i32)
+        .collect();
+    let end_seq: Vec<i32> = engine
+        .tokenizer
+        .encode("</think>", true)
+        .into_iter()
+        .map(|t| t as i32)
+        .collect();
+    let forced: Vec<i32> = engine
+        .tokenizer
+        .encode(
+            "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n",
+            true,
+        )
+        .into_iter()
+        .map(|t| t as i32)
+        .collect();
+    let mut rs = ReasoningBudgetSampler::new(start_seq, end_seq, forced, budget);
+    let tail_start = prompt_tokens.len().saturating_sub(16);
+    for &pt in &prompt_tokens[tail_start..] {
+        rs.accept(pt as i32, true);
+    }
+    rs
+}
+
+#[cfg(target_os = "macos")]
+fn run_concurrent_worker(
+    mut engine: Qwen4NativeEngine,
+    job_rx: mpsc::Receiver<NativeJob>,
+    max_slots: usize,
+) {
+    let mut scheduler = ContinuousBatchScheduler::new(max_slots, BATCH_MAX, 16);
+    let mut pending: VecDeque<NativeJob> = VecDeque::new();
+    let mut active: Vec<Option<ActiveRequest>> = (0..max_slots).map(|_| None).collect();
+    let mut next_req_id = 1u64;
+
+    loop {
+        if scheduler.active_slots() == 0 && pending.is_empty() {
+            match job_rx.recv() {
+                Ok(job) => pending.push_back(job),
+                Err(_) => break,
+            }
+        }
+        while let Ok(job) = job_rx.try_recv() {
+            pending.push_back(job);
+        }
+
+        // Admit waiting jobs into free slots.
+        while scheduler.active_slots() < max_slots {
+            let Some(job) = pending.pop_front() else {
+                break;
+            };
+            let NativeJob::Generate {
+                prompt,
+                opts,
+                stream_tx,
+                reply,
+            } = job;
+            if opts.presence_penalty != 0.0 {
+                let msg = format!(
+                    "coding mode requires presence_penalty == 0.0, got {}",
+                    opts.presence_penalty
+                );
+                if let Some(tx) = &stream_tx {
+                    let _ = tx.send(Err(msg.clone()));
+                }
+                let _ = reply.send(Err(msg));
+                continue;
+            }
+            let ids = engine.tokenizer.encode(&prompt, true);
+            if ids.is_empty() {
+                let msg = "empty prompt".to_string();
+                if let Some(tx) = &stream_tx {
+                    let _ = tx.send(Err(msg.clone()));
+                }
+                let _ = reply.send(Err(msg));
+                continue;
+            }
+            if ids.len() >= engine.max_ctx() {
+                let msg = format!(
+                    "prompt length {} exceeds max_ctx {}",
+                    ids.len(),
+                    engine.max_ctx()
+                );
+                if let Some(tx) = &stream_tx {
+                    let _ = tx.send(Err(msg.clone()));
+                }
+                let _ = reply.send(Err(msg));
+                continue;
+            }
+            if opts.max_tokens == 0 {
+                drop(stream_tx);
+                let _ = reply.send(Ok(GenerateOutput {
+                    token_ids: Vec::new(),
+                    text: String::new(),
+                    prompt_tokens: ids.len(),
+                    cached_prompt_tokens: 0,
+                    completion_tokens: 0,
+                    ttft_ms: 0.0,
+                    prefill_tok_s: 0.0,
+                    decode_ms: 0.0,
+                    decode_tok_s: 0.0,
+                    mtp_drafted: 0,
+                    mtp_accepted: 0,
+                    finish_reason: "length".to_string(),
+                    reasoning_stop_reason: None,
+                    phys_footprint_gib: Qwen4NativeEngine::phys_footprint_gib(),
+                }));
+                continue;
+            }
+
+            let req_id = next_req_id;
+            next_req_id += 1;
+            let reasoning_sampler = opts
+                .reasoning_budget
+                .map(|b| build_reasoning_sampler(&engine, &ids, b));
+            let rng = opts.seed.unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(42)
+                    .wrapping_add(req_id)
+            });
+            let prompt_len = ids.len();
+            let max_tokens = opts.max_tokens;
+            let Some(slot_id) = scheduler.admit(req_id, ids, max_tokens) else {
+                pending.push_front(NativeJob::Generate {
+                    prompt,
+                    opts,
+                    stream_tx,
+                    reply,
+                });
+                break;
+            };
+            engine.reset_slot(slot_id);
+            active[slot_id] = Some(ActiveRequest {
+                request_id: req_id,
+                prompt_tokens: prompt_len,
+                opts,
+                stream_tx,
+                reply: Some(reply),
+                rng,
+                started_at: Instant::now(),
+                first_token_at: None,
+                prefill_ms: 0.0,
+                prefill_tok_s: 0.0,
+                generated: Vec::with_capacity(max_tokens.min(4096)),
+                raw_bytes: Vec::new(),
+                emitted_len: 0,
+                finish_reason: "length".to_string(),
+                reasoning_sampler,
+            });
+        }
+
+        let plan = scheduler.plan_next_step();
+        if plan.entries.is_empty() {
+            continue;
+        }
+        let need_logits = plan.entries.iter().any(|e| {
+            e.wants_logits
+                && active[e.slot_id]
+                    .as_ref()
+                    .is_some_and(|r| r.opts.temperature > 0.0)
+        });
+
+        let step_res = engine.step_multislot(&plan.entries, need_logits);
+        let outputs = match step_res {
+            Ok(o) => o,
+            Err(e) => {
+                let msg = e.to_string();
+                let mut fail_commits = Vec::new();
+                for entry in &plan.entries {
+                    if entry.wants_logits {
+                        fail_commits.push((entry.slot_id, 0u32, true));
+                    }
+                }
+                let _ = scheduler.commit_step(&plan, &fail_commits);
+                for slot_opt in &mut active {
+                    if let Some(req) = slot_opt.take() {
+                        req.fail(msg.clone());
+                    }
+                }
+                continue;
+            }
+        };
+
+        let mut commit_outputs: Vec<(usize, u32, bool)> = Vec::with_capacity(outputs.len());
+        for (slot_id, argmax_tok, logits_opt) in outputs {
+            let Some(req) = active[slot_id].as_mut() else {
+                continue;
+            };
+            let forced_tok = req
+                .reasoning_sampler
+                .as_ref()
+                .and_then(ReasoningBudgetSampler::next_forced_token)
+                .map(|t| t as u32);
+            let next_tok = if let Some(ft) = forced_tok {
+                ft
+            } else if req.opts.temperature <= 0.0 {
+                argmax_tok
+            } else if let Some(logits) = logits_opt.as_deref() {
+                Qwen4NativeEngine::sample_logits(logits, &req.opts, &mut req.rng)
+            } else {
+                argmax_tok
+            };
+
+            if req.first_token_at.is_none() {
+                let now = Instant::now();
+                let ttft_ms = (now - req.started_at).as_secs_f64() * 1e3;
+                req.prefill_ms = ttft_ms;
+                req.prefill_tok_s = (req.prompt_tokens as f64) / (ttft_ms / 1e3).max(1e-9);
+                req.first_token_at = Some(now);
+            }
+
+            let is_eos = engine.tokenizer.is_eos(next_tok);
+            let client_closed = req
+                .stream_tx
+                .as_ref()
+                .is_some_and(tokio::sync::mpsc::UnboundedSender::is_closed);
+            if is_eos {
+                req.finish_reason = "stop".to_string();
+            } else if !client_closed {
+                req.generated.push(next_tok);
+                req.emit_token(&engine, next_tok);
+                if let Some(rs) = req.reasoning_sampler.as_mut() {
+                    let utf8_ok = std::str::from_utf8(&req.raw_bytes).is_ok();
+                    rs.accept(next_tok as i32, utf8_ok);
+                }
+            }
+
+            let ctx_full = req.prompt_tokens + req.generated.len() + 1 >= engine.max_ctx();
+            commit_outputs.push((slot_id, next_tok, is_eos || client_closed || ctx_full));
+        }
+
+        let finished_ids = scheduler.commit_step(&plan, &commit_outputs);
+        for req_id in finished_ids {
+            if let Some(pos) = active
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|r| r.request_id == req_id))
+            {
+                if let Some(req) = active[pos].take() {
+                    req.finish(&engine);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl NativeMetalBackend {
-    /// Loads both GGUF shards on a dedicated `"evon-metal-worker"` OS thread.
+    /// Loads both GGUF shards on a dedicated `"evon-metal-worker"` OS thread in single-slot mode.
     pub fn load(
         model_dir: impl Into<PathBuf>,
         model_alias: impl Into<String>,
         max_ctx: usize,
         kv_mode: QsaKvMode,
     ) -> Result<Self, ServerError> {
+        Self::load_concurrent(model_dir, model_alias, max_ctx, kv_mode, 1)
+    }
+
+    /// Loads both GGUF shards on a dedicated `"evon-metal-worker"` OS thread supporting up to
+    /// `max_concurrent` slots (`1` uses the single-stream MTP K=2 fast path; `> 1` enables the
+    /// heterogeneous `ContinuousBatchScheduler` worker loop).
+    pub fn load_concurrent(
+        model_dir: impl Into<PathBuf>,
+        model_alias: impl Into<String>,
+        max_ctx: usize,
+        kv_mode: QsaKvMode,
+        max_concurrent: usize,
+    ) -> Result<Self, ServerError> {
+        let max_slots = max_concurrent.clamp(1, MAX_LOGITS_SLOTS);
         let dir = model_dir.into();
         let shard1_bytes = std::fs::metadata(dir.join("evon-00001-of-00002.gguf"))
             .map(|m| m.len())
@@ -72,35 +442,41 @@ impl NativeMetalBackend {
         std::thread::Builder::new()
             .name("evon-metal-worker".into())
             .spawn(move || {
-                let mut engine = match Qwen4NativeEngine::load(&dir, max_ctx, kv_mode) {
-                    Ok(e) => {
-                        let _ = init_tx.send(Ok(()));
-                        e
-                    }
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                };
-                while let Ok(job) = job_rx.recv() {
-                    match job {
-                        NativeJob::Generate {
-                            prompt,
-                            opts,
-                            stream_tx,
-                            reply,
-                        } => {
-                            let ids = engine.tokenizer.encode(&prompt, true);
-                            let res = engine.generate_with_callback(&ids, &opts, |_id, delta| {
-                                if let Some(tx) = &stream_tx {
-                                    let _ = tx.send(Ok(delta.to_string()));
+                let mut engine =
+                    match Qwen4NativeEngine::load_concurrent(&dir, max_ctx, kv_mode, max_slots) {
+                        Ok(e) => {
+                            let _ = init_tx.send(Ok(()));
+                            e
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                if max_slots > 1 {
+                    run_concurrent_worker(engine, job_rx, max_slots);
+                } else {
+                    while let Ok(job) = job_rx.recv() {
+                        match job {
+                            NativeJob::Generate {
+                                prompt,
+                                opts,
+                                stream_tx,
+                                reply,
+                            } => {
+                                let ids = engine.tokenizer.encode(&prompt, true);
+                                let res =
+                                    engine.generate_with_callback(&ids, &opts, |_id, delta| {
+                                        if let Some(tx) = &stream_tx {
+                                            let _ = tx.send(Ok(delta.to_string()));
+                                        }
+                                    });
+                                let mapped = res.map_err(|e| e.to_string());
+                                if let (Err(e), Some(tx)) = (&mapped, &stream_tx) {
+                                    let _ = tx.send(Err(e.clone()));
                                 }
-                            });
-                            let mapped = res.map_err(|e| e.to_string());
-                            if let (Err(e), Some(tx)) = (&mapped, &stream_tx) {
-                                let _ = tx.send(Err(e.clone()));
+                                let _ = reply.send(mapped);
                             }
-                            let _ = reply.send(mapped);
                         }
                     }
                 }

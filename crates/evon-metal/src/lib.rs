@@ -38,9 +38,11 @@ pub const SHADER_QSA_PLE: &str = include_str!("../shaders/evon_qsa_ple.metal");
 /// Embedded Metal source for Stage 2C-3B multi-token batched forward and MTP draft kernels.
 pub const SHADER_BATCH: &str = include_str!("../shaders/evon_batch.metal");
 
-pub use batch::{BatchLogitsMode, BATCH_MAX, SNAP_MAX};
 #[cfg(target_os = "macos")]
-pub use batch::{BatchPipelines, MtpBatchScratch, Qwen4BatchScratch};
+pub use batch::{
+    encode_full_40l_forward_multislot, BatchPipelines, MtpBatchScratch, Qwen4BatchScratch,
+};
+pub use batch::{BatchLogitsMode, BatchSlotRun, BATCH_MAX, MAX_LOGITS_SLOTS, SNAP_MAX};
 pub use scheduler::{BatchStepPlan, BatchTokenEntry, ContinuousBatchScheduler, SeqPhase, SeqSlot};
 
 #[cfg(target_os = "macos")]

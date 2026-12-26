@@ -131,11 +131,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend: Arc<dyn InferenceBackend> = if let Some(dir) = args.model_dir {
         #[cfg(target_os = "macos")]
         {
-            let nb = evon_server::NativeMetalBackend::load(
+            let nb = evon_server::NativeMetalBackend::load_concurrent(
                 dir,
                 args.model.clone(),
                 args.max_ctx,
                 evon_core::QsaKvMode::HadamardQ4_0,
+                sched_cfg.effective_max_concurrent(),
             )?;
             if active_shard_bytes == 0 {
                 active_shard_bytes = nb.active_shard_bytes();
