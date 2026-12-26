@@ -3260,3 +3260,494 @@ kernel void kernel_evon_moe_gu_iq1_m_grp(
     eviq_gu_grp_iq1_impl<EVON_DTYPE_IQ1_M, 56u>(
         args, w_gate, w_up, mixed_in, moe_grp, moe_mid_out, tg_lut, tg_id, n_tgs, tid, tpg, sg, n_sg, lane);
 }
+
+// ===========================================================================
+// Stage 2C-4G: Low-Register Streaming + 1D Persistent MoE GU (with h4 A/B)
+// Cuts LUT init by 6-9x at B=32, removes tail wave on 38-core M2 Max, and
+// streams ya/yb (8 regs instead of 32 regs) for IQ1_S & IQ1_M!
+// ===========================================================================
+struct EvonMoeGateUpP1dArgs {
+    uint k;
+    uint n_ff;
+    uint top_k;
+    uint n_tok;
+    uint64_t expert_bytes;
+};
+
+inline float eviq_iq1_dot8_h4(half4 y_even, half4 y_odd, uint g) {
+    const uchar4 b = as_type<uchar4>(g);
+    return float(dot(y_even, half4(b & uchar(0x0Fu))))
+         + float(dot(y_odd,  half4(b >> 4u)));
+}
+
+template <bool USE_H4>
+inline void eviq_gu_iq2_xxs_p1d_impl(
+        constant EvonMoeGateUpP1dArgs &args,
+        device const uchar *w_gate,
+        device const uchar *w_up,
+        device const float *mixed_in,
+        device const uint *exp_ids,
+        device float *moe_mid_out,
+        threadgroup ushort4 *tg_grid_h,
+        threadgroup ushort4 *tg_sgn_h,
+        uint tg_id,
+        uint n_tgs,
+        uint tid,
+        uint tpg,
+        uint sg,
+        uint n_sg,
+        uint lane) {
+    eviq_init_iq2_h4_lut<256u>(EVON_IQ2XXS_GRID, tg_grid_h, tg_sgn_h, tid, tpg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint k = args.k;
+    const uint n_ff = args.n_ff;
+    const uint pairs_per_exp = (n_ff + 1u) >> 1u;
+    const uint pairs_per_tok = args.top_k * pairs_per_exp;
+    const uint total_pairs = args.n_tok * pairs_per_tok;
+    const uint total_sg = n_tgs * n_sg;
+    const uint sg_g = tg_id * n_sg + sg;
+    const uint nb32 = k >> 5u;
+    const ulong rb = ulong(k >> 8u) * 66ul;
+
+    for (uint pidx = sg_g; pidx < total_pairs; pidx += total_sg) {
+        const uint b = pidx / pairs_per_tok;
+        const uint rem = pidx - b * pairs_per_tok;
+        const uint slot = rem / pairs_per_exp;
+        const uint row0 = (rem - slot * pairs_per_exp) << 1u;
+        const bool has1 = (row0 + 1u < n_ff);
+        const uint eid = exp_ids[ulong(b) * 16ul + slot];
+        const ulong base_off = ulong(eid) * args.expert_bytes;
+        device const uchar *wg = w_gate + base_off;
+        device const uchar *wu = w_up + base_off;
+        device const float *x_b = mixed_in + ulong(b) * ulong(k);
+        float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+
+        for (uint ib32 = lane; ib32 < nb32; ib32 += 32u) {
+            const uint s = ib32 & 7u;
+            const ulong boff = ulong(ib32 >> 3u) * 66ul;
+            device const float4 *x4 = (device const float4 *)(x_b + (ib32 << 5u));
+            device const uchar *bg0 = wg + ulong(row0) * rb + boff;
+            device const uchar *bu0 = wu + ulong(row0) * rb + boff;
+            device const uchar *bg1 = wg + ulong(row0 + 1u) * rb + boff;
+            device const uchar *bu1 = wu + ulong(row0 + 1u) * rb + boff;
+
+            const float dg0 = float(*(device const half *)bg0);
+            const float du0 = float(*(device const half *)bu0);
+            const float dg1 = has1 ? float(*(device const half *)bg1) : 0.0f;
+            const float du1 = has1 ? float(*(device const half *)bu1) : 0.0f;
+
+            device const ushort *qg0 = (device const ushort *)(bg0 + 2u + s * 8u);
+            device const ushort *qu0 = (device const ushort *)(bu0 + 2u + s * 8u);
+            const uint g0_a0 = uint(qg0[0]) | (uint(qg0[1]) << 16u);
+            const uint g0_a1 = uint(qg0[2]) | (uint(qg0[3]) << 16u);
+            const uint u0_a0 = uint(qu0[0]) | (uint(qu0[1]) << 16u);
+            const uint u0_a1 = uint(qu0[2]) | (uint(qu0[3]) << 16u);
+            uint g1_a0 = 0u, g1_a1 = 0u, u1_a0 = 0u, u1_a1 = 0u;
+            if (has1) {
+                device const ushort *qg1 = (device const ushort *)(bg1 + 2u + s * 8u);
+                device const ushort *qu1 = (device const ushort *)(bu1 + 2u + s * 8u);
+                g1_a0 = uint(qg1[0]) | (uint(qg1[1]) << 16u);
+                g1_a1 = uint(qg1[2]) | (uint(qg1[3]) << 16u);
+                u1_a0 = uint(qu1[0]) | (uint(qu1[1]) << 16u);
+                u1_a1 = uint(qu1[2]) | (uint(qu1[3]) << 16u);
+            }
+
+            float sg0 = 0.0f, su0 = 0.0f, sg1 = 0.0f, su1 = 0.0f;
+            #pragma unroll
+            for (uint l = 0u; l < 4u; ++l) {
+                const float4 ya = x4[2u * l + 0u];
+                const float4 yb = x4[2u * l + 1u];
+                const uint sh0 = 8u * l;
+                const uint sh1 = 7u * l;
+                if (USE_H4) {
+                    const half4 yah = half4(ya);
+                    const half4 ybh = half4(yb);
+                    {
+                        const uint gi = ((g0_a0 >> sh0) & 0xFFu) << 1u;
+                        const uint si = ((g0_a1 >> sh1) & 127u) << 1u;
+                        sg0 += float(dot(yah, as_type<half4>(tg_grid_h[gi] ^ tg_sgn_h[si])));
+                        sg0 += float(dot(ybh, as_type<half4>(tg_grid_h[gi + 1u] ^ tg_sgn_h[si + 1u])));
+                    }
+                    {
+                        const uint gi = ((u0_a0 >> sh0) & 0xFFu) << 1u;
+                        const uint si = ((u0_a1 >> sh1) & 127u) << 1u;
+                        su0 += float(dot(yah, as_type<half4>(tg_grid_h[gi] ^ tg_sgn_h[si])));
+                        su0 += float(dot(ybh, as_type<half4>(tg_grid_h[gi + 1u] ^ tg_sgn_h[si + 1u])));
+                    }
+                    if (has1) {
+                        const uint gi1 = ((g1_a0 >> sh0) & 0xFFu) << 1u;
+                        const uint si1 = ((g1_a1 >> sh1) & 127u) << 1u;
+                        sg1 += float(dot(yah, as_type<half4>(tg_grid_h[gi1] ^ tg_sgn_h[si1])));
+                        sg1 += float(dot(ybh, as_type<half4>(tg_grid_h[gi1 + 1u] ^ tg_sgn_h[si1 + 1u])));
+                        const uint ui1 = ((u1_a0 >> sh0) & 0xFFu) << 1u;
+                        const uint usi1 = ((u1_a1 >> sh1) & 127u) << 1u;
+                        su1 += float(dot(yah, as_type<half4>(tg_grid_h[ui1] ^ tg_sgn_h[usi1])));
+                        su1 += float(dot(ybh, as_type<half4>(tg_grid_h[ui1 + 1u] ^ tg_sgn_h[usi1 + 1u])));
+                    }
+                } else {
+                    {
+                        const uint gi = ((g0_a0 >> sh0) & 0xFFu) << 1u;
+                        const uint si = ((g0_a1 >> sh1) & 127u) << 1u;
+                        sg0 = fma(dot(ya, float4(as_type<half4>(tg_grid_h[gi] ^ tg_sgn_h[si]))), 1.0f, sg0);
+                        sg0 = fma(dot(yb, float4(as_type<half4>(tg_grid_h[gi + 1u] ^ tg_sgn_h[si + 1u]))), 1.0f, sg0);
+                    }
+                    {
+                        const uint gi = ((u0_a0 >> sh0) & 0xFFu) << 1u;
+                        const uint si = ((u0_a1 >> sh1) & 127u) << 1u;
+                        su0 = fma(dot(ya, float4(as_type<half4>(tg_grid_h[gi] ^ tg_sgn_h[si]))), 1.0f, su0);
+                        su0 = fma(dot(yb, float4(as_type<half4>(tg_grid_h[gi + 1u] ^ tg_sgn_h[si + 1u]))), 1.0f, su0);
+                    }
+                    if (has1) {
+                        const uint gi1 = ((g1_a0 >> sh0) & 0xFFu) << 1u;
+                        const uint si1 = ((g1_a1 >> sh1) & 127u) << 1u;
+                        sg1 = fma(dot(ya, float4(as_type<half4>(tg_grid_h[gi1] ^ tg_sgn_h[si1]))), 1.0f, sg1);
+                        sg1 = fma(dot(yb, float4(as_type<half4>(tg_grid_h[gi1 + 1u] ^ tg_sgn_h[si1 + 1u]))), 1.0f, sg1);
+                        const uint ui1 = ((u1_a0 >> sh0) & 0xFFu) << 1u;
+                        const uint usi1 = ((u1_a1 >> sh1) & 127u) << 1u;
+                        su1 = fma(dot(ya, float4(as_type<half4>(tg_grid_h[ui1] ^ tg_sgn_h[usi1]))), 1.0f, su1);
+                        su1 = fma(dot(yb, float4(as_type<half4>(tg_grid_h[ui1 + 1u] ^ tg_sgn_h[usi1 + 1u]))), 1.0f, su1);
+                    }
+                }
+            }
+            ag0 = fma(dg0 * (0.5f + float(g0_a1 >> 28u)) * 0.25f, sg0, ag0);
+            au0 = fma(du0 * (0.5f + float(u0_a1 >> 28u)) * 0.25f, su0, au0);
+            if (has1) {
+                ag1 = fma(dg1 * (0.5f + float(g1_a1 >> 28u)) * 0.25f, sg1, ag1);
+                au1 = fma(du1 * (0.5f + float(u1_a1 >> 28u)) * 0.25f, su1, au1);
+            }
+        }
+        const float g0 = simd_sum(ag0), g1 = simd_sum(ag1);
+        const float u0 = simd_sum(au0), u1 = simd_sum(au1);
+        if (lane == 0u) {
+            const ulong out_base = ulong(b) * ulong(args.top_k * n_ff) + ulong(slot * n_ff + row0);
+            moe_mid_out[out_base] = eviq_silu(g0) * u0;
+            if (has1) moe_mid_out[out_base + 1ul] = eviq_silu(g1) * u1;
+        }
+    }
+}
+
+template <uint DTYPE, uint BLOCK_BYTES, bool USE_H4>
+inline void eviq_gu_iq1_p1d_impl(
+        constant EvonMoeGateUpP1dArgs &args,
+        device const uchar *w_gate,
+        device const uchar *w_up,
+        device const float *mixed_in,
+        device const uint *exp_ids,
+        device float *moe_mid_out,
+        threadgroup uint *tg_iq1,
+        uint tg_id,
+        uint n_tgs,
+        uint tid,
+        uint tpg,
+        uint sg,
+        uint n_sg,
+        uint lane) {
+    for (uint i = tid; i < 2048u; i += tpg) tg_iq1[i] = EVON_IQ1S_GRID_GPU[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint k = args.k;
+    const uint n_ff = args.n_ff;
+    const uint pairs_per_exp = (n_ff + 1u) >> 1u;
+    const uint pairs_per_tok = args.top_k * pairs_per_exp;
+    const uint total_pairs = args.n_tok * pairs_per_tok;
+    const uint total_sg = n_tgs * n_sg;
+    const uint sg_g = tg_id * n_sg + sg;
+    const uint nb32 = k >> 5u;
+    const ulong rb = ulong(k >> 8u) * ulong(BLOCK_BYTES);
+
+    for (uint pidx = sg_g; pidx < total_pairs; pidx += total_sg) {
+        const uint b = pidx / pairs_per_tok;
+        const uint rem = pidx - b * pairs_per_tok;
+        const uint slot = rem / pairs_per_exp;
+        const uint row0 = (rem - slot * pairs_per_exp) << 1u;
+        const bool has1 = (row0 + 1u < n_ff);
+        const uint eid = exp_ids[ulong(b) * 16ul + slot];
+        const ulong base_off = ulong(eid) * args.expert_bytes;
+        device const uchar *wg = w_gate + base_off;
+        device const uchar *wu = w_up + base_off;
+        device const float *x_b = mixed_in + ulong(b) * ulong(k);
+        float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+
+        for (uint ib32 = lane; ib32 < nb32; ib32 += 32u) {
+            const uint s = ib32 & 7u;
+            const ulong boff = ulong(ib32 >> 3u) * ulong(BLOCK_BYTES);
+            device const float4 *x4 = (device const float4 *)(x_b + (ib32 << 5u));
+            device const uchar *bg0 = wg + ulong(row0) * rb + boff;
+            device const uchar *bu0 = wu + ulong(row0) * rb + boff;
+            device const uchar *bg1 = wg + ulong(row0 + 1u) * rb + boff;
+            device const uchar *bu1 = wu + ulong(row0 + 1u) * rb + boff;
+
+            if (DTYPE == EVON_DTYPE_IQ1_S) {
+                const float dg0 = float(*(device const half *)bg0);
+                const float du0 = float(*(device const half *)bu0);
+                const float dg1 = has1 ? float(*(device const half *)bg1) : 0.0f;
+                const float du1 = has1 ? float(*(device const half *)bu1) : 0.0f;
+                device const ushort *qsg0 = (device const ushort *)(bg0 + 2u + s * 4u);
+                device const ushort *qsu0 = (device const ushort *)(bu0 + 2u + s * 4u);
+                const uint qg0_01 = uint(qsg0[0]) | (uint(qsg0[1]) << 16u);
+                const uint qu0_01 = uint(qsu0[0]) | (uint(qsu0[1]) << 16u);
+                const ushort qhg0 = *(device const ushort *)(bg0 + 34u + s * 2u);
+                const ushort qhu0 = *(device const ushort *)(bu0 + 34u + s * 2u);
+                uint qg1_01 = 0u, qu1_01 = 0u;
+                ushort qhg1 = 0u, qhu1 = 0u;
+                if (has1) {
+                    device const ushort *qsg1 = (device const ushort *)(bg1 + 2u + s * 4u);
+                    device const ushort *qsu1 = (device const ushort *)(bu1 + 2u + s * 4u);
+                    qg1_01 = uint(qsg1[0]) | (uint(qsg1[1]) << 16u);
+                    qu1_01 = uint(qsu1[0]) | (uint(qsu1[1]) << 16u);
+                    qhg1 = *(device const ushort *)(bg1 + 34u + s * 2u);
+                    qhu1 = *(device const ushort *)(bu1 + 34u + s * 2u);
+                }
+
+                float sumy = 0.0f, sg0 = 0.0f, su0 = 0.0f, sg1 = 0.0f, su1 = 0.0f;
+                #pragma unroll
+                for (uint l = 0u; l < 4u; ++l) {
+                    const float4 ya = x4[2u * l + 0u];
+                    const float4 yb = x4[2u * l + 1u];
+                    const float4 sy = ya + yb;
+                    sumy += (sy.x + sy.y) + (sy.z + sy.w);
+                    const uint qsh = 8u * l;
+                    const uint hsh_r = 3u * l;
+                    const uint ig0 = ((qg0_01 >> qsh) & 0xFFu) | (((uint(qhg0) << 8u) >> hsh_r) & 0x700u);
+                    const uint iu0 = ((qu0_01 >> qsh) & 0xFFu) | (((uint(qhu0) << 8u) >> hsh_r) & 0x700u);
+                    const uint gg0 = tg_iq1[ig0];
+                    const uint gu0 = tg_iq1[iu0];
+                    if (USE_H4) {
+                        const half4 yah = half4(ya), ybh = half4(yb);
+                        sg0 += eviq_iq1_dot8_h4(yah, ybh, gg0);
+                        su0 += eviq_iq1_dot8_h4(yah, ybh, gu0);
+                        if (has1) {
+                            const uint ig1 = ((qg1_01 >> qsh) & 0xFFu) | (((uint(qhg1) << 8u) >> hsh_r) & 0x700u);
+                            const uint iu1 = ((qu1_01 >> qsh) & 0xFFu) | (((uint(qhu1) << 8u) >> hsh_r) & 0x700u);
+                            sg1 += eviq_iq1_dot8_h4(yah, ybh, tg_iq1[ig1]);
+                            su1 += eviq_iq1_dot8_h4(yah, ybh, tg_iq1[iu1]);
+                        }
+                    } else {
+                        sg0 += eviq_iq1_dot8(ya, yb, gg0);
+                        su0 += eviq_iq1_dot8(ya, yb, gu0);
+                        if (has1) {
+                            const uint ig1 = ((qg1_01 >> qsh) & 0xFFu) | (((uint(qhg1) << 8u) >> hsh_r) & 0x700u);
+                            const uint iu1 = ((qu1_01 >> qsh) & 0xFFu) | (((uint(qhu1) << 8u) >> hsh_r) & 0x700u);
+                            sg1 += eviq_iq1_dot8(ya, yb, tg_iq1[ig1]);
+                            su1 += eviq_iq1_dot8(ya, yb, tg_iq1[iu1]);
+                        }
+                    }
+                }
+                const float dg0_adj = (qhg0 & 0x8000u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+                const float du0_adj = (qhu0 & 0x8000u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+                ag0 += dg0 * fma(sumy, dg0_adj, sg0) * float(2u * ((qhg0 >> 12u) & 7u) + 1u);
+                au0 += du0 * fma(sumy, du0_adj, su0) * float(2u * ((qhu0 >> 12u) & 7u) + 1u);
+                if (has1) {
+                    const float dg1_adj = (qhg1 & 0x8000u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+                    const float du1_adj = (qhu1 & 0x8000u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+                    ag1 += dg1 * fma(sumy, dg1_adj, sg1) * float(2u * ((qhg1 >> 12u) & 7u) + 1u);
+                    au1 += du1 * fma(sumy, du1_adj, su1) * float(2u * ((qhu1 >> 12u) & 7u) + 1u);
+                }
+            } else {
+                // IQ1_M streaming (hoists scales & qs/qh once, streams ya/yb in 8 regs!)
+                device const ushort *scg0 = (device const ushort *)(bg0 + 48u);
+                device const ushort *scu0 = (device const ushort *)(bu0 + 48u);
+                const ushort g0s0 = scg0[0], g0s1 = scg0[1], g0s2 = scg0[2], g0s3 = scg0[3];
+                const ushort u0s0 = scu0[0], u0s1 = scu0[1], u0s2 = scu0[2], u0s3 = scu0[3];
+                const float dg0 = float(as_type<half>(ushort((g0s0 >> 12u) | ((g0s1 >> 8u) & 0x00F0u) | ((g0s2 >> 4u) & 0x0F00u) | (g0s3 & 0xF000u))));
+                const float du0 = float(as_type<half>(ushort((u0s0 >> 12u) | ((u0s1 >> 8u) & 0x00F0u) | ((u0s2 >> 4u) & 0x0F00u) | (u0s3 & 0xF000u))));
+                const ushort g0scw = (s < 2u) ? g0s0 : ((s < 4u) ? g0s1 : ((s < 6u) ? g0s2 : g0s3));
+                const ushort u0scw = (s < 2u) ? u0s0 : ((s < 4u) ? u0s1 : ((s < 6u) ? u0s2 : u0s3));
+                device const ushort *qsg0 = (device const ushort *)(bg0 + s * 4u);
+                device const ushort *qsu0 = (device const ushort *)(bu0 + s * 4u);
+                const uint qg0_01 = uint(qsg0[0]) | (uint(qsg0[1]) << 16u);
+                const uint qu0_01 = uint(qsu0[0]) | (uint(qsu0[1]) << 16u);
+                const ushort qhg0_01 = *(device const ushort *)(bg0 + 32u + s * 2u);
+                const ushort qhu0_01 = *(device const ushort *)(bu0 + 32u + s * 2u);
+
+                float dg1 = 0.0f, du1 = 0.0f;
+                ushort g1scw = 0u, u1scw = 0u, qhg1_01 = 0u, qhu1_01 = 0u;
+                uint qg1_01 = 0u, qu1_01 = 0u;
+                if (has1) {
+                    device const ushort *scg1 = (device const ushort *)(bg1 + 48u);
+                    device const ushort *scu1 = (device const ushort *)(bu1 + 48u);
+                    const ushort g1s0 = scg1[0], g1s1 = scg1[1], g1s2 = scg1[2], g1s3 = scg1[3];
+                    const ushort u1s0 = scu1[0], u1s1 = scu1[1], u1s2 = scu1[2], u1s3 = scu1[3];
+                    dg1 = float(as_type<half>(ushort((g1s0 >> 12u) | ((g1s1 >> 8u) & 0x00F0u) | ((g1s2 >> 4u) & 0x0F00u) | (g1s3 & 0xF000u))));
+                    du1 = float(as_type<half>(ushort((u1s0 >> 12u) | ((u1s1 >> 8u) & 0x00F0u) | ((u1s2 >> 4u) & 0x0F00u) | (u1s3 & 0xF000u))));
+                    g1scw = (s < 2u) ? g1s0 : ((s < 4u) ? g1s1 : ((s < 6u) ? g1s2 : g1s3));
+                    u1scw = (s < 2u) ? u1s0 : ((s < 4u) ? u1s1 : ((s < 6u) ? u1s2 : u1s3));
+                    device const ushort *qsg1 = (device const ushort *)(bg1 + s * 4u);
+                    device const ushort *qsu1 = (device const ushort *)(bu1 + s * 4u);
+                    qg1_01 = uint(qsg1[0]) | (uint(qsg1[1]) << 16u);
+                    qu1_01 = uint(qsu1[0]) | (uint(qsu1[1]) << 16u);
+                    qhg1_01 = *(device const ushort *)(bg1 + 32u + s * 2u);
+                    qhu1_01 = *(device const ushort *)(bu1 + 32u + s * 2u);
+                }
+
+                float sg0_0 = 0.0f, sg0_1 = 0.0f, su0_0 = 0.0f, su0_1 = 0.0f;
+                float sg1_0 = 0.0f, sg1_1 = 0.0f, su1_0 = 0.0f, su1_1 = 0.0f;
+                float d_g0_0 = 0.0f, d_g0_1 = 0.0f, d_u0_0 = 0.0f, d_u0_1 = 0.0f;
+                float d_g1_0 = 0.0f, d_g1_1 = 0.0f, d_u1_0 = 0.0f, d_u1_1 = 0.0f;
+                #pragma unroll
+                for (uint l = 0u; l < 4u; ++l) {
+                    const float4 ya = x4[2u * l + 0u];
+                    const float4 yb = x4[2u * l + 1u];
+                    const float4 sy4 = ya + yb;
+                    const float syl = (sy4.x + sy4.y) + (sy4.z + sy4.w);
+                    const uint qsh = 8u * l;
+                    const uint hsh_byte = (l >> 1u) * 8u;
+                    const uint hsh_nib = (l & 1u) * 4u;
+                    const uint hbit_mask = (l & 1u) ? 0x80u : 0x08u;
+
+                    const uint hg0 = uint(qhg0_01 >> hsh_byte) & 0xFFu;
+                    const uint hu0 = uint(qhu0_01 >> hsh_byte) & 0xFFu;
+                    const uint ig0 = ((qg0_01 >> qsh) & 0xFFu) | ((hg0 << (8u - hsh_nib)) & 0x700u);
+                    const uint iu0 = ((qu0_01 >> qsh) & 0xFFu) | ((hu0 << (8u - hsh_nib)) & 0x700u);
+                    const float adj_g0 = (hg0 & hbit_mask) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+                    const float adj_u0 = (hu0 & hbit_mask) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+                    float vg0, vu0;
+                    if (USE_H4) {
+                        const half4 yah = half4(ya), ybh = half4(yb);
+                        vg0 = eviq_iq1_dot8_h4(yah, ybh, tg_iq1[ig0]);
+                        vu0 = eviq_iq1_dot8_h4(yah, ybh, tg_iq1[iu0]);
+                    } else {
+                        vg0 = eviq_iq1_dot8(ya, yb, tg_iq1[ig0]);
+                        vu0 = eviq_iq1_dot8(ya, yb, tg_iq1[iu0]);
+                    }
+                    if (l < 2u) {
+                        sg0_0 += vg0; d_g0_0 = fma(syl, adj_g0, d_g0_0);
+                        su0_0 += vu0; d_u0_0 = fma(syl, adj_u0, d_u0_0);
+                    } else {
+                        sg0_1 += vg0; d_g0_1 = fma(syl, adj_g0, d_g0_1);
+                        su0_1 += vu0; d_u0_1 = fma(syl, adj_u0, d_u0_1);
+                    }
+                    if (has1) {
+                        const uint hg1 = uint(qhg1_01 >> hsh_byte) & 0xFFu;
+                        const uint hu1 = uint(qhu1_01 >> hsh_byte) & 0xFFu;
+                        const uint ig1 = ((qg1_01 >> qsh) & 0xFFu) | ((hg1 << (8u - hsh_nib)) & 0x700u);
+                        const uint iu1 = ((qu1_01 >> qsh) & 0xFFu) | ((hu1 << (8u - hsh_nib)) & 0x700u);
+                        const float adj_g1 = (hg1 & hbit_mask) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+                        const float adj_u1 = (hu1 & hbit_mask) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+                        float vg1, vu1;
+                        if (USE_H4) {
+                            const half4 yah = half4(ya), ybh = half4(yb);
+                            vg1 = eviq_iq1_dot8_h4(yah, ybh, tg_iq1[ig1]);
+                            vu1 = eviq_iq1_dot8_h4(yah, ybh, tg_iq1[iu1]);
+                        } else {
+                            vg1 = eviq_iq1_dot8(ya, yb, tg_iq1[ig1]);
+                            vu1 = eviq_iq1_dot8(ya, yb, tg_iq1[iu1]);
+                        }
+                        if (l < 2u) {
+                            sg1_0 += vg1; d_g1_0 = fma(syl, adj_g1, d_g1_0);
+                            su1_0 += vu1; d_u1_0 = fma(syl, adj_u1, d_u1_0);
+                        } else {
+                            sg1_1 += vg1; d_g1_1 = fma(syl, adj_g1, d_g1_1);
+                            su1_1 += vu1; d_u1_1 = fma(syl, adj_u1, d_u1_1);
+                        }
+                    }
+                }
+                const uint sh = 6u * (s & 1u);
+                ag0 += dg0 * fma(sg0_0 + d_g0_0, float(2u * ((g0scw >> sh) & 7u) + 1u),
+                                 (sg0_1 + d_g0_1) * float(2u * ((g0scw >> (sh + 3u)) & 7u) + 1u));
+                au0 += du0 * fma(su0_0 + d_u0_0, float(2u * ((u0scw >> sh) & 7u) + 1u),
+                                 (su0_1 + d_u0_1) * float(2u * ((u0scw >> (sh + 3u)) & 7u) + 1u));
+                if (has1) {
+                    ag1 += dg1 * fma(sg1_0 + d_g1_0, float(2u * ((g1scw >> sh) & 7u) + 1u),
+                                     (sg1_1 + d_g1_1) * float(2u * ((g1scw >> (sh + 3u)) & 7u) + 1u));
+                    au1 += du1 * fma(su1_0 + d_u1_0, float(2u * ((u1scw >> sh) & 7u) + 1u),
+                                     (su1_1 + d_u1_1) * float(2u * ((u1scw >> (sh + 3u)) & 7u) + 1u));
+                }
+            }
+        }
+        const float g0 = simd_sum(ag0), g1 = simd_sum(ag1);
+        const float u0 = simd_sum(au0), u1 = simd_sum(au1);
+        if (lane == 0u) {
+            const ulong out_base = ulong(b) * ulong(args.top_k * n_ff) + ulong(slot * n_ff + row0);
+            moe_mid_out[out_base] = eviq_silu(g0) * u0;
+            if (has1) moe_mid_out[out_base + 1ul] = eviq_silu(g1) * u1;
+        }
+    }
+}
+
+kernel void kernel_evon_moe_gu_iq2_xxs_p1d(
+        constant EvonMoeGateUpP1dArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
+        device float *moe_mid_out [[buffer(5)]],
+        uint tg_id [[threadgroup_position_in_grid]], uint n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup ushort4 tg_grid_h[512];
+    threadgroup ushort4 tg_sgn_h[256];
+    eviq_gu_iq2_xxs_p1d_impl<false>(
+        args, w_gate, w_up, mixed_in, exp_ids, moe_mid_out, tg_grid_h, tg_sgn_h, tg_id, n_tgs, tid, tpg, sg, n_sg, lane);
+}
+
+kernel void kernel_evon_moe_gu_iq2_xxs_p1d_h4(
+        constant EvonMoeGateUpP1dArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
+        device float *moe_mid_out [[buffer(5)]],
+        uint tg_id [[threadgroup_position_in_grid]], uint n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup ushort4 tg_grid_h[512];
+    threadgroup ushort4 tg_sgn_h[256];
+    eviq_gu_iq2_xxs_p1d_impl<true>(
+        args, w_gate, w_up, mixed_in, exp_ids, moe_mid_out, tg_grid_h, tg_sgn_h, tg_id, n_tgs, tid, tpg, sg, n_sg, lane);
+}
+
+kernel void kernel_evon_moe_gu_iq1_s_p1d(
+        constant EvonMoeGateUpP1dArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
+        device float *moe_mid_out [[buffer(5)]],
+        uint tg_id [[threadgroup_position_in_grid]], uint n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_lut[2048];
+    eviq_gu_iq1_p1d_impl<EVON_DTYPE_IQ1_S, 50u, false>(
+        args, w_gate, w_up, mixed_in, exp_ids, moe_mid_out, tg_lut, tg_id, n_tgs, tid, tpg, sg, n_sg, lane);
+}
+
+kernel void kernel_evon_moe_gu_iq1_s_p1d_h4(
+        constant EvonMoeGateUpP1dArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
+        device float *moe_mid_out [[buffer(5)]],
+        uint tg_id [[threadgroup_position_in_grid]], uint n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_lut[2048];
+    eviq_gu_iq1_p1d_impl<EVON_DTYPE_IQ1_S, 50u, true>(
+        args, w_gate, w_up, mixed_in, exp_ids, moe_mid_out, tg_lut, tg_id, n_tgs, tid, tpg, sg, n_sg, lane);
+}
+
+kernel void kernel_evon_moe_gu_iq1_m_p1d(
+        constant EvonMoeGateUpP1dArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
+        device float *moe_mid_out [[buffer(5)]],
+        uint tg_id [[threadgroup_position_in_grid]], uint n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_lut[2048];
+    eviq_gu_iq1_p1d_impl<EVON_DTYPE_IQ1_M, 56u, false>(
+        args, w_gate, w_up, mixed_in, exp_ids, moe_mid_out, tg_lut, tg_id, n_tgs, tid, tpg, sg, n_sg, lane);
+}
+
+kernel void kernel_evon_moe_gu_iq1_m_p1d_h4(
+        constant EvonMoeGateUpP1dArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
+        device float *moe_mid_out [[buffer(5)]],
+        uint tg_id [[threadgroup_position_in_grid]], uint n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint tg_lut[2048];
+    eviq_gu_iq1_p1d_impl<EVON_DTYPE_IQ1_M, 56u, true>(
+        args, w_gate, w_up, mixed_in, exp_ids, moe_mid_out, tg_lut, tg_id, n_tgs, tid, tpg, sg, n_sg, lane);
+}

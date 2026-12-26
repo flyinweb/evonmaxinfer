@@ -92,6 +92,22 @@ pub struct MoeGateUpArgs {
     pub expert_bytes: u64,
 }
 
+/// Argument struct matching `EvonMoeGateUpP1dArgs` in `evon_moe_iq.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeGateUpP1dArgs {
+    /// Input embedding width (`2048`).
+    pub k: u32,
+    /// Per-expert intermediate FFN width (`512`).
+    pub n_ff: u32,
+    /// Active top-K experts (`8`).
+    pub top_k: u32,
+    /// Batch token count (`1..=32`).
+    pub n_tok: u32,
+    /// Byte stride between adjacent experts in `gate_exps` / `up_exps`.
+    pub expert_bytes: u64,
+}
+
 /// Argument struct matching `EvonMoeGateUpRoutedArgs` in `evon_moe_iq.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -276,6 +292,18 @@ pub struct MoePipelines {
     pub gu_iq1_s_grp: ComputePipelineState,
     /// Compact 128-TG expert-grouped `IQ1_M` `gate + up + SiLU` (`B >= 9`, direct write).
     pub gu_iq1_m_grp: ComputePipelineState,
+    /// 1D persistent streaming `IQ2_XXS` `gate + up + SiLU` (FP32 dot).
+    pub gu_iq2_xxs_p1d: ComputePipelineState,
+    /// 1D persistent streaming `IQ2_XXS` `gate + up + SiLU` (`half4` dot).
+    pub gu_iq2_xxs_p1d_h4: ComputePipelineState,
+    /// 1D persistent streaming `IQ1_S` `gate + up + SiLU` (FP32 dot).
+    pub gu_iq1_s_p1d: ComputePipelineState,
+    /// 1D persistent streaming `IQ1_S` `gate + up + SiLU` (`half4` dot).
+    pub gu_iq1_s_p1d_h4: ComputePipelineState,
+    /// 1D persistent streaming `IQ1_M` `gate + up + SiLU` (FP32 dot).
+    pub gu_iq1_m_p1d: ComputePipelineState,
+    /// 1D persistent streaming `IQ1_M` `gate + up + SiLU` (`half4` dot).
+    pub gu_iq1_m_p1d_h4: ComputePipelineState,
     /// Fused top-8 sparse MoE `down + weighted sum + EVFM merge` (generic fallback, e.g. `Q4_K`).
     pub down_merge: ComputePipelineState,
     /// Specialized `IQ2_XXS` `down + weighted sum + EVFM merge` (`2 KiB tg_grid`).
@@ -326,6 +354,12 @@ impl MoePipelines {
             gu_iq2_xxs_grp: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_grp")?,
             gu_iq1_s_grp: make(lib_moe, "kernel_evon_moe_gu_iq1_s_grp")?,
             gu_iq1_m_grp: make(lib_moe, "kernel_evon_moe_gu_iq1_m_grp")?,
+            gu_iq2_xxs_p1d: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_p1d")?,
+            gu_iq2_xxs_p1d_h4: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_p1d_h4")?,
+            gu_iq1_s_p1d: make(lib_moe, "kernel_evon_moe_gu_iq1_s_p1d")?,
+            gu_iq1_s_p1d_h4: make(lib_moe, "kernel_evon_moe_gu_iq1_s_p1d_h4")?,
+            gu_iq1_m_p1d: make(lib_moe, "kernel_evon_moe_gu_iq1_m_p1d")?,
+            gu_iq1_m_p1d_h4: make(lib_moe, "kernel_evon_moe_gu_iq1_m_p1d_h4")?,
             down_merge: make(lib_moe, "kernel_evon_moe_down_merge")?,
             dn_iq2_xxs: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs")?,
             dn_iq2_xs: make(lib_moe, "kernel_evon_moe_dn_iq2_xs")?,
@@ -650,6 +684,55 @@ impl MoePipelines {
         enc.set_buffer(2, Some(w_up.0), w_up.1);
         enc.set_buffer(3, Some(mixed.0), mixed.1);
         enc.set_buffer(4, Some(moe_grp.0), moe_grp.1);
+        enc.set_buffer(5, Some(moe_mid_out.0), moe_mid_out.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs, 1, 1),
+            MTLSize::new(threads_per_tg, 1, 1),
+        );
+    }
+
+    /// Encodes 1D persistent streaming MoE `gate + up + SiLU` (`use_h4` selects FP16 dot variant).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gate_up_silu_p1d_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        dtype: u32,
+        use_h4: bool,
+        args: &MoeGateUpP1dArgs,
+        w_gate: (&BufferRef, u64),
+        w_up: (&BufferRef, u64),
+        mixed: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        moe_mid_out: (&BufferRef, u64),
+        n_tgs: u64,
+        threads_per_tg: u64,
+    ) {
+        let pipe = match (dtype, use_h4) {
+            (16, false) => &self.gu_iq2_xxs_p1d,
+            (16, true) => &self.gu_iq2_xxs_p1d_h4,
+            (19, false) => &self.gu_iq1_s_p1d,
+            (19, true) => &self.gu_iq1_s_p1d_h4,
+            (29, false) => &self.gu_iq1_m_p1d,
+            (29, true) => &self.gu_iq1_m_p1d_h4,
+            other => panic!("unsupported p1d MoE dtype/mode {other:?}"),
+        };
+        assert!(
+            threads_per_tg <= pipe.max_total_threads_per_threadgroup(),
+            "gu_iq_p1d dtype={} h4={} tpg {threads_per_tg} > maxTPG {}",
+            dtype,
+            use_h4,
+            pipe.max_total_threads_per_threadgroup()
+        );
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeGateUpP1dArgs>() as u64,
+            (args as *const MoeGateUpP1dArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_gate.0), w_gate.1);
+        enc.set_buffer(2, Some(w_up.0), w_up.1);
+        enc.set_buffer(3, Some(mixed.0), mixed.1);
+        enc.set_buffer(4, Some(exp_ids.0), exp_ids.1);
         enc.set_buffer(5, Some(moe_mid_out.0), moe_mid_out.1);
         enc.dispatch_thread_groups(
             MTLSize::new(n_tgs, 1, 1),
@@ -1570,6 +1653,146 @@ mod tests {
                 assert!(
                     err_cst < 1e-6,
                     "const-LUT mismatch {dtype:?}: max_rel={err_cst:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moe_gu_p1d_streaming_and_h4_match_direct_all_dtypes() {
+        let ctx = match EvonMetalContext::new() {
+            Ok(c) => c,
+            Err(MetalError::NoDevice) => return,
+            Err(e) => panic!("Metal init failed: {e}"),
+        };
+        let opts = MTLResourceOptions::StorageModeShared;
+        let k = 2048usize;
+        let n_ff = 64usize;
+        let n_exp = 16usize;
+        let top_k = 8usize;
+
+        for &n_tok in &[1usize, 2usize, 8usize, 32usize] {
+            let x: Vec<f32> = (0..n_tok * k)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.35)
+                .collect();
+            let mut ids = vec![0u32; n_tok * 16];
+            for b in 0..n_tok {
+                for s in 0..top_k {
+                    ids[b * 16 + s] = ((b * 3 + s * 5) % n_exp) as u32;
+                }
+            }
+            let bx =
+                ctx.device()
+                    .new_buffer_with_data(x.as_ptr().cast(), (x.len() * 4) as u64, opts);
+            let bi = ctx.device().new_buffer_with_data(
+                ids.as_ptr().cast(),
+                (ids.len() * 4) as u64,
+                opts,
+            );
+
+            for &(dtype, dt_id, seed) in &[
+                (DType::Iq2Xxs, 16u32, 701u32),
+                (DType::Iq1S, 19u32, 802u32),
+                (DType::Iq1M, 29u32, 903u32),
+            ] {
+                let exp_bytes = (n_ff * (k / 256) * dtype.block_bytes().unwrap()) as u64;
+                let wg = make_iq_matrix(dtype, k, n_ff * n_exp, seed);
+                let wu = make_iq_matrix(dtype, k, n_ff * n_exp, seed + 19);
+                let bwg =
+                    ctx.device()
+                        .new_buffer_with_data(wg.as_ptr().cast(), wg.len() as u64, opts);
+                let bwu =
+                    ctx.device()
+                        .new_buffer_with_data(wu.as_ptr().cast(), wu.len() as u64, opts);
+                let out_len = n_tok * top_k * n_ff;
+                let b_ref = ctx.device().new_buffer((out_len * 4) as u64, opts);
+                let b_f32 = ctx.device().new_buffer((out_len * 4) as u64, opts);
+                let b_h4 = ctx.device().new_buffer((out_len * 4) as u64, opts);
+
+                let gu_args = MoeGateUpArgs {
+                    k: k as u32,
+                    n_ff: n_ff as u32,
+                    top_k: top_k as u32,
+                    dtype: dt_id,
+                    expert_bytes: exp_bytes,
+                };
+                let p1d_args = MoeGateUpP1dArgs {
+                    k: k as u32,
+                    n_ff: n_ff as u32,
+                    top_k: top_k as u32,
+                    n_tok: n_tok as u32,
+                    expert_bytes: exp_bytes,
+                };
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                ctx.moe().encode_gate_up_silu_batch(
+                    enc,
+                    &gu_args,
+                    (&bwg, 0),
+                    (&bwu, 0),
+                    (&bx, 0),
+                    (&bi, 0),
+                    (&b_ref, 0),
+                    n_tok as u32,
+                    16,
+                    128,
+                );
+                ctx.moe().encode_gate_up_silu_p1d_batch(
+                    enc,
+                    dt_id,
+                    false,
+                    &p1d_args,
+                    (&bwg, 0),
+                    (&bwu, 0),
+                    (&bx, 0),
+                    (&bi, 0),
+                    (&b_f32, 0),
+                    76,
+                    128,
+                );
+                ctx.moe().encode_gate_up_silu_p1d_batch(
+                    enc,
+                    dt_id,
+                    true,
+                    &p1d_args,
+                    (&bwg, 0),
+                    (&bwu, 0),
+                    (&bx, 0),
+                    (&bi, 0),
+                    (&b_h4, 0),
+                    76,
+                    128,
+                );
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+
+                let sr =
+                    unsafe { std::slice::from_raw_parts(b_ref.contents().cast::<f32>(), out_len) };
+                let sf =
+                    unsafe { std::slice::from_raw_parts(b_f32.contents().cast::<f32>(), out_len) };
+                let sh =
+                    unsafe { std::slice::from_raw_parts(b_h4.contents().cast::<f32>(), out_len) };
+                let mx_ref = sr.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let e_f32 = sr
+                    .iter()
+                    .zip(sf.iter())
+                    .map(|(&x, &y)| (x - y).abs())
+                    .fold(0.0f32, f32::max)
+                    / (1.0 + mx_ref);
+                let e_h4 = sr
+                    .iter()
+                    .zip(sh.iter())
+                    .map(|(&x, &y)| (x - y).abs())
+                    .fold(0.0f32, f32::max)
+                    / (1.0 + mx_ref);
+                assert!(
+                    e_f32 < 1e-6,
+                    "p1d f32 mismatch {dtype:?} B={n_tok}: norm_err={e_f32:.3e}"
+                );
+                assert!(
+                    e_h4 < 3e-3,
+                    "p1d h4 mismatch {dtype:?} B={n_tok}: norm_err={e_h4:.3e}"
                 );
             }
         }

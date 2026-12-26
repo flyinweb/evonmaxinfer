@@ -15,7 +15,7 @@ fn main() {
     };
     use evon_metal::{
         command_buffer_gpu_seconds, BatchLogitsMode, EvonMetalContext, ModelHeadOffsets,
-        MoeDownMergeArgs, MoeGateUpArgs, MoeGateUpRoutedArgs, MoeGroupSortArgs,
+        MoeDownMergeArgs, MoeGateUpArgs, MoeGateUpP1dArgs, MoeGateUpRoutedArgs, MoeGroupSortArgs,
         PersistentMoeLayerDesc, PleGateConvArgs, PleLayerOffsets, PleProjArgs, QsaAttnBatchArgs,
         QsaLayerOffsets, QsaSelArgs, QsaSelBatchArgs, Qwen4BatchScratch, Qwen4MetalState,
     };
@@ -1910,6 +1910,618 @@ fn main() {
         }
     });
     println!("  b1_p4096 selvec (10x): 1tg={sel_1tg:.3}ms | 32tg={sel_32tg:.3}ms");
+
+    // === Stage 2C-4G A/B microbenchmarks ===
+    println!("\n=== Stage 2C-4G A/B 1: FP16->FP32 hw-transpose MMA vs FP32 MMA ===");
+    let run_mm = |enc: &metal::ComputeCommandEncoderRef,
+                  pso: &metal::ComputePipelineState,
+                  nt: u32,
+                  k: u32,
+                  n: u32,
+                  w_off: u64,
+                  x_buf: &metal::Buffer,
+                  y_buf: &metal::Buffer,
+                  gx: u64,
+                  tpg: u64| {
+        let a = EvbMmArgs {
+            n_tok: nt,
+            k,
+            n,
+            _pad: 0,
+        };
+        enc.set_compute_pipeline_state(pso);
+        enc.set_bytes(
+            0,
+            std::mem::size_of::<EvbMmArgs>() as u64,
+            (&a as *const EvbMmArgs).cast(),
+        );
+        enc.set_buffer(1, Some(&weights), w_off);
+        enc.set_buffer(2, Some(x_buf), 0);
+        enc.set_buffer(3, Some(y_buf), 0);
+        enc.dispatch_thread_groups(MTLSize::new(gx, 1, 1), MTLSize::new(tpg, 1, 1));
+    };
+    let gdn_qkvz_f32 = bench_cb(&ctx, 10, |enc| {
+        for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+            run_mm(
+                enc,
+                &bt.mm_q4_k_mma_b32,
+                32,
+                2048,
+                12_288,
+                desc.attn_qkv_gate_off,
+                &batch.mixed,
+                &batch.qkvz,
+                12_288u64.div_ceil(32),
+                128,
+            );
+        }
+    });
+    let gdn_qkvz_f16 = bench_cb(&ctx, 10, |enc| {
+        for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+            run_mm(
+                enc,
+                &bt.mm_q4_k_mma64_f16_b32,
+                32,
+                2048,
+                12_288,
+                desc.attn_qkv_gate_off,
+                &batch.mixed,
+                &batch.qkvz,
+                12_288u64.div_ceil(64),
+                256,
+            );
+        }
+    });
+    let gdn_out_f32 = bench_cb(&ctx, 10, |enc| {
+        for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+            run_mm(
+                enc,
+                &bt.mm_q4_k_mma_b32,
+                32,
+                4096,
+                2048,
+                desc.ssm_out_off,
+                &batch.gdn_out,
+                &batch.blk_out,
+                2048u64.div_ceil(32),
+                128,
+            );
+        }
+    });
+    let gdn_out_f16 = bench_cb(&ctx, 10, |enc| {
+        for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+            run_mm(
+                enc,
+                &bt.mm_q4_k_mma64_f16_b32,
+                32,
+                4096,
+                2048,
+                desc.ssm_out_off,
+                &batch.gdn_out,
+                &batch.blk_out,
+                2048u64.div_ceil(64),
+                256,
+            );
+        }
+    });
+    let qsa_q_f32 = bench_cb(&ctx, 10, |enc| {
+        for q in &qsa_layers {
+            run_mm(
+                enc,
+                &bt.mm_q5_k_mma_b32,
+                32,
+                2048,
+                8192,
+                q.attn_q_off,
+                &batch.mixed,
+                &batch.q_full,
+                8192u64.div_ceil(32),
+                128,
+            );
+        }
+    });
+    let qsa_q_f16 = bench_cb(&ctx, 10, |enc| {
+        for q in &qsa_layers {
+            run_mm(
+                enc,
+                &bt.mm_q5_k_mma64_f16_b32,
+                32,
+                2048,
+                8192,
+                q.attn_q_off,
+                &batch.mixed,
+                &batch.q_full,
+                8192u64.div_ceil(64),
+                256,
+            );
+        }
+    });
+    let qsa_out_f32 = bench_cb(&ctx, 10, |enc| {
+        for q in &qsa_layers {
+            run_mm(
+                enc,
+                &bt.mm_q5_k_mma_b32,
+                32,
+                4096,
+                2048,
+                q.attn_out_off,
+                &batch.attn_gated,
+                &batch.blk_out,
+                2048u64.div_ceil(32),
+                128,
+            );
+        }
+    });
+    let qsa_out_f16 = bench_cb(&ctx, 10, |enc| {
+        for q in &qsa_layers {
+            run_mm(
+                enc,
+                &bt.mm_q5_k_mma64_f16_b32,
+                32,
+                4096,
+                2048,
+                q.attn_out_off,
+                &batch.attn_gated,
+                &batch.blk_out,
+                2048u64.div_ceil(64),
+                256,
+            );
+        }
+    });
+    let hc_dn_args = EvbHcDownArgs {
+        n_tok: 32,
+        hc_dim: 8192,
+        n_lo: 256,
+        hc_mult: 4,
+        has_inject: 1,
+        inv_hc: 0.25,
+        _pad0: 0,
+        _pad1: 0,
+    };
+    let hc_dn_f32 = bench_cb(&ctx, 10, |enc| {
+        for desc in &layer_descs {
+            for &off in &[desc.hc_attn_down_off, desc.hc_ffn_down_off] {
+                enc.set_compute_pipeline_state(&bt.hc_down_q8_0_b32);
+                enc.set_bytes(
+                    0,
+                    std::mem::size_of::<EvbHcDownArgs>() as u64,
+                    (&hc_dn_args as *const EvbHcDownArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&weights), off);
+                enc.set_buffer(2, Some(&batch.xn), 0);
+                enc.set_buffer(3, Some(&batch.lo), 0);
+                enc.set_buffer(4, Some(&batch.inj), 0);
+                enc.dispatch_thread_groups(
+                    MTLSize::new(260u64.div_ceil(8), 1, 1),
+                    MTLSize::new(128, 1, 1),
+                );
+            }
+        }
+    });
+    let hc_dn_f16 = bench_cb(&ctx, 10, |enc| {
+        for desc in &layer_descs {
+            for &off in &[desc.hc_attn_down_off, desc.hc_ffn_down_off] {
+                enc.set_compute_pipeline_state(&bt.hc_down_q8_0_mma_f16_b32);
+                enc.set_bytes(
+                    0,
+                    std::mem::size_of::<EvbHcDownArgs>() as u64,
+                    (&hc_dn_args as *const EvbHcDownArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&weights), off);
+                enc.set_buffer(2, Some(&batch.xn), 0);
+                enc.set_buffer(3, Some(&batch.lo), 0);
+                enc.set_buffer(4, Some(&batch.inj), 0);
+                enc.dispatch_thread_groups(
+                    MTLSize::new(260u64.div_ceil(8), 1, 1),
+                    MTLSize::new(128, 1, 1),
+                );
+            }
+        }
+    });
+    let hc_up_args = EvbHcUpArgs {
+        n_tok: 32,
+        n_embd: 2048,
+        hc_mult: 4,
+        hc_lr: 256,
+        inv_hc: 0.25,
+        _pad0: 0,
+        _pad1: 0,
+        _pad2: 0,
+    };
+    let hc_up_f32 = bench_cb(&ctx, 10, |enc| {
+        for desc in &layer_descs {
+            for &off in &[desc.hc_attn_up_off, desc.hc_ffn_up_off] {
+                enc.set_compute_pipeline_state(&bt.hc_up_mix_q4_k_mma_b32);
+                enc.set_bytes(
+                    0,
+                    std::mem::size_of::<EvbHcUpArgs>() as u64,
+                    (&hc_up_args as *const EvbHcUpArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&weights), off);
+                enc.set_buffer(2, Some(&batch.lo), 0);
+                enc.set_buffer(3, Some(&batch.xn), 0);
+                enc.set_buffer(4, Some(&batch.mixed), 0);
+                enc.dispatch_thread_groups(
+                    MTLSize::new(2048u64.div_ceil(32), 1, 1),
+                    MTLSize::new(128, 1, 1),
+                );
+            }
+        }
+    });
+    let hc_up_f16 = bench_cb(&ctx, 10, |enc| {
+        for desc in &layer_descs {
+            for &off in &[desc.hc_attn_up_off, desc.hc_ffn_up_off] {
+                enc.set_compute_pipeline_state(&bt.hc_up_mix_q4_k_mma_f16_b32);
+                enc.set_bytes(
+                    0,
+                    std::mem::size_of::<EvbHcUpArgs>() as u64,
+                    (&hc_up_args as *const EvbHcUpArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&weights), off);
+                enc.set_buffer(2, Some(&batch.lo), 0);
+                enc.set_buffer(3, Some(&batch.xn), 0);
+                enc.set_buffer(4, Some(&batch.mixed), 0);
+                enc.dispatch_thread_groups(
+                    MTLSize::new(2048u64.div_ceil(32), 1, 1),
+                    MTLSize::new(128, 1, 1),
+                );
+            }
+        }
+    });
+    let rs_args32 = EvbRouterShexpArgs {
+        n_tok: 32,
+        n_embd: 2048,
+        n_expert,
+        n_ff_shexp: 512,
+    };
+    let rs_gx = u64::from(n_expert.div_ceil(16) + 512u32.div_ceil(16));
+    let rs_f32 = bench_cb(&ctx, 10, |enc| {
+        for desc in &layer_descs {
+            enc.set_compute_pipeline_state(&bt.ffn_router_shexp_mma_b32);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<EvbRouterShexpArgs>() as u64,
+                (&rs_args32 as *const EvbRouterShexpArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&weights), desc.ffn_gate_inp_off);
+            enc.set_buffer(2, Some(&weights), desc.ffn_gate_inp_shexp_off);
+            enc.set_buffer(3, Some(&weights), desc.ffn_gate_shexp_off);
+            enc.set_buffer(4, Some(&weights), desc.ffn_up_shexp_off);
+            enc.set_buffer(5, Some(&batch.mixed), 0);
+            enc.set_buffer(6, Some(&batch.router_logits), 0);
+            enc.set_buffer(7, Some(&batch.shexp_gate), 0);
+            enc.set_buffer(8, Some(&batch.shexp_mid), 0);
+            enc.dispatch_thread_groups(MTLSize::new(rs_gx, 1, 1), MTLSize::new(128, 1, 1));
+        }
+    });
+    let rs_f16 = bench_cb(&ctx, 10, |enc| {
+        for desc in &layer_descs {
+            enc.set_compute_pipeline_state(&bt.ffn_router_shexp_mma_f16_b32);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<EvbRouterShexpArgs>() as u64,
+                (&rs_args32 as *const EvbRouterShexpArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&weights), desc.ffn_gate_inp_off);
+            enc.set_buffer(2, Some(&weights), desc.ffn_gate_inp_shexp_off);
+            enc.set_buffer(3, Some(&weights), desc.ffn_gate_shexp_off);
+            enc.set_buffer(4, Some(&weights), desc.ffn_up_shexp_off);
+            enc.set_buffer(5, Some(&batch.mixed), 0);
+            enc.set_buffer(6, Some(&batch.router_logits), 0);
+            enc.set_buffer(7, Some(&batch.shexp_gate), 0);
+            enc.set_buffer(8, Some(&batch.shexp_mid), 0);
+            enc.dispatch_thread_groups(MTLSize::new(rs_gx, 1, 1), MTLSize::new(128, 1, 1));
+        }
+    });
+    let sd_f32 = bench_cb(&ctx, 10, |enc| {
+        for desc in &layer_descs {
+            enc.set_compute_pipeline_state(&bt.ffn_shexp_down_q8_0_mma_b32);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<EvbRouterShexpArgs>() as u64,
+                (&rs_args32 as *const EvbRouterShexpArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&weights), desc.ffn_down_shexp_off);
+            enc.set_buffer(2, Some(&batch.shexp_mid), 0);
+            enc.set_buffer(3, Some(&batch.shexp_gate), 0);
+            enc.set_buffer(4, Some(&batch.blk_out), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new(2048u64.div_ceil(32), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+    });
+    let sd_f16 = bench_cb(&ctx, 10, |enc| {
+        for desc in &layer_descs {
+            enc.set_compute_pipeline_state(&bt.ffn_shexp_down_q8_0_mma_f16_b32);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<EvbRouterShexpArgs>() as u64,
+                (&rs_args32 as *const EvbRouterShexpArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&weights), desc.ffn_down_shexp_off);
+            enc.set_buffer(2, Some(&batch.shexp_mid), 0);
+            enc.set_buffer(3, Some(&batch.shexp_gate), 0);
+            enc.set_buffer(4, Some(&batch.blk_out), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new(2048u64.div_ceil(32), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+    });
+    let b8_q4_f32 = bench_cb(&ctx, 10, |enc| {
+        for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+            run_mm(
+                enc,
+                &bt.mm_q4_k_mma_b8,
+                8,
+                2048,
+                12_288,
+                desc.attn_qkv_gate_off,
+                &batch.mixed,
+                &batch.qkvz,
+                12_288u64.div_ceil(64),
+                128,
+            );
+        }
+    });
+    let b8_q4_f16 = bench_cb(&ctx, 10, |enc| {
+        for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+            run_mm(
+                enc,
+                &bt.mm_q4_k_mma_f16_b8,
+                8,
+                2048,
+                12_288,
+                desc.attn_qkv_gate_off,
+                &batch.mixed,
+                &batch.qkvz,
+                12_288u64.div_ceil(64),
+                128,
+            );
+        }
+    });
+    let b8_q5_f32 = bench_cb(&ctx, 10, |enc| {
+        for q in &qsa_layers {
+            run_mm(
+                enc,
+                &bt.mm_q5_k_mma_b8,
+                8,
+                2048,
+                8192,
+                q.attn_q_off,
+                &batch.mixed,
+                &batch.q_full,
+                8192u64.div_ceil(64),
+                128,
+            );
+        }
+    });
+    let b8_q5_f16 = bench_cb(&ctx, 10, |enc| {
+        for q in &qsa_layers {
+            run_mm(
+                enc,
+                &bt.mm_q5_k_mma_f16_b8,
+                8,
+                2048,
+                8192,
+                q.attn_q_off,
+                &batch.mixed,
+                &batch.q_full,
+                8192u64.div_ceil(64),
+                128,
+            );
+        }
+    });
+    println!("  B=32 gdn_qkvz (30x Q4_K): f32={gdn_qkvz_f32:.3}ms | f16={gdn_qkvz_f16:.3}ms");
+    println!("  B=32 gdn_out  (30x Q4_K): f32={gdn_out_f32:.3}ms | f16={gdn_out_f16:.3}ms");
+    println!("  B=32 qsa_q    (10x Q5_K): f32={qsa_q_f32:.3}ms | f16={qsa_q_f16:.3}ms");
+    println!("  B=32 qsa_out  (10x Q5_K): f32={qsa_out_f32:.3}ms | f16={qsa_out_f16:.3}ms");
+    println!("  B=32 hc_down  (80x Q8_0): f32={hc_dn_f32:.3}ms | f16={hc_dn_f16:.3}ms");
+    println!("  B=32 hc_up    (80x Q4_K): f32={hc_up_f32:.3}ms | f16={hc_up_f16:.3}ms");
+    println!("  B=32 router+sh(40x Q8_0): f32={rs_f32:.3}ms | f16={rs_f16:.3}ms");
+    println!("  B=32 shexp_dn (40x Q8_0): f32={sd_f32:.3}ms | f16={sd_f16:.3}ms");
+    println!("  B=8  gdn_qkvz (30x Q4_K): f32={b8_q4_f32:.3}ms | f16={b8_q4_f16:.3}ms");
+    println!("  B=8  qsa_q    (10x Q5_K): f32={b8_q5_f32:.3}ms | f16={b8_q5_f16:.3}ms");
+
+    println!("\n=== Stage 2C-4G A/B 2: MoE GU per-dtype breakdown & 1D persistent sweep ===");
+    for &nt in &[1u32, 8u32, 32u32] {
+        let (old_ng, old_tpg) = match nt {
+            1 => (128u64, 128u64),
+            8 => (64, 256),
+            _ => (32, 512),
+        };
+        let mut by_dt = [0.0f64; 3];
+        for (idx, &dt) in [16u32, 19u32, 29u32].iter().enumerate() {
+            by_dt[idx] = bench_cb(&ctx, 10, |enc| {
+                for desc in layer_descs.iter().filter(|d| d.moe_gate_dtype == dt) {
+                    moe.encode_gate_up_silu_batch(
+                        enc,
+                        &MoeGateUpArgs {
+                            k: 2048,
+                            n_ff: desc.n_ff_exp,
+                            top_k: top_k_exp,
+                            dtype: dt,
+                            expert_bytes: desc.moe_gate_exp_bytes,
+                        },
+                        (&weights, desc.ffn_gate_exps_off),
+                        (&weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.moe_mid, 0),
+                        nt,
+                        old_ng,
+                        old_tpg,
+                    );
+                }
+            });
+        }
+        let b_dt = |dt: u32| -> u64 {
+            layer_descs
+                .iter()
+                .filter(|d| d.moe_gate_dtype == dt)
+                .map(|d| d.moe_gate_exp_bytes * 2 * 8 * u64::from(nt))
+                .sum()
+        };
+        println!(
+            "  B={nt:2} old2D({old_ng}x{old_tpg}): IQ2_XXS(16L)={:.3}ms({:.1}GB/s) IQ1_S(16L)={:.3}ms({:.1}GB/s) IQ1_M(8L)={:.3}ms({:.1}GB/s) sum={:.3}ms",
+            by_dt[0], (b_dt(16) as f64) / (by_dt[0] * 1e6),
+            by_dt[1], (b_dt(19) as f64) / (by_dt[1] * 1e6),
+            by_dt[2], (b_dt(29) as f64) / (by_dt[2] * 1e6),
+            by_dt[0] + by_dt[1] + by_dt[2],
+        );
+    }
+    for &nt in &[1u32, 2u32, 3u32, 8u32, 32u32] {
+        let (old_ng, old_tpg) = match nt {
+            1 => (128u64, 128u64),
+            2..=8 => (64, 256),
+            _ => (32, 512),
+        };
+        let old_ms = bench_cb(&ctx, 10, |enc| {
+            for desc in &layer_descs {
+                moe.encode_gate_up_silu_batch(
+                    enc,
+                    &MoeGateUpArgs {
+                        k: 2048,
+                        n_ff: desc.n_ff_exp,
+                        top_k: top_k_exp,
+                        dtype: desc.moe_gate_dtype,
+                        expert_bytes: desc.moe_gate_exp_bytes,
+                    },
+                    (&weights, desc.ffn_gate_exps_off),
+                    (&weights, desc.ffn_up_exps_off),
+                    (&batch.mixed, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.moe_mid, 0),
+                    nt,
+                    old_ng,
+                    old_tpg,
+                );
+            }
+        });
+        print!("  B={nt:2}: old2D={old_ms:.3}ms");
+        for &use_h4 in &[false, true] {
+            let tag = if use_h4 { "h4" } else { "f32" };
+            let mut best = (f64::INFINITY, 0u64, 0u64);
+            for &(ng, tpg) in &[
+                (76u64, 128u64),
+                (114, 128),
+                (152, 128),
+                (190, 128),
+                (228, 128),
+                (152, 256),
+            ] {
+                let ms = bench_cb(&ctx, 8, |enc| {
+                    for desc in &layer_descs {
+                        moe.encode_gate_up_silu_p1d_batch(
+                            enc,
+                            desc.moe_gate_dtype,
+                            use_h4,
+                            &MoeGateUpP1dArgs {
+                                k: 2048,
+                                n_ff: desc.n_ff_exp,
+                                top_k: top_k_exp,
+                                n_tok: nt,
+                                expert_bytes: desc.moe_gate_exp_bytes,
+                            },
+                            (&weights, desc.ffn_gate_exps_off),
+                            (&weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.moe_mid, 0),
+                            ng,
+                            tpg,
+                        );
+                    }
+                });
+                if ms < best.0 {
+                    best = (ms, ng, tpg);
+                }
+            }
+            print!(" | p1d_{tag}({}x{})={:.3}ms", best.1, best.2, best.0);
+        }
+        println!();
+    }
+
+    println!("\n=== Stage 2C-4G A/B 3: B=2,3 True NR0=2 Q4_K & Q5_K ===");
+    for &nt in &[2u32, 3u32] {
+        let (q4_old, q4_new, q5_old, q5_new) = if nt == 2 {
+            (
+                &bt.mm_q4_k_nr2_b2,
+                &bt.mm_q4_k_nr2_true_b2,
+                &bt.mm_q5_k_nr2_b2,
+                &bt.mm_q5_k_l1_nr2_b2,
+            )
+        } else {
+            (
+                &bt.mm_q4_k_nr2_b3,
+                &bt.mm_q4_k_nr2_true_b3,
+                &bt.mm_q5_k_nr2_b3,
+                &bt.mm_q5_k_l1_nr2_b3,
+            )
+        };
+        let q4_o = bench_cb(&ctx, 10, |enc| {
+            for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+                run_mm(
+                    enc,
+                    q4_old,
+                    nt,
+                    2048,
+                    12_288,
+                    desc.attn_qkv_gate_off,
+                    &batch.mixed,
+                    &batch.qkvz,
+                    12_288u64.div_ceil(4),
+                    128,
+                );
+            }
+        });
+        let q4_n = bench_cb(&ctx, 10, |enc| {
+            for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+                run_mm(
+                    enc,
+                    q4_new,
+                    nt,
+                    2048,
+                    12_288,
+                    desc.attn_qkv_gate_off,
+                    &batch.mixed,
+                    &batch.qkvz,
+                    12_288u64.div_ceil(8),
+                    128,
+                );
+            }
+        });
+        let q5_o = bench_cb(&ctx, 10, |enc| {
+            run_mm(
+                enc,
+                q5_old,
+                nt,
+                2048,
+                meta.n_vocab as u32,
+                head.output_weight_off,
+                &batch.mixed,
+                &batch.logits_batch,
+                (meta.n_vocab as u64).div_ceil(4),
+                128,
+            );
+        });
+        let q5_n = bench_cb(&ctx, 10, |enc| {
+            run_mm(
+                enc,
+                q5_new,
+                nt,
+                2048,
+                meta.n_vocab as u32,
+                head.output_weight_off,
+                &batch.mixed,
+                &batch.logits_batch,
+                (meta.n_vocab as u64).div_ceil(8),
+                128,
+            );
+        });
+        println!("  B={nt}: gdn_qkvz Q4_K old={q4_o:.3}ms nr2={q4_n:.3}ms | lm_head Q5_K old={q5_o:.3}ms nr2={q5_n:.3}ms");
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
