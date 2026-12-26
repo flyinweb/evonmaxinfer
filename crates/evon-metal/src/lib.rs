@@ -47,8 +47,8 @@ pub use engine::{GenerateOptions, GenerateOutput, PrefillStats, Qwen4NativeEngin
 pub use mega::{command_buffer_gpu_seconds, MegaPipelines, ZeroCopyMmapView};
 #[cfg(target_os = "macos")]
 pub use moe::{
-    build_persistent_moe_source, moe_scratch_layout, MoeDownMergeArgs, MoeGateUpArgs, MoePipelines,
-    MoeRouteArgs, PersistentLayerStepArgs, PersistentMoeLayerDesc,
+    build_persistent_moe_source, moe_scratch_layout, MoeDownMergeArgs, MoeGateUpArgs,
+    MoeGroupSortArgs, MoePipelines, MoeRouteArgs, PersistentLayerStepArgs, PersistentMoeLayerDesc,
 };
 #[cfg(target_os = "macos")]
 pub use persistent::{PersistentDecodeArgs, PersistentLayerDesc, PersistentPipelines};

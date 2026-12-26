@@ -181,6 +181,7 @@ mod macos {
         pub hc_down_q8_0_b32: ComputePipelineState,
         pub hc_down_q4_k_batch: ComputePipelineState,
         pub hc_up_mix_q4_k_batch: ComputePipelineState,
+        pub hc_up_mix_q4_k_mma_b32: ComputePipelineState,
         pub output_hc_up_mix_q8_0_batch: ComputePipelineState,
         pub mm_q4_k_f32: ComputePipelineState,
         pub mm_q4_k_b1: ComputePipelineState,
@@ -198,6 +199,7 @@ mod macos {
         pub mm_q5_k_nr2_b3: ComputePipelineState,
         pub mm_q5_k_mma_b8: ComputePipelineState,
         pub mm_q5_k_mma_b32: ComputePipelineState,
+        pub lm_head_q5_k_b1: ComputePipelineState,
         pub mm_bf16_f32: ComputePipelineState,
         pub gdn_conv_batch: ComputePipelineState,
         pub gdn_ssm_batch: ComputePipelineState,
@@ -206,10 +208,12 @@ mod macos {
         pub ffn_router_shexp_b2: ComputePipelineState,
         pub ffn_router_shexp_b3: ComputePipelineState,
         pub ffn_router_shexp_b8: ComputePipelineState,
+        pub ffn_router_shexp_mma_b32: ComputePipelineState,
         pub ffn_shexp_down_q8_0_b1: ComputePipelineState,
         pub ffn_shexp_down_q8_0_b2: ComputePipelineState,
         pub ffn_shexp_down_q8_0_b3: ComputePipelineState,
         pub ffn_shexp_down_q8_0_b8: ComputePipelineState,
+        pub ffn_shexp_down_q8_0_mma_b32: ComputePipelineState,
         pub ffn_router_shexp_q4_k_batch: ComputePipelineState,
         pub ffn_shexp_down_q4_k_batch: ComputePipelineState,
         pub moe_route_top8_batch: ComputePipelineState,
@@ -238,6 +242,7 @@ mod macos {
                 hc_down_q8_0_b32: p("kernel_evon_hc_down_q8_0_mma_b32")?,
                 hc_down_q4_k_batch: p("kernel_evon_hc_down_q4_k_batch")?,
                 hc_up_mix_q4_k_batch: p("kernel_evon_hc_up_mix_q4_k_batch")?,
+                hc_up_mix_q4_k_mma_b32: p("kernel_evon_hc_up_mix_q4_k_mma_b32")?,
                 output_hc_up_mix_q8_0_batch: p("kernel_evon_output_hc_up_mix_q8_0_batch")?,
                 mm_q4_k_f32: p("kernel_evon_mm_q4_k_f32_b4")?,
                 mm_q4_k_b1: p("kernel_evon_mm_q4_k_nr2_b1")?,
@@ -255,6 +260,7 @@ mod macos {
                 mm_q5_k_nr2_b3: p("kernel_evon_mm_q5_k_nr2_b3")?,
                 mm_q5_k_mma_b8: p("kernel_evon_mm_q5_k_mma_b8")?,
                 mm_q5_k_mma_b32: p("kernel_evon_mm_q5_k_mma_b32")?,
+                lm_head_q5_k_b1: p("kernel_evon_lm_head_q5_k_b1")?,
                 mm_bf16_f32: p("kernel_evon_mm_bf16_f32")?,
                 gdn_conv_batch: p("kernel_evon_gdn_conv_batch")?,
                 gdn_ssm_batch: p("kernel_evon_gdn_ssm_batch")?,
@@ -263,10 +269,12 @@ mod macos {
                 ffn_router_shexp_b2: p("kernel_evon_ffn_router_shexp_batch_b2")?,
                 ffn_router_shexp_b3: p("kernel_evon_ffn_router_shexp_batch_b3")?,
                 ffn_router_shexp_b8: p("kernel_evon_ffn_router_shexp_batch_b8")?,
+                ffn_router_shexp_mma_b32: p("kernel_evon_ffn_router_shexp_mma_b32")?,
                 ffn_shexp_down_q8_0_b1: p("kernel_evon_ffn_shexp_down_q8_0_batch_b1")?,
                 ffn_shexp_down_q8_0_b2: p("kernel_evon_ffn_shexp_down_q8_0_batch_b2")?,
                 ffn_shexp_down_q8_0_b3: p("kernel_evon_ffn_shexp_down_q8_0_batch_b3")?,
                 ffn_shexp_down_q8_0_b8: p("kernel_evon_ffn_shexp_down_q8_0_batch_b8")?,
+                ffn_shexp_down_q8_0_mma_b32: p("kernel_evon_ffn_shexp_down_q8_0_mma_b32")?,
                 ffn_router_shexp_q4_k_batch: p("kernel_evon_ffn_router_shexp_q4_k_batch")?,
                 ffn_shexp_down_q4_k_batch: p("kernel_evon_ffn_shexp_down_q4_k_batch")?,
                 moe_route_top8_batch: p("kernel_evon_moe_route_top8_batch")?,
@@ -453,10 +461,21 @@ mod macos {
             xn: (&BufferRef, u64),
             mixed_out: (&BufferRef, u64),
         ) {
-            let pso = if is_q8_0 {
-                &self.output_hc_up_mix_q8_0_batch
+            let (pso, gx) = if is_q8_0 {
+                (
+                    &self.output_hc_up_mix_q8_0_batch,
+                    u64::from(args.n_embd.div_ceil(4)),
+                )
+            } else if args.n_tok >= 9 {
+                (
+                    &self.hc_up_mix_q4_k_mma_b32,
+                    u64::from(args.n_embd.div_ceil(32)),
+                )
             } else {
-                &self.hc_up_mix_q4_k_batch
+                (
+                    &self.hc_up_mix_q4_k_batch,
+                    u64::from(args.n_embd.div_ceil(4)),
+                )
             };
             enc.set_compute_pipeline_state(pso);
             enc.set_bytes(
@@ -468,10 +487,7 @@ mod macos {
             enc.set_buffer(2, Some(lo.0), lo.1);
             enc.set_buffer(3, Some(xn.0), xn.1);
             enc.set_buffer(4, Some(mixed_out.0), mixed_out.1);
-            enc.dispatch_thread_groups(
-                MTLSize::new(u64::from(args.n_embd.div_ceil(4)), 1, 1),
-                MTLSize::new(128, 1, 1),
-            );
+            enc.dispatch_thread_groups(MTLSize::new(gx, 1, 1), MTLSize::new(128, 1, 1));
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -504,6 +520,25 @@ mod macos {
                 };
                 (p, u64::from(n.div_ceil(4)), gy)
             } else if is_q5k || std::ptr::eq(pso, &self.mm_q5_k_f32) {
+                if n_tok == 1 && k == 2048 && n >= 65_536 {
+                    let args = EvbMmArgs {
+                        n_tok,
+                        k,
+                        n,
+                        _pad: 0,
+                    };
+                    enc.set_compute_pipeline_state(&self.lm_head_q5_k_b1);
+                    enc.set_bytes(
+                        0,
+                        mem::size_of::<EvbMmArgs>() as u64,
+                        (&args as *const EvbMmArgs).cast(),
+                    );
+                    enc.set_buffer(1, Some(w.0), w.1);
+                    enc.set_buffer(2, Some(x.0), x.1);
+                    enc.set_buffer(3, Some(y.0), y.1);
+                    enc.dispatch_thread_groups(MTLSize::new(256, 1, 1), MTLSize::new(256, 1, 1));
+                    return;
+                }
                 match n_tok {
                     1 => (&self.mm_q5_k_b1, u64::from(n.div_ceil(4)), 1u64),
                     2 => (&self.mm_q5_k_nr2_b2, u64::from(n.div_ceil(4)), 1u64),
@@ -639,6 +674,25 @@ mod macos {
             shexp_gate_out: (&BufferRef, u64),
             shexp_mid_out: (&BufferRef, u64),
         ) {
+            if !is_q4k && args.n_tok >= 9 {
+                let gx = u64::from(args.n_expert.div_ceil(16) + args.n_ff_shexp.div_ceil(16));
+                enc.set_compute_pipeline_state(&self.ffn_router_shexp_mma_b32);
+                enc.set_bytes(
+                    0,
+                    mem::size_of::<EvbRouterShexpArgs>() as u64,
+                    (args as *const EvbRouterShexpArgs).cast(),
+                );
+                enc.set_buffer(1, Some(w_router.0), w_router.1);
+                enc.set_buffer(2, Some(w_shexp_gate.0), w_shexp_gate.1);
+                enc.set_buffer(3, Some(wg_shexp.0), wg_shexp.1);
+                enc.set_buffer(4, Some(wu_shexp.0), wu_shexp.1);
+                enc.set_buffer(5, Some(x_mixed.0), x_mixed.1);
+                enc.set_buffer(6, Some(router_logits.0), router_logits.1);
+                enc.set_buffer(7, Some(shexp_gate_out.0), shexp_gate_out.1);
+                enc.set_buffer(8, Some(shexp_mid_out.0), shexp_mid_out.1);
+                enc.dispatch_thread_groups(MTLSize::new(gx, 1, 1), MTLSize::new(128, 1, 1));
+                return;
+            }
             let (pso, gy) = if is_q4k {
                 (
                     &self.ffn_router_shexp_q4_k_batch,
@@ -684,6 +738,21 @@ mod macos {
             shexp_gate: (&BufferRef, u64),
             blk_out: (&BufferRef, u64),
         ) {
+            if !is_q4k && args.n_tok >= 9 {
+                let gx = u64::from(args.n_embd.div_ceil(32));
+                enc.set_compute_pipeline_state(&self.ffn_shexp_down_q8_0_mma_b32);
+                enc.set_bytes(
+                    0,
+                    mem::size_of::<EvbRouterShexpArgs>() as u64,
+                    (args as *const EvbRouterShexpArgs).cast(),
+                );
+                enc.set_buffer(1, Some(wd_shexp.0), wd_shexp.1);
+                enc.set_buffer(2, Some(shexp_mid.0), shexp_mid.1);
+                enc.set_buffer(3, Some(shexp_gate.0), shexp_gate.1);
+                enc.set_buffer(4, Some(blk_out.0), blk_out.1);
+                enc.dispatch_thread_groups(MTLSize::new(gx, 1, 1), MTLSize::new(128, 1, 1));
+                return;
+            }
             let (pso, gy) = if is_q4k {
                 (
                     &self.ffn_shexp_down_q4_k_batch,
@@ -824,6 +893,8 @@ mod macos {
         pub shexp_gate: Buffer,
         pub router_logits: Buffer,
         pub moe_mid: Buffer,
+        pub moe_grp: Buffer,
+        pub moe_dn_part: Buffer,
         pub exp_ids: Buffer,
         pub exp_w: Buffer,
         // QSA per-token temporaries
@@ -885,6 +956,8 @@ mod macos {
                 shexp_gate: zero_shared(device, b * 4),
                 router_logits: zero_shared(device, b * 256 * 4),
                 moe_mid: zero_shared(device, b * 8 * 512 * 4),
+                moe_grp: zero_shared(device, 1280 * 4),
+                moe_dn_part: zero_shared(device, b * 8 * 2048 * 4),
                 exp_ids: zero_shared(device, b * 16 * 4),
                 exp_w: zero_shared(device, b * 16 * 4),
                 q_full: zero_shared(device, b * 8192 * 4),
@@ -935,6 +1008,8 @@ mod macos {
                 + self.shexp_gate.length()
                 + self.router_logits.length()
                 + self.moe_mid.length()
+                + self.moe_grp.length()
+                + self.moe_dn_part.length()
                 + self.exp_ids.length()
                 + self.exp_w.length()
                 + self.q_full.length()
@@ -1026,6 +1101,8 @@ mod macos {
         pub shexp_gate: Buffer,
         pub router_logits: Buffer,
         pub moe_mid: Buffer,
+        pub moe_grp: Buffer,
+        pub moe_dn_part: Buffer,
         pub exp_ids: Buffer,
         pub exp_w: Buffer,
         pub q_full: Buffer,
@@ -1067,6 +1144,8 @@ mod macos {
                 shexp_gate: zero_shared(device, b * 4),
                 router_logits: zero_shared(device, b * 256 * 4),
                 moe_mid: zero_shared(device, b * 8 * 512 * 4),
+                moe_grp: zero_shared(device, 1280 * 4),
+                moe_dn_part: zero_shared(device, b * 8 * 2048 * 4),
                 exp_ids: zero_shared(device, b * 16 * 4),
                 exp_w: zero_shared(device, b * 16 * 4),
                 q_full: zero_shared(device, b * 8192 * 4),
@@ -1106,6 +1185,8 @@ mod macos {
                 + self.shexp_gate.length()
                 + self.router_logits.length()
                 + self.moe_mid.length()
+                + self.moe_grp.length()
+                + self.moe_dn_part.length()
                 + self.exp_ids.length()
                 + self.exp_w.length()
                 + self.q_full.length()
@@ -1941,6 +2022,7 @@ mod macos {
                     (&batch.exp_ids, 0),
                     (&batch.exp_w, 0),
                 );
+                // Overlap shexp_down with MoE routing/group-sort/gate-up
                 bt.encode_ffn_shexp_down_batch(
                     enc,
                     false,
@@ -1950,33 +2032,43 @@ mod macos {
                     (&batch.shexp_gate, 0),
                     (&batch.blk_out, 0),
                 );
-                enc.memory_barrier_with_resources(&[&batch.exp_ids, &batch.exp_w, &batch.blk_out]);
+                b1(enc, &batch.exp_ids);
 
-                // 2D-batched sparse MoE gate+up+SiLU across batch
-                moe.encode_gate_up_silu_batch(
-                    enc,
-                    &MoeGateUpArgs {
-                        k: 2048,
-                        n_ff: desc.n_ff_exp,
-                        top_k: top_k_exp,
-                        dtype: desc.moe_gate_dtype,
-                        expert_bytes: desc.moe_gate_exp_bytes,
-                    },
-                    (weights, desc.ffn_gate_exps_off),
-                    (weights, desc.ffn_up_exps_off),
-                    (&batch.mixed, 0),
-                    (&batch.exp_ids, 0),
-                    (&batch.moe_mid, 0),
-                    nt,
-                    64,
-                    256,
-                );
-                b1(enc, &batch.moe_mid);
+                if n_tok >= 4 && desc.moe_gate_dtype == 16 && desc.moe_down_dtype == 16 {
+                    moe.encode_moe_group_sort(
+                        enc,
+                        &crate::MoeGroupSortArgs {
+                            n_tok: nt,
+                            top_k: top_k_exp,
+                            n_expert,
+                            _pad: 0,
+                        },
+                        (&batch.exp_ids, 0),
+                        (&batch.moe_grp, 0),
+                    );
+                    b1(enc, &batch.moe_grp);
 
-                // 2D-batched sparse MoE down+merge across batch
-                moe.encode_down_merge_batch(
-                    enc,
-                    &MoeDownMergeArgs {
+                    moe.encode_gate_up_iq2_xxs_grouped(
+                        enc,
+                        &MoeGateUpArgs {
+                            k: 2048,
+                            n_ff: desc.n_ff_exp,
+                            top_k: top_k_exp,
+                            dtype: desc.moe_gate_dtype,
+                            expert_bytes: desc.moe_gate_exp_bytes,
+                        },
+                        (weights, desc.ffn_gate_exps_off),
+                        (weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, 0),
+                        (&batch.moe_grp, 0),
+                        (&batch.moe_mid, 0),
+                        nt,
+                        16,
+                        256,
+                    );
+                    b1(enc, &batch.moe_mid);
+
+                    let dn_args = MoeDownMergeArgs {
                         k: desc.n_ff_exp,
                         n: 2048,
                         top_k: top_k_exp,
@@ -1984,18 +2076,83 @@ mod macos {
                         has_shexp: 1,
                         _pad: 0,
                         expert_bytes: desc.moe_down_exp_bytes,
-                    },
-                    (weights, desc.ffn_down_exps_off),
-                    (&batch.moe_mid, 0),
-                    (&batch.exp_ids, 0),
-                    (&batch.exp_w, 0),
-                    (&batch.blk_out, 0),
-                    (&batch.blk_out, 0),
-                    nt,
-                    128,
-                    128,
-                );
-                b1(enc, &batch.blk_out);
+                    };
+                    moe.encode_down_iq2_xxs_grouped(
+                        enc,
+                        &dn_args,
+                        (weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, 0),
+                        (&batch.moe_grp, 0),
+                        (&batch.moe_dn_part, 0),
+                        nt,
+                        32,
+                        256,
+                    );
+                    enc.memory_barrier_with_resources(&[
+                        &batch.moe_dn_part,
+                        &batch.exp_w,
+                        &batch.blk_out,
+                    ]);
+                    moe.encode_down_reduce_add(
+                        enc,
+                        &dn_args,
+                        (&batch.moe_dn_part, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.blk_out, 0),
+                        (&batch.blk_out, 0),
+                        nt,
+                    );
+                    b1(enc, &batch.blk_out);
+                } else {
+                    // 2D-batched sparse MoE gate+up+SiLU across batch
+                    moe.encode_gate_up_silu_batch(
+                        enc,
+                        &MoeGateUpArgs {
+                            k: 2048,
+                            n_ff: desc.n_ff_exp,
+                            top_k: top_k_exp,
+                            dtype: desc.moe_gate_dtype,
+                            expert_bytes: desc.moe_gate_exp_bytes,
+                        },
+                        (weights, desc.ffn_gate_exps_off),
+                        (weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.moe_mid, 0),
+                        nt,
+                        64,
+                        256,
+                    );
+                    enc.memory_barrier_with_resources(&[
+                        &batch.moe_mid,
+                        &batch.exp_w,
+                        &batch.blk_out,
+                    ]);
+
+                    // 2D-batched sparse MoE down+merge across batch
+                    moe.encode_down_merge_batch(
+                        enc,
+                        &MoeDownMergeArgs {
+                            k: desc.n_ff_exp,
+                            n: 2048,
+                            top_k: top_k_exp,
+                            dtype: desc.moe_down_dtype,
+                            has_shexp: 1,
+                            _pad: 0,
+                            expert_bytes: desc.moe_down_exp_bytes,
+                        },
+                        (weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.blk_out, 0),
+                        (&batch.blk_out, 0),
+                        nt,
+                        128,
+                        128,
+                    );
+                    b1(enc, &batch.blk_out);
+                }
             }
 
             // Final layer FFN HC_POST + save h_out[0..n_tok] + optional output_hc_norm

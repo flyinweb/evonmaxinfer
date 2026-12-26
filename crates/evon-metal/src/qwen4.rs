@@ -2905,15 +2905,24 @@ impl Qwen4MetalState {
         enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
         bar(enc, &[scratch]);
 
-        mega.encode_mv_q5_k(
-            enc,
-            (weights, head.output_weight_off),
-            (scratch, off_mixed),
-            (&self.logits, 0),
-            2048,
-            248_320,
-            true,
-        );
+        {
+            let lm_args = crate::batch::EvbMmArgs {
+                n_tok: 1,
+                k: 2048,
+                n: 248_320,
+                _pad: 0,
+            };
+            enc.set_compute_pipeline_state(&ctx.batch().lm_head_q5_k_b1);
+            enc.set_bytes(
+                0,
+                mem::size_of::<crate::batch::EvbMmArgs>() as u64,
+                (&lm_args as *const crate::batch::EvbMmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(weights), head.output_weight_off);
+            enc.set_buffer(2, Some(scratch), off_mixed);
+            enc.set_buffer(3, Some(&self.logits), 0);
+            enc.dispatch_thread_groups(MTLSize::new(256, 1, 1), MTLSize::new(256, 1, 1));
+        }
         self.conv_flip = !self.conv_flip;
     }
 

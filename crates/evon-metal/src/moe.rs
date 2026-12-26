@@ -48,6 +48,20 @@ pub struct IqMvArgs {
     pub _pad: u32,
 }
 
+/// Argument struct matching `EvonMoeGroupSortArgs`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeGroupSortArgs {
+    /// Batch token count (`1..=32`).
+    pub n_tok: u32,
+    /// Active experts per token (`8`).
+    pub top_k: u32,
+    /// Total experts (`256`).
+    pub n_expert: u32,
+    /// Explicit padding.
+    pub _pad: u32,
+}
+
 /// Argument struct matching `EvonMoeRouteArgs`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -232,6 +246,14 @@ pub struct MoePipelines {
     pub dn_iq2_xxs: ComputePipelineState,
     /// Specialized `IQ2_XS` `down + weighted sum + EVFM merge` (`4 KiB tg_grid`).
     pub dn_iq2_xs: ComputePipelineState,
+    /// Deterministic atomic-free expert-grouping sort for batched MoE prefill.
+    pub moe_group_sort: ComputePipelineState,
+    /// Expert-grouped `IQ2_XXS` `gate + up + SiLU` (reads each active expert ONCE per 4-token tile).
+    pub gu_iq2_xxs_grouped: ComputePipelineState,
+    /// Expert-grouped `IQ2_XXS` `down` writing per-`(tok, slot)` partial rows.
+    pub dn_iq2_xxs_grouped: ComputePipelineState,
+    /// Deterministic binary-tree reducer + optional shared-expert residual add.
+    pub dn_reduce_add: ComputePipelineState,
     /// Spill-free single-layer persistent dense core + router (`STKL<=3, STKS<=3`).
     pub persistent_layer_pre_moe: ComputePipelineState,
 }
@@ -263,6 +285,10 @@ impl MoePipelines {
             down_merge: make(lib_moe, "kernel_evon_moe_down_merge")?,
             dn_iq2_xxs: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs")?,
             dn_iq2_xs: make(lib_moe, "kernel_evon_moe_dn_iq2_xs")?,
+            moe_group_sort: make(lib_moe, "kernel_evon_moe_group_sort")?,
+            gu_iq2_xxs_grouped: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_grouped")?,
+            dn_iq2_xxs_grouped: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_grouped")?,
+            dn_reduce_add: make(lib_moe, "kernel_evon_moe_dn_reduce_add")?,
             persistent_layer_pre_moe: make(lib_pmoe, "kernel_evon_persistent_layer_pre_moe")?,
         })
     }
@@ -544,6 +570,132 @@ impl MoePipelines {
                 );
             }
         }
+    }
+
+    /// Encodes deterministic atomic-free expert-grouping sort (`1 TG x 256 threads`).
+    pub fn encode_moe_group_sort(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeGroupSortArgs,
+        exp_ids: (&BufferRef, u64),
+        moe_grp: (&BufferRef, u64),
+    ) {
+        assert!(args.n_tok * args.top_k <= 256);
+        assert!(args.n_expert <= 256);
+        enc.set_compute_pipeline_state(&self.moe_group_sort);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeGroupSortArgs>() as u64,
+            (args as *const MoeGroupSortArgs).cast(),
+        );
+        enc.set_buffer(1, Some(exp_ids.0), exp_ids.1);
+        enc.set_buffer(2, Some(moe_grp.0), moe_grp.1);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+    }
+
+    /// Encodes expert-grouped `IQ2_XXS` `gate + up + SiLU` (`grid.y = min(n_tok * top_k, 256)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gate_up_iq2_xxs_grouped(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeGateUpArgs,
+        w_gate: (&BufferRef, u64),
+        w_up: (&BufferRef, u64),
+        mixed: (&BufferRef, u64),
+        moe_grp: (&BufferRef, u64),
+        moe_mid: (&BufferRef, u64),
+        n_tok: u32,
+        n_tgs_x: u64,
+        threads_per_tg: u64,
+    ) {
+        assert_eq!(args.dtype, 16);
+        assert!(
+            threads_per_tg <= self.gu_iq2_xxs_grouped.max_total_threads_per_threadgroup(),
+            "gu_iq2_xxs_grouped tpg {threads_per_tg} > maxTPG {}",
+            self.gu_iq2_xxs_grouped.max_total_threads_per_threadgroup()
+        );
+        let max_active = u64::from((n_tok * args.top_k).min(256));
+        enc.set_compute_pipeline_state(&self.gu_iq2_xxs_grouped);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeGateUpArgs>() as u64,
+            (args as *const MoeGateUpArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_gate.0), w_gate.1);
+        enc.set_buffer(2, Some(w_up.0), w_up.1);
+        enc.set_buffer(3, Some(mixed.0), mixed.1);
+        enc.set_buffer(4, Some(moe_grp.0), moe_grp.1);
+        enc.set_buffer(5, Some(moe_mid.0), moe_mid.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs_x, max_active, 1),
+            MTLSize::new(threads_per_tg, 1, 1),
+        );
+    }
+
+    /// Encodes expert-grouped `IQ2_XXS` `down` writing per-`(tok, slot)` partial vectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_down_iq2_xxs_grouped(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeDownMergeArgs,
+        w_down: (&BufferRef, u64),
+        moe_mid: (&BufferRef, u64),
+        moe_grp: (&BufferRef, u64),
+        moe_dn_part: (&BufferRef, u64),
+        n_tok: u32,
+        n_tgs_x: u64,
+        threads_per_tg: u64,
+    ) {
+        assert_eq!(args.dtype, 16);
+        assert!(
+            threads_per_tg <= self.dn_iq2_xxs_grouped.max_total_threads_per_threadgroup(),
+            "dn_iq2_xxs_grouped tpg {threads_per_tg} > maxTPG {}",
+            self.dn_iq2_xxs_grouped.max_total_threads_per_threadgroup()
+        );
+        let max_active = u64::from((n_tok * args.top_k).min(256));
+        enc.set_compute_pipeline_state(&self.dn_iq2_xxs_grouped);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeDownMergeArgs>() as u64,
+            (args as *const MoeDownMergeArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_down.0), w_down.1);
+        enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
+        enc.set_buffer(3, Some(moe_grp.0), moe_grp.1);
+        enc.set_buffer(4, Some(moe_dn_part.0), moe_dn_part.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs_x, max_active, 1),
+            MTLSize::new(threads_per_tg, 1, 1),
+        );
+    }
+
+    /// Encodes deterministic binary-tree reduction of grouped MoE down partials + optional shexp add.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_down_reduce_add(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeDownMergeArgs,
+        moe_dn_part: (&BufferRef, u64),
+        exp_w: (&BufferRef, u64),
+        shexp_in: (&BufferRef, u64),
+        blk_out: (&BufferRef, u64),
+        n_tok: u32,
+    ) {
+        assert_eq!(args.top_k, 8);
+        enc.set_compute_pipeline_state(&self.dn_reduce_add);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeDownMergeArgs>() as u64,
+            (args as *const MoeDownMergeArgs).cast(),
+        );
+        enc.set_buffer(1, Some(moe_dn_part.0), moe_dn_part.1);
+        enc.set_buffer(2, Some(exp_w.0), exp_w.1);
+        enc.set_buffer(3, Some(shexp_in.0), shexp_in.1);
+        enc.set_buffer(4, Some(blk_out.0), blk_out.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(args.n.div_ceil(256)), u64::from(n_tok), 1),
+            MTLSize::new(256, 1, 1),
+        );
     }
 
     /// Encodes one spill-free persistent dense-core + top-8 router step (or final `HC_POST`).
