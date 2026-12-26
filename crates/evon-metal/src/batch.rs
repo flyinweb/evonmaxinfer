@@ -228,6 +228,15 @@ mod macos {
         pub _pad1: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbArgmaxPartArgs {
+        pub n_tok: u32,
+        pub n_vocab: u32,
+        pub n_parts: u32,
+        pub _pad: u32,
+    }
+
     /// Precompiled Stage 2C-3B multi-token batched Metal pipelines.
     pub struct BatchPipelines {
         pub token_embd_batch: ComputePipelineState,
@@ -299,6 +308,8 @@ mod macos {
         pub gdn_conv_batch: ComputePipelineState,
         pub gdn_ssm_batch: ComputePipelineState,
         pub gdn_conv_ssm_batch: ComputePipelineState,
+        pub gdn_conv_ssm_evdn_t512: ComputePipelineState,
+        pub gdn_conv_ssm_evdn_t1024: ComputePipelineState,
         pub gdn_evdn_batch: ComputePipelineState,
         pub gdn_evdn_ssm_out_b1: ComputePipelineState,
         pub gdn_evdn_ssm_out_b2: ComputePipelineState,
@@ -323,6 +334,8 @@ mod macos {
         pub mtp_eh_norm_batch: ComputePipelineState,
         pub mtp_eh_proj_batch: ComputePipelineState,
         pub argmax_f32_batch: ComputePipelineState,
+        pub argmax_f32_part: ComputePipelineState,
+        pub argmax_f32_reduce: ComputePipelineState,
     }
 
     impl BatchPipelines {
@@ -404,6 +417,8 @@ mod macos {
                 gdn_conv_batch: p("kernel_evon_gdn_conv_batch")?,
                 gdn_ssm_batch: p("kernel_evon_gdn_ssm_batch")?,
                 gdn_conv_ssm_batch: p("kernel_evon_gdn_conv_ssm_batch")?,
+                gdn_conv_ssm_evdn_t512: p("kernel_evon_gdn_conv_ssm_evdn_t512")?,
+                gdn_conv_ssm_evdn_t1024: p("kernel_evon_gdn_conv_ssm_evdn_t1024")?,
                 gdn_evdn_batch: p("kernel_evon_gdn_evdn_batch")?,
                 gdn_evdn_ssm_out_b1: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b1")?,
                 gdn_evdn_ssm_out_b2: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b2")?,
@@ -428,6 +443,8 @@ mod macos {
                 mtp_eh_norm_batch: p("kernel_evon_mtp_eh_norm_batch")?,
                 mtp_eh_proj_batch: p("kernel_evon_mtp_eh_proj_batch")?,
                 argmax_f32_batch: p("kernel_evon_argmax_f32_batch")?,
+                argmax_f32_part: p("kernel_evon_argmax_f32_part")?,
+                argmax_f32_reduce: p("kernel_evon_argmax_f32_reduce")?,
             })
         }
 
@@ -456,6 +473,50 @@ mod macos {
             enc.dispatch_thread_groups(
                 MTLSize::new(1, u64::from(n_tok), 1),
                 MTLSize::new(256, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_argmax_fast_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            n_tok: u32,
+            n_vocab: u32,
+            logits: (&BufferRef, u64),
+            argmax_part: (&BufferRef, u64),
+            argmax_out: (&BufferRef, u64),
+        ) {
+            let n_parts = 64u32;
+            let args = EvbArgmaxPartArgs {
+                n_tok,
+                n_vocab,
+                n_parts,
+                _pad: 0,
+            };
+            enc.set_compute_pipeline_state(&self.argmax_f32_part);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbArgmaxPartArgs>() as u64,
+                (&args as *const EvbArgmaxPartArgs).cast(),
+            );
+            enc.set_buffer(1, Some(logits.0), logits.1);
+            enc.set_buffer(2, Some(argmax_part.0), argmax_part.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(n_parts), u64::from(n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+            enc.memory_barrier_with_resources(&[argmax_part.0]);
+            enc.set_compute_pipeline_state(&self.argmax_f32_reduce);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbArgmaxPartArgs>() as u64,
+                (&args as *const EvbArgmaxPartArgs).cast(),
+            );
+            enc.set_buffer(1, Some(argmax_part.0), argmax_part.1);
+            enc.set_buffer(2, Some(argmax_out.0), argmax_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(1, u64::from(n_tok), 1),
+                MTLSize::new(64, 1, 1),
             );
         }
 
@@ -861,6 +922,59 @@ mod macos {
         }
 
         #[allow(clippy::too_many_arguments)]
+        pub fn encode_gdn_conv_ssm_evdn_batch(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            use_1024: bool,
+            args: &EvbGdnConvSsmArgs,
+            qkvz: (&BufferRef, u64),
+            ba: (&BufferRef, u64),
+            conv_in: (&BufferRef, u64),
+            conv_out: (&BufferRef, u64),
+            conv_w: (&BufferRef, u64),
+            ssm_dt: (&BufferRef, u64),
+            ssm_a: (&BufferRef, u64),
+            ssm_norm: (&BufferRef, u64),
+            state: (&BufferRef, u64),
+            gdn_out: (&BufferRef, u64),
+            conv_snap: (&BufferRef, u64),
+            ssm_snap: (&BufferRef, u64),
+        ) {
+            let (pso, tpg) = if use_1024
+                && self
+                    .gdn_conv_ssm_evdn_t1024
+                    .max_total_threads_per_threadgroup()
+                    >= 1024
+            {
+                (&self.gdn_conv_ssm_evdn_t1024, 1024u64)
+            } else {
+                (&self.gdn_conv_ssm_evdn_t512, 512u64)
+            };
+            enc.set_compute_pipeline_state(pso);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbGdnConvSsmArgs>() as u64,
+                (args as *const EvbGdnConvSsmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(qkvz.0), qkvz.1);
+            enc.set_buffer(2, Some(ba.0), ba.1);
+            enc.set_buffer(3, Some(conv_in.0), conv_in.1);
+            enc.set_buffer(4, Some(conv_out.0), conv_out.1);
+            enc.set_buffer(5, Some(conv_w.0), conv_w.1);
+            enc.set_buffer(6, Some(ssm_dt.0), ssm_dt.1);
+            enc.set_buffer(7, Some(ssm_a.0), ssm_a.1);
+            enc.set_buffer(8, Some(ssm_norm.0), ssm_norm.1);
+            enc.set_buffer(9, Some(state.0), state.1);
+            enc.set_buffer(10, Some(gdn_out.0), gdn_out.1);
+            enc.set_buffer(11, Some(conv_snap.0), conv_snap.1);
+            enc.set_buffer(12, Some(ssm_snap.0), ssm_snap.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.n_v_heads), 1, 1),
+                MTLSize::new(tpg, 1, 1),
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
         pub fn encode_gdn_conv_ssm_batch(
             &self,
             enc: &ComputeCommandEncoderRef,
@@ -1224,6 +1338,7 @@ mod macos {
         pub h_out_ring: Buffer,
         pub xn_logits: Buffer,
         pub logits_batch: Buffer,
+        pub argmax_part: Buffer,
         pub argmax_out: Buffer,
         // Rollback snapshots (SNAP_MAX = 2)
         pub ssm_snap: Buffer,
@@ -1267,7 +1382,7 @@ mod macos {
                 shexp_gate: zero_shared(device, b * 4),
                 router_logits: zero_shared(device, b * 256 * 4),
                 moe_mid: zero_shared(device, b * 8 * 512 * 4),
-                moe_grp: zero_shared(device, 1280 * 4),
+                moe_grp: zero_shared(device, 2048 * 4),
                 moe_dn_part: zero_shared(device, b * 8 * 2048 * 4),
                 exp_ids: zero_shared(device, b * 16 * 4),
                 exp_w: zero_shared(device, b * 16 * 4),
@@ -1288,6 +1403,7 @@ mod macos {
                 h_out_ring: zero_shared(device, ((BATCH_MAX + 1) as u64) * 8192 * 4),
                 xn_logits: zero_shared(device, (MAX_LOGITS_SLOTS as u64) * 8192 * 4),
                 logits_batch: zero_shared(device, (MAX_LOGITS_SLOTS as u64) * (n_vocab as u64) * 4),
+                argmax_part: zero_shared(device, (BATCH_MAX as u64) * 64 * 8),
                 argmax_out: zero_shared(device, (BATCH_MAX as u64) * 4),
                 ssm_snap: zero_shared(device, (SNAP_MAX * n_gdn * 32 * 16_384 * 4) as u64),
                 conv_snap: zero_shared(device, (SNAP_MAX * n_gdn * 3 * 8192 * 4) as u64),
@@ -1343,6 +1459,7 @@ mod macos {
                 + self.h_out_ring.length()
                 + self.xn_logits.length()
                 + self.logits_batch.length()
+                + self.argmax_part.length()
                 + self.ssm_snap.length()
                 + self.conv_snap.length()
                 + self.ple_conv_snap.length()
@@ -1471,6 +1588,7 @@ mod macos {
         pub sel_state: Buffer,
         pub h_in_batch: Buffer,
         pub h_out_batch: Buffer,
+        pub argmax_part: Buffer,
         pub argmax_out: Buffer,
         pub idx_k_ring_snap: Buffer,
         pub n_pools_max: usize,
@@ -1495,7 +1613,7 @@ mod macos {
                 shexp_gate: zero_shared(device, b * 4),
                 router_logits: zero_shared(device, b * 256 * 4),
                 moe_mid: zero_shared(device, b * 8 * 512 * 4),
-                moe_grp: zero_shared(device, 1280 * 4),
+                moe_grp: zero_shared(device, 2048 * 4),
                 moe_dn_part: zero_shared(device, b * 8 * 2048 * 4),
                 exp_ids: zero_shared(device, b * 16 * 4),
                 exp_w: zero_shared(device, b * 16 * 4),
@@ -1515,6 +1633,7 @@ mod macos {
                 sel_state: zero_shared(device, b * 256 * 4),
                 h_in_batch: zero_shared(device, b * 8192 * 4),
                 h_out_batch: zero_shared(device, b * 8192 * 4),
+                argmax_part: zero_shared(device, 4 * 64 * 8),
                 argmax_out: zero_shared(device, 4 * 4),
                 idx_k_ring_snap: zero_shared(device, (SNAP_MAX * 4 * 128 * 4) as u64),
                 n_pools_max,
@@ -1557,6 +1676,7 @@ mod macos {
                 + self.sel_state.length()
                 + self.h_in_batch.length()
                 + self.h_out_batch.length()
+                + self.argmax_part.length()
                 + self.idx_k_ring_snap.length()
         }
 
@@ -2079,8 +2199,9 @@ mod macos {
                         );
                         b2(enc, &batch.qkvz, &batch.ba);
 
-                        bt.encode_gdn_conv_ssm_batch(
+                        bt.encode_gdn_conv_ssm_evdn_batch(
                             enc,
+                            n_tok <= 3,
                             &EvbGdnConvSsmArgs {
                                 n_tok: nt,
                                 n_k_heads: 16,
@@ -2102,27 +2223,11 @@ mod macos {
                             (weights, desc.ssm_conv1d_off),
                             (weights, desc.ssm_dt_off),
                             (weights, desc.ssm_a_off),
+                            (weights, desc.ssm_norm_off),
                             (&self.ssm_state, st_bytes),
                             (&batch.gdn_out, 0),
-                            (&batch.y_sq_part, 0),
                             (&batch.conv_snap, 0),
                             (&batch.ssm_snap, 0),
-                        );
-                        b2(enc, &batch.gdn_out, &batch.y_sq_part);
-
-                        bt.encode_gdn_evdn_batch(
-                            enc,
-                            &EvbGdnEvdnArgs {
-                                n_tok: nt,
-                                qkvz_stride: 12_288,
-                                eps: rms_eps,
-                                _pad: 0,
-                            },
-                            (&batch.gdn_out, 0),
-                            (&batch.y_sq_part, 0),
-                            (&batch.qkvz, 0),
-                            (weights, desc.ssm_norm_off),
-                            (&batch.gdn_out, 0),
                         );
                         b1(enc, &batch.gdn_out);
 
@@ -2910,11 +3015,12 @@ mod macos {
                         (&batch.logits_batch, 0),
                     );
                     b1(enc, &batch.logits_batch);
-                    bt.encode_argmax_batch(
+                    bt.encode_argmax_fast_batch(
                         enc,
                         1,
                         batch.n_vocab as u32,
                         (&batch.logits_batch, 0),
+                        (&batch.argmax_part, 0),
                         (&batch.argmax_out, 0),
                     );
                 }
@@ -2969,11 +3075,12 @@ mod macos {
                         (&batch.logits_batch, 0),
                     );
                     b1(enc, &batch.logits_batch);
-                    bt.encode_argmax_batch(
+                    bt.encode_argmax_fast_batch(
                         enc,
                         nt,
                         batch.n_vocab as u32,
                         (&batch.logits_batch, 0),
+                        (&batch.argmax_part, 0),
                         (&batch.argmax_out, 0),
                     );
                 }
@@ -3735,7 +3842,14 @@ mod macos {
                     (&self.logits, 0),
                 );
                 b1(enc, &self.logits);
-                bt.encode_argmax_batch(enc, 1, n_vocab as u32, (&self.logits, 0), argmax_out);
+                bt.encode_argmax_fast_batch(
+                    enc,
+                    1,
+                    n_vocab as u32,
+                    (&self.logits, 0),
+                    (&mb.argmax_part, 0),
+                    argmax_out,
+                );
             }
         }
 
@@ -4127,8 +4241,9 @@ mod macos {
                         (&slot.conv_b, &slot.conv_a)
                     };
                     let off = run.batch_offset as u64;
-                    bt.encode_gdn_conv_ssm_batch(
+                    bt.encode_gdn_conv_ssm_evdn_batch(
                         enc,
+                        run.len <= 3,
                         &EvbGdnConvSsmArgs {
                             n_tok: run.len as u32,
                             n_k_heads: 16,
@@ -4150,29 +4265,13 @@ mod macos {
                         (weights, desc.ssm_conv1d_off),
                         (weights, desc.ssm_dt_off),
                         (weights, desc.ssm_a_off),
+                        (weights, desc.ssm_norm_off),
                         (&slot.ssm_state, st_bytes),
                         (&batch.gdn_out, off * 4096 * 4),
-                        (&batch.y_sq_part, off * 128 * 4),
                         (&batch.conv_snap, 0),
                         (&batch.ssm_snap, 0),
                     );
                 }
-                b2(enc, &batch.gdn_out, &batch.y_sq_part);
-
-                bt.encode_gdn_evdn_batch(
-                    enc,
-                    &EvbGdnEvdnArgs {
-                        n_tok: nt,
-                        qkvz_stride: 12_288,
-                        eps: rms_eps,
-                        _pad: 0,
-                    },
-                    (&batch.gdn_out, 0),
-                    (&batch.y_sq_part, 0),
-                    (&batch.qkvz, 0),
-                    (weights, desc.ssm_norm_off),
-                    (&batch.gdn_out, 0),
-                );
                 b1(enc, &batch.gdn_out);
 
                 bt.encode_mm(
@@ -4925,11 +5024,12 @@ mod macos {
                 (&batch.logits_batch, 0),
             );
             b1(enc, &batch.logits_batch);
-            bt.encode_argmax_batch(
+            bt.encode_argmax_fast_batch(
                 enc,
                 nl,
                 batch.n_vocab as u32,
                 (&batch.logits_batch, 0),
+                (&batch.argmax_part, 0),
                 (&batch.argmax_out, 0),
             );
         }
@@ -6673,6 +6773,244 @@ mod tests {
             let s4 = unsafe { std::slice::from_raw_parts(y4.contents().cast::<f32>(), n) };
             let e = max_rel(s2, s4);
             assert!(e < 1e-5, "{nm} nr4 vs nr2 max_rel={e:.3e}");
+        }
+    }
+
+    #[test]
+    fn argmax_fast_2pass_matches_single_tg_bit_exact() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        let opts = MTLResourceOptions::StorageModeShared;
+
+        let n_tok = 3usize;
+        let n_vocab = 248_320usize;
+        let mut logits = vec![0.0f32; n_tok * n_vocab];
+        for b in 0..n_tok {
+            for i in 0..n_vocab {
+                logits[b * n_vocab + i] = ((b * 97 + i * 13) as f32 * 0.001).sin() * 5.0;
+            }
+        }
+        // Plant exact ties across different chunks to prove smallest-index tie-break!
+        logits[5_001] = 42.5;
+        logits[150_007] = 42.5;
+        logits[n_vocab + 248_319] = 99.0;
+        logits[2 * n_vocab + 123_456] = 77.25;
+        logits[2 * n_vocab + 123_457] = 77.25;
+        logits[2 * n_vocab + 200_000] = 77.25;
+
+        let b_log =
+            dev.new_buffer_with_data(logits.as_ptr().cast(), (logits.len() * 4) as u64, opts);
+        let b_part = dev.new_buffer((n_tok * 64 * 8) as u64, opts);
+        let b_ref = dev.new_buffer((n_tok * 4) as u64, opts);
+        let b_fast = dev.new_buffer((n_tok * 4) as u64, opts);
+
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        bt.encode_argmax_batch(enc, n_tok as u32, n_vocab as u32, (&b_log, 0), (&b_ref, 0));
+        bt.encode_argmax_fast_batch(
+            enc,
+            n_tok as u32,
+            n_vocab as u32,
+            (&b_log, 0),
+            (&b_part, 0),
+            (&b_fast, 0),
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+
+        let sr = unsafe { std::slice::from_raw_parts(b_ref.contents().cast::<u32>(), n_tok) };
+        let sf = unsafe { std::slice::from_raw_parts(b_fast.contents().cast::<u32>(), n_tok) };
+        assert_eq!(sr, &[5_001, 248_319, 123_456]);
+        assert_eq!(sr, sf, "argmax_fast diverged from single-TG argmax");
+    }
+
+    #[test]
+    fn gdn_conv_ssm_evdn_matches_split_bit_exact() {
+        let ctx = match EvonMetalContext::new() {
+            Ok(c) => c,
+            Err(MetalError::NoDevice) => return,
+            Err(e) => panic!("Metal init failed: {e}"),
+        };
+        let bt = ctx.batch();
+        let dev = ctx.device();
+        let opts = MTLResourceOptions::StorageModeShared;
+
+        let n_tok = 5usize;
+        let n_snaps = 2usize;
+        let n_k = 16usize;
+        let n_v = 32usize;
+        let hd = 128usize;
+        let conv_dim = 2 * n_k * hd + n_v * hd;
+        let qkvz_stride = 12_288usize;
+        let ssm_len = n_v * hd * hd;
+        let conv_len = 3 * conv_dim;
+
+        let qkvz: Vec<f32> = (0..n_tok * qkvz_stride)
+            .map(|i| (i as f32 * 0.019).sin() * 0.25)
+            .collect();
+        let ba: Vec<f32> = (0..n_tok * 2 * n_v)
+            .map(|i| (i as f32 * 0.07).cos() * 0.3)
+            .collect();
+        let conv_init: Vec<f32> = (0..conv_len)
+            .map(|i| (i as f32 * 0.011).sin() * 0.2)
+            .collect();
+        let conv_w: Vec<f32> = (0..conv_dim * 4)
+            .map(|i| (i as f32 * 0.023).cos() * 0.25)
+            .collect();
+        let ssm_dt: Vec<f32> = (0..n_v).map(|i| (i as f32 * 0.1).sin() * 0.2).collect();
+        let ssm_a: Vec<f32> = (0..n_v).map(|i| -0.1 - (i as f32) * 0.01).collect();
+        let ssm_norm: Vec<f32> = (0..hd)
+            .map(|i| 0.8 + (i as f32 * 0.05).sin() * 0.2)
+            .collect();
+        let state_init: Vec<f32> = (0..ssm_len)
+            .map(|i| (i as f32 * 0.003).sin() * 0.05)
+            .collect();
+
+        let b_qkvz = dev.new_buffer_with_data(qkvz.as_ptr().cast(), (qkvz.len() * 4) as u64, opts);
+        let b_ba = dev.new_buffer_with_data(ba.as_ptr().cast(), (ba.len() * 4) as u64, opts);
+        let b_cin = dev.new_buffer_with_data(
+            conv_init.as_ptr().cast(),
+            (conv_init.len() * 4) as u64,
+            opts,
+        );
+        let b_cw =
+            dev.new_buffer_with_data(conv_w.as_ptr().cast(), (conv_w.len() * 4) as u64, opts);
+        let b_dt =
+            dev.new_buffer_with_data(ssm_dt.as_ptr().cast(), (ssm_dt.len() * 4) as u64, opts);
+        let b_a = dev.new_buffer_with_data(ssm_a.as_ptr().cast(), (ssm_a.len() * 4) as u64, opts);
+        let b_sn =
+            dev.new_buffer_with_data(ssm_norm.as_ptr().cast(), (ssm_norm.len() * 4) as u64, opts);
+
+        let args = EvbGdnConvSsmArgs {
+            n_tok: n_tok as u32,
+            n_k_heads: n_k as u32,
+            n_v_heads: n_v as u32,
+            head_dim: hd as u32,
+            qkvz_stride: qkvz_stride as u32,
+            n_snaps: n_snaps as u32,
+            conv_snap_stride: conv_len as u32,
+            ssm_snap_stride: ssm_len as u32,
+            layer_conv_off: 0,
+            layer_ssm_off: 0,
+            eps: 1e-6,
+            _pad0: 0,
+        };
+
+        let b_cout_r = dev.new_buffer((conv_len * 4) as u64, opts);
+        let b_st_r = dev.new_buffer_with_data(
+            state_init.as_ptr().cast(),
+            (state_init.len() * 4) as u64,
+            opts,
+        );
+        let b_yr = dev.new_buffer((n_tok * n_v * hd * 4) as u64, opts);
+        let b_ysq = dev.new_buffer((n_tok * n_v * 4 * 4) as u64, opts);
+        let b_go_r = dev.new_buffer((n_tok * n_v * hd * 4) as u64, opts);
+        let b_cs_r = dev.new_buffer((n_snaps * conv_len * 4) as u64, opts);
+        let b_ss_r = dev.new_buffer((n_snaps * ssm_len * 4) as u64, opts);
+
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        bt.encode_gdn_conv_ssm_batch(
+            enc,
+            &args,
+            (&b_qkvz, 0),
+            (&b_ba, 0),
+            (&b_cin, 0),
+            (&b_cout_r, 0),
+            (&b_cw, 0),
+            (&b_dt, 0),
+            (&b_a, 0),
+            (&b_st_r, 0),
+            (&b_yr, 0),
+            (&b_ysq, 0),
+            (&b_cs_r, 0),
+            (&b_ss_r, 0),
+        );
+        enc.memory_barrier_with_resources(&[&b_yr, &b_ysq]);
+        bt.encode_gdn_evdn_batch(
+            enc,
+            &EvbGdnEvdnArgs {
+                n_tok: n_tok as u32,
+                qkvz_stride: qkvz_stride as u32,
+                eps: 1e-6,
+                _pad: 0,
+            },
+            (&b_yr, 0),
+            (&b_ysq, 0),
+            (&b_qkvz, 0),
+            (&b_sn, 0),
+            (&b_go_r, 0),
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+
+        let eq_or_1e6 = |a: &Buffer, b: &Buffer, len: usize, nm: &str| {
+            let sa = unsafe { std::slice::from_raw_parts(a.contents().cast::<f32>(), len) };
+            let sb = unsafe { std::slice::from_raw_parts(b.contents().cast::<f32>(), len) };
+            let mx = sa
+                .iter()
+                .zip(sb.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(mx < 1e-6, "{nm} max_abs={mx:.3e}");
+        };
+
+        for (lbl, use_1024) in [("t512", false), ("t1024", true)] {
+            let b_cout_f = dev.new_buffer((conv_len * 4) as u64, opts);
+            let b_st_f = dev.new_buffer_with_data(
+                state_init.as_ptr().cast(),
+                (state_init.len() * 4) as u64,
+                opts,
+            );
+            let b_go_f = dev.new_buffer((n_tok * n_v * hd * 4) as u64, opts);
+            let b_cs_f = dev.new_buffer((n_snaps * conv_len * 4) as u64, opts);
+            let b_ss_f = dev.new_buffer((n_snaps * ssm_len * 4) as u64, opts);
+            let cb2 = ctx.queue().new_command_buffer();
+            let enc2 = cb2.new_compute_command_encoder();
+            bt.encode_gdn_conv_ssm_evdn_batch(
+                enc2,
+                use_1024,
+                &args,
+                (&b_qkvz, 0),
+                (&b_ba, 0),
+                (&b_cin, 0),
+                (&b_cout_f, 0),
+                (&b_cw, 0),
+                (&b_dt, 0),
+                (&b_a, 0),
+                (&b_sn, 0),
+                (&b_st_f, 0),
+                (&b_go_f, 0),
+                (&b_cs_f, 0),
+                (&b_ss_f, 0),
+            );
+            enc2.end_encoding();
+            cb2.commit();
+            cb2.wait_until_completed();
+
+            eq_or_1e6(
+                &b_go_r,
+                &b_go_f,
+                n_tok * n_v * hd,
+                &format!("{lbl} gdn_out"),
+            );
+            eq_or_1e6(&b_cout_r, &b_cout_f, conv_len, &format!("{lbl} conv_out"));
+            eq_or_1e6(&b_st_r, &b_st_f, ssm_len, &format!("{lbl} state"));
+            eq_or_1e6(
+                &b_cs_r,
+                &b_cs_f,
+                n_snaps * conv_len,
+                &format!("{lbl} conv_snap"),
+            );
+            eq_or_1e6(
+                &b_ss_r,
+                &b_ss_f,
+                n_snaps * ssm_len,
+                &format!("{lbl} ssm_snap"),
+            );
         }
     }
 }

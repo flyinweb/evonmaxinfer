@@ -606,8 +606,9 @@ fn main() {
             for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
                 let cv_bytes = u64::from(desc.gdn_slot * 3 * 8192) * 4;
                 let st_bytes = u64::from(desc.gdn_slot * 32 * 16_384) * 4;
-                bt.encode_gdn_conv_ssm_batch(
+                bt.encode_gdn_conv_ssm_evdn_batch(
                     enc,
+                    nt <= 3,
                     &EvbGdnConvSsmArgs {
                         n_tok: nt,
                         n_k_heads: 16,
@@ -629,25 +630,11 @@ fn main() {
                     (&weights, desc.ssm_conv1d_off),
                     (&weights, desc.ssm_dt_off),
                     (&weights, desc.ssm_a_off),
+                    (&weights, desc.ssm_norm_off),
                     (&state.ssm_state, st_bytes),
                     (&batch.gdn_out, 0),
-                    (&batch.y_sq_part, 0),
                     (&batch.conv_snap, 0),
                     (&batch.ssm_snap, 0),
-                );
-                bt.encode_gdn_evdn_batch(
-                    enc,
-                    &EvbGdnEvdnArgs {
-                        n_tok: nt,
-                        qkvz_stride: 12_288,
-                        eps: rms_eps,
-                        _pad: 0,
-                    },
-                    (&batch.gdn_out, 0),
-                    (&batch.y_sq_part, 0),
-                    (&batch.qkvz, 0),
-                    (&weights, desc.ssm_norm_off),
-                    (&batch.gdn_out, 0),
                 );
             }
         });
@@ -1133,11 +1120,12 @@ fn main() {
                     (&batch.mixed, 0),
                     (&batch.logits_batch, 0),
                 );
-                bt.encode_argmax_batch(
+                bt.encode_argmax_fast_batch(
                     enc,
                     h_nt,
                     meta.n_vocab as u32,
                     (&batch.logits_batch, 0),
+                    (&batch.argmax_part, 0),
                     (&batch.argmax_out, 0),
                 );
             })
@@ -1884,6 +1872,538 @@ fn main() {
             }),
         );
         if let Ok(p) = std::env::var("EVON_AB_4J_OUT") {
+            let pp = PathBuf::from(p);
+            if let Some(par) = pp.parent() {
+                std::fs::create_dir_all(par).ok();
+            }
+            std::fs::write(&pp, serde_json::to_string_pretty(&ab_json).unwrap()).ok();
+            println!("Wrote {}", pp.display());
+        }
+        return;
+    }
+    if std::env::var("EVON_AB_4K").as_deref() == Ok("1") {
+        let bw = |bytes: u64, ms: f64| -> f64 { (bytes as f64) / (ms * 1e6) };
+        let mut ab_json = serde_json::Map::new();
+        let nv = meta.n_vocab as u32;
+
+        println!("\n=== Stage 2C-4K A/B 1: Parallel 2-Pass Argmax vs Single-TG ===");
+        let mut ab1 = serde_json::Map::new();
+        for &nt in &[1u32, 2u32, 3u32, 8u32, 32u32] {
+            let old_ms = bench_cb(&ctx, 15, |enc| {
+                bt.encode_argmax_batch(
+                    enc,
+                    nt,
+                    nv,
+                    (&batch.logits_batch, 0),
+                    (&batch.argmax_out, 0),
+                );
+            });
+            let new_ms = bench_cb(&ctx, 15, |enc| {
+                bt.encode_argmax_fast_batch(
+                    enc,
+                    nt,
+                    nv,
+                    (&batch.logits_batch, 0),
+                    (&batch.argmax_part, 0),
+                    (&batch.argmax_out, 0),
+                );
+            });
+            println!(
+                "  argmax B={nt:2}: single={old_ms:.4}ms | fast2p={new_ms:.4}ms (speedup={:.2}x)",
+                old_ms / new_ms
+            );
+            ab1.insert(
+                format!("b{nt}"),
+                json!({"single_ms": old_ms, "fast_ms": new_ms}),
+            );
+        }
+        ab_json.insert("ab1_argmax".into(), json!(ab1));
+
+        println!("\n=== Stage 2C-4K A/B 2: Fused gdn_conv_ssm_evdn (t512/t1024) vs split ===");
+        let mut ab2 = serde_json::Map::new();
+        let ssm_lb = (32 * 16_384 * 4) as u64;
+        let conv_lb = (3 * 8192 * 4) as u64;
+        for &nt in &[1u32, 2u32, 3u32, 8u32, 32u32] {
+            let split_ms = bench_cb(&ctx, 10, |enc| {
+                for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+                    let gs = desc.gdn_slot as u64;
+                    bt.encode_gdn_conv_ssm_batch(
+                        enc,
+                        &EvbGdnConvSsmArgs {
+                            n_tok: nt,
+                            n_k_heads: 16,
+                            n_v_heads: 32,
+                            head_dim: 128,
+                            qkvz_stride: 12_288,
+                            n_snaps: 0,
+                            conv_snap_stride: 0,
+                            ssm_snap_stride: 0,
+                            layer_conv_off: 0,
+                            layer_ssm_off: 0,
+                            eps: rms_eps,
+                            _pad0: 0,
+                        },
+                        (&batch.qkvz, 0),
+                        (&batch.ba, 0),
+                        (&state.conv_a, gs * conv_lb),
+                        (&state.conv_b, gs * conv_lb),
+                        (&weights, desc.ssm_conv1d_off),
+                        (&weights, desc.ssm_dt_off),
+                        (&weights, desc.ssm_a_off),
+                        (&state.ssm_state, gs * ssm_lb),
+                        (&batch.gdn_out, 0),
+                        (&batch.y_sq_part, 0),
+                        (&batch.conv_snap, 0),
+                        (&batch.ssm_snap, 0),
+                    );
+                    enc.memory_barrier_with_resources(&[&batch.gdn_out, &batch.y_sq_part]);
+                    bt.encode_gdn_evdn_batch(
+                        enc,
+                        &EvbGdnEvdnArgs {
+                            n_tok: nt,
+                            qkvz_stride: 12_288,
+                            eps: rms_eps,
+                            _pad: 0,
+                        },
+                        (&batch.gdn_out, 0),
+                        (&batch.y_sq_part, 0),
+                        (&batch.qkvz, 0),
+                        (&weights, desc.ssm_norm_off),
+                        (&batch.gdn_out, 0),
+                    );
+                    enc.memory_barrier_with_resources(&[&batch.gdn_out]);
+                }
+            });
+            let t512_ms = bench_cb(&ctx, 10, |enc| {
+                for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+                    let gs = desc.gdn_slot as u64;
+                    bt.encode_gdn_conv_ssm_evdn_batch(
+                        enc,
+                        false,
+                        &EvbGdnConvSsmArgs {
+                            n_tok: nt,
+                            n_k_heads: 16,
+                            n_v_heads: 32,
+                            head_dim: 128,
+                            qkvz_stride: 12_288,
+                            n_snaps: 0,
+                            conv_snap_stride: 0,
+                            ssm_snap_stride: 0,
+                            layer_conv_off: 0,
+                            layer_ssm_off: 0,
+                            eps: rms_eps,
+                            _pad0: 0,
+                        },
+                        (&batch.qkvz, 0),
+                        (&batch.ba, 0),
+                        (&state.conv_a, gs * conv_lb),
+                        (&state.conv_b, gs * conv_lb),
+                        (&weights, desc.ssm_conv1d_off),
+                        (&weights, desc.ssm_dt_off),
+                        (&weights, desc.ssm_a_off),
+                        (&weights, desc.ssm_norm_off),
+                        (&state.ssm_state, gs * ssm_lb),
+                        (&batch.gdn_out, 0),
+                        (&batch.conv_snap, 0),
+                        (&batch.ssm_snap, 0),
+                    );
+                    enc.memory_barrier_with_resources(&[&batch.gdn_out]);
+                }
+            });
+            let t1024_ms = bench_cb(&ctx, 10, |enc| {
+                for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+                    let gs = desc.gdn_slot as u64;
+                    bt.encode_gdn_conv_ssm_evdn_batch(
+                        enc,
+                        true,
+                        &EvbGdnConvSsmArgs {
+                            n_tok: nt,
+                            n_k_heads: 16,
+                            n_v_heads: 32,
+                            head_dim: 128,
+                            qkvz_stride: 12_288,
+                            n_snaps: 0,
+                            conv_snap_stride: 0,
+                            ssm_snap_stride: 0,
+                            layer_conv_off: 0,
+                            layer_ssm_off: 0,
+                            eps: rms_eps,
+                            _pad0: 0,
+                        },
+                        (&batch.qkvz, 0),
+                        (&batch.ba, 0),
+                        (&state.conv_a, gs * conv_lb),
+                        (&state.conv_b, gs * conv_lb),
+                        (&weights, desc.ssm_conv1d_off),
+                        (&weights, desc.ssm_dt_off),
+                        (&weights, desc.ssm_a_off),
+                        (&weights, desc.ssm_norm_off),
+                        (&state.ssm_state, gs * ssm_lb),
+                        (&batch.gdn_out, 0),
+                        (&batch.conv_snap, 0),
+                        (&batch.ssm_snap, 0),
+                    );
+                    enc.memory_barrier_with_resources(&[&batch.gdn_out]);
+                }
+            });
+            println!("  gdn_30L B={nt:2}: split={split_ms:.3}ms | t512={t512_ms:.3}ms | t1024={t1024_ms:.3}ms");
+            ab2.insert(
+                format!("b{nt}"),
+                json!({"split_ms": split_ms, "t512_ms": t512_ms, "t1024_ms": t1024_ms}),
+            );
+        }
+        ab_json.insert("ab2_gdn_evdn".into(), json!(ab2));
+
+        println!(
+            "\n=== Stage 2C-4K A/B 3: MoE GU C1 (direct/routed grid) vs C2 (grp3 flat-tile) ==="
+        );
+        let mut ab3 = serde_json::Map::new();
+        let copy_routing = |ids: &[u32], logits: &[f32]| unsafe {
+            let ep = batch.exp_ids.contents().cast::<u32>();
+            let lp = batch.router_logits.contents().cast::<f32>();
+            std::ptr::copy_nonoverlapping(ids.as_ptr(), ep, ids.len());
+            std::ptr::copy_nonoverlapping(logits.as_ptr(), lp, logits.len());
+        };
+        let mut synth_ids_32 = vec![0u32; 32 * 16];
+        let mut synth_logits_32 = vec![-10.0f32; 32 * (n_expert as usize)];
+        for b in 0..32usize {
+            for e in 0..8usize {
+                let eid = ((b * 7 + e * 31 + (b / 2)) % 256) as u32;
+                synth_ids_32[b * 16 + e] = eid;
+                synth_logits_32[b * (n_expert as usize) + eid as usize] = 5.0 - (e as f32) * 0.1;
+            }
+        }
+        let cases: Vec<(&str, u32, &[u32], &[f32])> = vec![
+            (
+                "b32_real",
+                32,
+                real_exp_ids_b32.as_deref().unwrap_or(&synth_ids_32),
+                real_logits_b32.as_deref().unwrap_or(&synth_logits_32),
+            ),
+            ("b32_synth", 32, &synth_ids_32, &synth_logits_32),
+            (
+                "b8_real",
+                8,
+                real_exp_ids_b8
+                    .as_deref()
+                    .unwrap_or(&synth_ids_32[..8 * 16]),
+                real_logits_b8
+                    .as_deref()
+                    .unwrap_or(&synth_logits_32[..8 * (n_expert as usize)]),
+            ),
+        ];
+        for (cname, nt, ids, logits) in cases {
+            copy_routing(ids, logits);
+            let cb0 = ctx.queue().new_command_buffer();
+            let enc0 = cb0.new_compute_command_encoder();
+            moe.encode_route_and_tile_sort_batch(
+                enc0,
+                &evon_metal::MoeRouteGroupArgs {
+                    n_tok: nt,
+                    top_k: top_k_exp,
+                    n_expert,
+                    _pad: 0,
+                },
+                (&batch.router_logits, 0),
+                (&batch.exp_ids, 0),
+                (&batch.exp_w, 0),
+                (&batch.moe_grp, 0),
+            );
+            enc0.end_encoding();
+            cb0.commit();
+            cb0.wait_until_completed();
+            let (n_act, n_tiles) = unsafe {
+                let mg = std::slice::from_raw_parts(batch.moe_grp.contents().cast::<u32>(), 2048);
+                (mg[768], mg[769])
+            };
+            let rt_sep = bench_cb(&ctx, 10, |enc| {
+                for _ in 0..40 {
+                    bt.encode_moe_route_top8_batch(
+                        enc,
+                        &EvbRouteTop8Args {
+                            n_tok: nt,
+                            n_expert,
+                            top_k: top_k_exp,
+                            _pad: 0,
+                        },
+                        (&batch.router_logits, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                    );
+                    enc.memory_barrier_with_resources(&[&batch.exp_ids]);
+                }
+            });
+            let rt_til = bench_cb(&ctx, 10, |enc| {
+                for _ in 0..40 {
+                    moe.encode_route_and_tile_sort_batch(
+                        enc,
+                        &evon_metal::MoeRouteGroupArgs {
+                            n_tok: nt,
+                            top_k: top_k_exp,
+                            n_expert,
+                            _pad: 0,
+                        },
+                        (&batch.router_logits, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.moe_grp, 0),
+                    );
+                    enc.memory_barrier_with_resources(&[&batch.moe_grp]);
+                }
+            });
+            let full_bytes: u64 = layer_descs
+                .iter()
+                .map(|d| d.moe_gate_exp_bytes * 2 * u64::from(nt * top_k_exp))
+                .sum();
+            let uniq_bytes: u64 = layer_descs
+                .iter()
+                .map(|d| d.moe_gate_exp_bytes * 2 * u64::from(n_act))
+                .sum();
+
+            let mut best_dir = (f64::INFINITY, String::new());
+            let mut best_rtd = (f64::INFINITY, String::new());
+            for nr0 in [4u32, 8u32] {
+                for &ng in &[4u64, 8u64, 16u64, 32u64, 64u64, 128u64] {
+                    for &tpg in &[128u64, 256u64] {
+                        let dms = bench_cb(&ctx, 5, |enc| {
+                            for desc in &layer_descs {
+                                moe.encode_gate_up_silu_nr_batch(
+                                    enc,
+                                    nr0,
+                                    false,
+                                    &MoeGateUpArgs {
+                                        k: 2048,
+                                        n_ff: desc.n_ff_exp,
+                                        top_k: top_k_exp,
+                                        dtype: desc.moe_gate_dtype,
+                                        expert_bytes: desc.moe_gate_exp_bytes,
+                                    },
+                                    (&weights, desc.ffn_gate_exps_off),
+                                    (&weights, desc.ffn_up_exps_off),
+                                    (&batch.mixed, 0),
+                                    (&batch.exp_ids, 0),
+                                    (&batch.moe_mid, 0),
+                                    nt,
+                                    ng,
+                                    tpg,
+                                );
+                            }
+                        }) + rt_sep;
+                        if dms < best_dir.0 {
+                            best_dir = (dms, format!("direct_nr{nr0} {ng}x{tpg}"));
+                        }
+                        let rms = bench_cb(&ctx, 5, |enc| {
+                            for desc in &layer_descs {
+                                moe.encode_gate_up_silu_routed_nr_batch(
+                                    enc,
+                                    nr0,
+                                    false,
+                                    &MoeGateUpRoutedArgs {
+                                        k: 2048,
+                                        n_ff: desc.n_ff_exp,
+                                        top_k: top_k_exp,
+                                        dtype: desc.moe_gate_dtype,
+                                        n_expert,
+                                        _pad0: 0,
+                                        expert_bytes: desc.moe_gate_exp_bytes,
+                                    },
+                                    (&weights, desc.ffn_gate_exps_off),
+                                    (&weights, desc.ffn_up_exps_off),
+                                    (&batch.mixed, 0),
+                                    (&batch.router_logits, 0),
+                                    (&batch.exp_ids, 0),
+                                    (&batch.exp_w, 0),
+                                    (&batch.moe_mid, 0),
+                                    nt,
+                                    ng,
+                                    tpg,
+                                );
+                            }
+                        });
+                        if rms < best_rtd.0 {
+                            best_rtd = (rms, format!("routed_nr{nr0} {ng}x{tpg}"));
+                        }
+                    }
+                }
+            }
+            let mut best_g3 = (f64::INFINITY, String::new());
+            for nr0 in [4u32, 8u32] {
+                for &ng in &[38u64, 76u64, 114u64, 152u64, 228u64] {
+                    for &tpg in &[128u64, 256u64] {
+                        let gms = bench_cb(&ctx, 5, |enc| {
+                            for desc in &layer_descs {
+                                moe.encode_gate_up_silu_grp3_batch(
+                                    enc,
+                                    nr0,
+                                    &MoeGateUpArgs {
+                                        k: 2048,
+                                        n_ff: desc.n_ff_exp,
+                                        top_k: top_k_exp,
+                                        dtype: desc.moe_gate_dtype,
+                                        expert_bytes: desc.moe_gate_exp_bytes,
+                                    },
+                                    (&weights, desc.ffn_gate_exps_off),
+                                    (&weights, desc.ffn_up_exps_off),
+                                    (&batch.mixed, 0),
+                                    (&batch.moe_grp, 0),
+                                    (&batch.moe_mid, 0),
+                                    ng,
+                                    tpg,
+                                );
+                            }
+                        }) + rt_til;
+                        if gms < best_g3.0 {
+                            best_g3 = (gms, format!("grp3_nr{nr0} {ng}x{tpg}"));
+                        }
+                    }
+                }
+            }
+            println!(
+                "  [{cname}] n_act={n_act} n_tiles={n_tiles} | rt_sep={rt_sep:.3} rt_til={rt_til:.3}"
+            );
+            println!(
+                "    BEST C1 direct: {} = {:.3}ms (equiv {:.1} GB/s)",
+                best_dir.1,
+                best_dir.0,
+                bw(full_bytes, best_dir.0)
+            );
+            println!(
+                "    BEST C1 routed: {} = {:.3}ms (equiv {:.1} GB/s)",
+                best_rtd.1,
+                best_rtd.0,
+                bw(full_bytes, best_rtd.0)
+            );
+            println!(
+                "    BEST C2 grp3  : {} = {:.3}ms (uniq {:.1} / equiv {:.1} GB/s)",
+                best_g3.1,
+                best_g3.0,
+                bw(uniq_bytes, best_g3.0),
+                bw(full_bytes, best_g3.0)
+            );
+            // Per-dtype breakdown on b32_real (direct 128x128 vs routed 16x128 vs grp3 152x128)
+            let mut dt_obj = serde_json::Map::new();
+            if cname == "b32_real" {
+                for &(dt_id, dname) in &[(16u32, "IQ2_XXS"), (19u32, "IQ1_S"), (29u32, "IQ1_M")] {
+                    let cnt_l = layer_descs
+                        .iter()
+                        .filter(|d| d.moe_gate_dtype == dt_id)
+                        .count();
+                    if cnt_l == 0 {
+                        continue;
+                    }
+                    let d_ms = bench_cb(&ctx, 6, |enc| {
+                        for desc in layer_descs.iter().filter(|d| d.moe_gate_dtype == dt_id) {
+                            moe.encode_gate_up_silu_nr_batch(
+                                enc,
+                                4,
+                                false,
+                                &MoeGateUpArgs {
+                                    k: 2048,
+                                    n_ff: desc.n_ff_exp,
+                                    top_k: top_k_exp,
+                                    dtype: dt_id,
+                                    expert_bytes: desc.moe_gate_exp_bytes,
+                                },
+                                (&weights, desc.ffn_gate_exps_off),
+                                (&weights, desc.ffn_up_exps_off),
+                                (&batch.mixed, 0),
+                                (&batch.exp_ids, 0),
+                                (&batch.moe_mid, 0),
+                                nt,
+                                128,
+                                128,
+                            );
+                        }
+                    });
+                    let r_ms = bench_cb(&ctx, 6, |enc| {
+                        for desc in layer_descs.iter().filter(|d| d.moe_gate_dtype == dt_id) {
+                            moe.encode_gate_up_silu_routed_nr_batch(
+                                enc,
+                                4,
+                                false,
+                                &MoeGateUpRoutedArgs {
+                                    k: 2048,
+                                    n_ff: desc.n_ff_exp,
+                                    top_k: top_k_exp,
+                                    dtype: dt_id,
+                                    n_expert,
+                                    _pad0: 0,
+                                    expert_bytes: desc.moe_gate_exp_bytes,
+                                },
+                                (&weights, desc.ffn_gate_exps_off),
+                                (&weights, desc.ffn_up_exps_off),
+                                (&batch.mixed, 0),
+                                (&batch.router_logits, 0),
+                                (&batch.exp_ids, 0),
+                                (&batch.exp_w, 0),
+                                (&batch.moe_mid, 0),
+                                nt,
+                                16,
+                                128,
+                            );
+                        }
+                    });
+                    let g4_ms = bench_cb(&ctx, 6, |enc| {
+                        for desc in layer_descs.iter().filter(|d| d.moe_gate_dtype == dt_id) {
+                            moe.encode_gate_up_silu_grp3_batch(
+                                enc,
+                                4,
+                                &MoeGateUpArgs {
+                                    k: 2048,
+                                    n_ff: desc.n_ff_exp,
+                                    top_k: top_k_exp,
+                                    dtype: dt_id,
+                                    expert_bytes: desc.moe_gate_exp_bytes,
+                                },
+                                (&weights, desc.ffn_gate_exps_off),
+                                (&weights, desc.ffn_up_exps_off),
+                                (&batch.mixed, 0),
+                                (&batch.moe_grp, 0),
+                                (&batch.moe_mid, 0),
+                                152,
+                                128,
+                            );
+                        }
+                    });
+                    let g8_ms = bench_cb(&ctx, 6, |enc| {
+                        for desc in layer_descs.iter().filter(|d| d.moe_gate_dtype == dt_id) {
+                            moe.encode_gate_up_silu_grp3_batch(
+                                enc,
+                                8,
+                                &MoeGateUpArgs {
+                                    k: 2048,
+                                    n_ff: desc.n_ff_exp,
+                                    top_k: top_k_exp,
+                                    dtype: dt_id,
+                                    expert_bytes: desc.moe_gate_exp_bytes,
+                                },
+                                (&weights, desc.ffn_gate_exps_off),
+                                (&weights, desc.ffn_up_exps_off),
+                                (&batch.mixed, 0),
+                                (&batch.moe_grp, 0),
+                                (&batch.moe_mid, 0),
+                                152,
+                                128,
+                            );
+                        }
+                    });
+                    println!("    [{dname} {cnt_l:2}L] dir4_128={d_ms:.3}ms | rtd4_16={r_ms:.3}ms | grp3_nr4={g4_ms:.3}ms | grp3_nr8={g8_ms:.3}ms");
+                    dt_obj.insert(dname.into(), json!({"layers": cnt_l, "dir4": d_ms, "rtd4_16": r_ms, "grp3_nr4": g4_ms, "grp3_nr8": g8_ms}));
+                }
+            }
+            ab3.insert(
+                cname.into(),
+                json!({
+                    "n_active": n_act, "n_tiles": n_tiles, "rt_sep": rt_sep, "rt_til": rt_til,
+                    "best_dir": {"cfg": best_dir.1, "ms": best_dir.0},
+                    "best_rtd": {"cfg": best_rtd.1, "ms": best_rtd.0},
+                    "best_grp3": {"cfg": best_g3.1, "ms": best_g3.0},
+                    "per_dtype": dt_obj,
+                }),
+            );
+        }
+        ab_json.insert("ab3_moe".into(), json!(ab3));
+        if let Ok(p) = std::env::var("EVON_AB_4K_OUT") {
             let pp = PathBuf::from(p);
             if let Some(par) = pp.parent() {
                 std::fs::create_dir_all(par).ok();
