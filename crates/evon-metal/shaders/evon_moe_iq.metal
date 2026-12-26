@@ -1958,6 +1958,44 @@ inline void eviq_down_merge_h4_impl(
         for (uint i = 0u; i < 8u; ++i) y4[i] = y4p[i];
     }
 
+    // Stage 2C-4F: single-barrier 16-row/TG parallel-reduce for tpg == 128 (groups_per_tg == 1)!
+    if (groups_per_tg == 1u) {
+        const uint rows_per_tg = 16u;
+        const uint total_rows_step = n_tgs.x * rows_per_tg;
+        for (uint row_tg_base = tg_id.x * rows_per_tg; row_tg_base < n; row_tg_base += total_rows_step) {
+            if (sg_active) {
+                #pragma unroll
+                for (uint r = 0u; r < 16u; ++r) {
+                    const uint row = row_tg_base + r;
+                    if (row < n) {
+                        const float val = (DTYPE == EVON_DTYPE_IQ2_XXS)
+                            ? eviq_iq2_xxs_sub32_h4(w_exp + ulong(row) * row_bytes + boff, sub, y4, tg_grid_h, tg_sgn_h)
+                            : eviq_iq2_xs_sub32_h4(w_exp + ulong(row) * row_bytes + boff, sub, y4, tg_grid_h, tg_sgn_h);
+                        const float tot = eviq_half_sum(val);
+                        if (hlane == 0u) tg_part[r * 8u + slot] = tot * ew;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < 16u) {
+                const uint row = row_tg_base + tid;
+                if (row < n) {
+                    const uint base = tid * 8u;
+                    float s = (tg_part[base + 0u] + tg_part[base + 1u])
+                            + (tg_part[base + 2u] + tg_part[base + 3u])
+                            + (tg_part[base + 4u] + tg_part[base + 5u])
+                            + (tg_part[base + 6u] + tg_part[base + 7u]);
+                    if (args.has_shexp != 0u) s += shexp_b[row];
+                    out_b[row] = s;
+                }
+            }
+            if (row_tg_base + total_rows_step < n) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        return;
+    }
+
     const uint rows_per_tg = groups_per_tg * 4u;
     const uint total_rows_step = n_tgs.x * rows_per_tg;
     for (uint row_tg_base = tg_id.x * rows_per_tg; row_tg_base < n; row_tg_base += total_rows_step) {

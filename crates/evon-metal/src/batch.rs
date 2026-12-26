@@ -168,6 +168,32 @@ mod macos {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    pub struct EvbGdnEvdnSsmOutArgs {
+        pub n_tok: u32,
+        pub k: u32,
+        pub n: u32,
+        pub qkvz_stride: u32,
+        pub eps: f32,
+        pub _pad0: u32,
+        pub _pad1: u32,
+        pub _pad2: u32,
+    }
+
+    #[inline]
+    pub fn qsa_grouped_n_splits(_n_tok: usize, max_n_sel: u32) -> u32 {
+        if max_n_sel > 512 {
+            16
+        } else if max_n_sel > 128 {
+            8
+        } else if max_n_sel > 32 {
+            4
+        } else {
+            1
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     pub struct EvbRouterShexpArgs {
         pub n_tok: u32,
         pub n_embd: u32,
@@ -228,6 +254,7 @@ mod macos {
         pub mm_q4_k_tile_b4: ComputePipelineState,
         pub mm_q4_k_mma_b8: ComputePipelineState,
         pub mm_q4_k_mma_b32: ComputePipelineState,
+        pub mm_q4_k_mma64_b32: ComputePipelineState,
         pub mm_q8_0_f32: ComputePipelineState,
         pub mm_q8_0_b1: ComputePipelineState,
         pub mm_q8_0_b2: ComputePipelineState,
@@ -241,12 +268,17 @@ mod macos {
         pub mm_q5_k_tile_b4: ComputePipelineState,
         pub mm_q5_k_mma_b8: ComputePipelineState,
         pub mm_q5_k_mma_b32: ComputePipelineState,
+        pub mm_q5_k_mma64_b32: ComputePipelineState,
         pub lm_head_q5_k_b1: ComputePipelineState,
         pub mm_bf16_f32: ComputePipelineState,
+        pub mm_bf16_mma_b32: ComputePipelineState,
         pub gdn_conv_batch: ComputePipelineState,
         pub gdn_ssm_batch: ComputePipelineState,
         pub gdn_conv_ssm_batch: ComputePipelineState,
         pub gdn_evdn_batch: ComputePipelineState,
+        pub gdn_evdn_ssm_out_b1: ComputePipelineState,
+        pub gdn_evdn_ssm_out_b2: ComputePipelineState,
+        pub gdn_evdn_ssm_out_b3: ComputePipelineState,
         pub ffn_router_shexp_b1: ComputePipelineState,
         pub ffn_router_shexp_b2: ComputePipelineState,
         pub ffn_router_shexp_b3: ComputePipelineState,
@@ -299,6 +331,7 @@ mod macos {
                 mm_q4_k_tile_b4: p("kernel_evon_mm_q4_k_tile_b4")?,
                 mm_q4_k_mma_b8: p("kernel_evon_mm_q4_k_mma_b8")?,
                 mm_q4_k_mma_b32: p("kernel_evon_mm_q4_k_mma_b32")?,
+                mm_q4_k_mma64_b32: p("kernel_evon_mm_q4_k_mma64_b32")?,
                 mm_q8_0_f32: p("kernel_evon_mm_q8_0_f32_b8")?,
                 mm_q8_0_b1: p("kernel_evon_mm_q8_0_f32_b1")?,
                 mm_q8_0_b2: p("kernel_evon_mm_q8_0_f32_b2")?,
@@ -312,12 +345,17 @@ mod macos {
                 mm_q5_k_tile_b4: p("kernel_evon_mm_q5_k_tile_b4")?,
                 mm_q5_k_mma_b8: p("kernel_evon_mm_q5_k_mma_b8")?,
                 mm_q5_k_mma_b32: p("kernel_evon_mm_q5_k_mma_b32")?,
+                mm_q5_k_mma64_b32: p("kernel_evon_mm_q5_k_mma64_b32")?,
                 lm_head_q5_k_b1: p("kernel_evon_mm_q5_k_l1_nr2_b1")?,
                 mm_bf16_f32: p("kernel_evon_mm_bf16_f32")?,
+                mm_bf16_mma_b32: p("kernel_evon_mm_bf16_mma_b32")?,
                 gdn_conv_batch: p("kernel_evon_gdn_conv_batch")?,
                 gdn_ssm_batch: p("kernel_evon_gdn_ssm_batch")?,
                 gdn_conv_ssm_batch: p("kernel_evon_gdn_conv_ssm_batch")?,
                 gdn_evdn_batch: p("kernel_evon_gdn_evdn_batch")?,
+                gdn_evdn_ssm_out_b1: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b1")?,
+                gdn_evdn_ssm_out_b2: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b2")?,
+                gdn_evdn_ssm_out_b3: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b3")?,
                 ffn_router_shexp_b1: p("kernel_evon_ffn_router_shexp_batch_b1")?,
                 ffn_router_shexp_b2: p("kernel_evon_ffn_router_shexp_batch_b2")?,
                 ffn_router_shexp_b3: p("kernel_evon_ffn_router_shexp_batch_b3")?,
@@ -615,6 +653,13 @@ mod macos {
                         128u64,
                     ),
                 }
+            } else if std::ptr::eq(pso, &self.mm_bf16_f32) && n_tok >= 9 {
+                (
+                    &self.mm_bf16_mma_b32,
+                    u64::from(n.div_ceil(64)),
+                    1u64,
+                    256u64,
+                )
             } else {
                 (
                     pso,
@@ -745,6 +790,41 @@ mod macos {
                 MTLSize::new(u64::from(args.n_v_heads * 4), 1, 1),
                 MTLSize::new(256, 1, 1),
             );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_gdn_evdn_ssm_out_q4_k(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            args: &EvbGdnEvdnSsmOutArgs,
+            w: (&BufferRef, u64),
+            y_raw: (&BufferRef, u64),
+            y_sq_part: (&BufferRef, u64),
+            qkvz: (&BufferRef, u64),
+            ssm_norm: (&BufferRef, u64),
+            out: (&BufferRef, u64),
+        ) {
+            let (pso, gx) = match args.n_tok {
+                1 => (&self.gdn_evdn_ssm_out_b1, u64::from(args.n.div_ceil(8))),
+                2 => (&self.gdn_evdn_ssm_out_b2, u64::from(args.n.div_ceil(4))),
+                3 => (&self.gdn_evdn_ssm_out_b3, u64::from(args.n.div_ceil(4))),
+                other => {
+                    panic!("encode_gdn_evdn_ssm_out_q4_k only supports n_tok 1..=3, got {other}")
+                }
+            };
+            enc.set_compute_pipeline_state(pso);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbGdnEvdnSsmOutArgs>() as u64,
+                (args as *const EvbGdnEvdnSsmOutArgs).cast(),
+            );
+            enc.set_buffer(1, Some(w.0), w.1);
+            enc.set_buffer(2, Some(y_raw.0), y_raw.1);
+            enc.set_buffer(3, Some(y_sq_part.0), y_sq_part.1);
+            enc.set_buffer(4, Some(qkvz.0), qkvz.1);
+            enc.set_buffer(5, Some(ssm_norm.0), ssm_norm.1);
+            enc.set_buffer(6, Some(out.0), out.1);
+            enc.dispatch_thread_groups(MTLSize::new(gx, 1, 1), MTLSize::new(128, 1, 1));
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -2241,7 +2321,6 @@ mod macos {
                                 (&batch.idx_k_raw, 0),
                                 (&self.idx_k_ring, qs * ring_layer_bytes),
                             );
-                            b1(enc, &self.idx_k_ring);
                         } else {
                             // Sequential KV + ring + pool update when intermediate snapshots are needed
                             for b in 0..n_tok {
@@ -2465,15 +2544,7 @@ mod macos {
                             );
                         }
                     } else {
-                        let n_splits = if max_n_sel > 512 {
-                            16u32
-                        } else if max_n_sel > 128 {
-                            8u32
-                        } else if max_n_sel > 32 {
-                            4u32
-                        } else {
-                            1u32
-                        };
+                        let n_splits = qsa_grouped_n_splits(n_tok, max_n_sel);
                         let attn_args = QsaAttnBatchArgs {
                             max_ctx: kv_stride_ctx,
                             n_head: 16,
@@ -2717,6 +2788,7 @@ mod macos {
                     bm(enc, &[&batch.moe_mid, &batch.exp_w, &batch.blk_out]);
                 }
 
+                let dn_ng = if n_tok == 1 { 64u64 } else { 32u64 };
                 moe.encode_down_merge_batch(
                     enc,
                     &MoeDownMergeArgs {
@@ -2735,7 +2807,7 @@ mod macos {
                     (&batch.blk_out, 0),
                     (&batch.blk_out, 0),
                     nt,
-                    128,
+                    dn_ng,
                     128,
                 );
                 b1(enc, &batch.blk_out);
@@ -3259,7 +3331,6 @@ mod macos {
                     (&mb.idx_k_raw, 0),
                     (&self.idx_k_ring, 0),
                 );
-                b1(enc, &self.idx_k_ring);
             } else {
                 for b in 0..n_tok {
                     let p_b = mtp_pos + b as u32;
@@ -3420,15 +3491,7 @@ mod macos {
                     (&mb.attn_gated, 0),
                 );
             } else {
-                let n_splits = if max_n_sel > 512 {
-                    16u32
-                } else if max_n_sel > 128 {
-                    8u32
-                } else if max_n_sel > 32 {
-                    4u32
-                } else {
-                    1u32
-                };
+                let n_splits = qsa_grouped_n_splits(n_tok, max_n_sel);
                 qsa_ple.encode_qsa_gqa_grouped(
                     enc,
                     &QsaAttnBatchArgs {
@@ -4523,15 +4586,7 @@ mod macos {
                             );
                         }
                     } else {
-                        let n_splits = if max_n_sel > 512 {
-                            16u32
-                        } else if max_n_sel > 128 {
-                            8u32
-                        } else if max_n_sel > 32 {
-                            4u32
-                        } else {
-                            1u32
-                        };
+                        let n_splits = qsa_grouped_n_splits(n_tok, max_n_sel);
                         let attn_args = QsaAttnBatchArgs {
                             max_ctx: kv_stride_ctx,
                             n_head: 16,
@@ -4773,6 +4828,7 @@ mod macos {
                 bm(enc, &[&batch.moe_mid, &batch.exp_w, &batch.blk_out]);
             }
 
+            let dn_ng = if n_tok == 1 { 64u64 } else { 32u64 };
             moe.encode_down_merge_batch(
                 enc,
                 &MoeDownMergeArgs {
@@ -4791,7 +4847,7 @@ mod macos {
                 (&batch.blk_out, 0),
                 (&batch.blk_out, 0),
                 nt,
-                128,
+                dn_ng,
                 128,
             );
             b1(enc, &batch.blk_out);
@@ -4902,10 +4958,10 @@ mod macos {
 #[cfg(target_os = "macos")]
 pub use macos::{
     encode_full_40l_forward_multislot, encode_full_40l_forward_multislot_ex,
-    encode_full_40l_forward_multislot_paged, BatchPipelines, EvbGdnConvArgs, EvbGdnConvSsmArgs,
-    EvbGdnEvdnArgs, EvbGdnSsmArgs, EvbHcDownArgs, EvbHcNormArgs, EvbHcUpArgs, EvbMmArgs,
-    EvbMtpEhArgs, EvbRouteTop8Args, EvbRouterShexpArgs, EvbTokEmbdArgs, MtpBatchScratch,
-    Qwen4BatchScratch,
+    encode_full_40l_forward_multislot_paged, qsa_grouped_n_splits, BatchPipelines, EvbGdnConvArgs,
+    EvbGdnConvSsmArgs, EvbGdnEvdnArgs, EvbGdnEvdnSsmOutArgs, EvbGdnSsmArgs, EvbHcDownArgs,
+    EvbHcNormArgs, EvbHcUpArgs, EvbMmArgs, EvbMtpEhArgs, EvbRouteTop8Args, EvbRouterShexpArgs,
+    EvbTokEmbdArgs, MtpBatchScratch, Qwen4BatchScratch,
 };
 
 #[cfg(all(test, target_os = "macos"))]
@@ -5425,5 +5481,211 @@ mod tests {
         check("y_sq_part", &b_ysq_r, &b_ysq_f, n_tok * n_v * 4);
         check("conv_snap", &b_cs_r, &b_cs_f, n_snaps * conv_len);
         check("ssm_snap", &b_ss_r, &b_ss_f, n_snaps * ssm_len);
+    }
+
+    #[test]
+    fn gdn_evdn_ssm_out_q4_k_matches_split() {
+        let ctx = match EvonMetalContext::new() {
+            Ok(c) => c,
+            Err(MetalError::NoDevice) => return,
+            Err(e) => panic!("Metal init failed: {e}"),
+        };
+        let bt = ctx.batch();
+        let dev = ctx.device();
+        let opts = MTLResourceOptions::StorageModeShared;
+
+        let k = 4096usize;
+        let n = 130usize; // tail row check
+        let qkvz_stride = 12_288usize;
+        let y_raw: Vec<f32> = (0..3 * k).map(|i| (i as f32 * 0.017).sin() * 0.4).collect();
+        let y_sq: Vec<f32> = (0..3 * 128)
+            .map(|i| 0.25 + ((i as f32 * 0.13).cos().abs()) * 1.5)
+            .collect();
+        let qkvz: Vec<f32> = (0..3 * qkvz_stride)
+            .map(|i| (i as f32 * 0.023).sin() * 0.6)
+            .collect();
+        let ssm_norm: Vec<f32> = (0..128)
+            .map(|i| 0.5 + (i as f32 * 0.09).cos() * 0.4)
+            .collect();
+        let w4 = fill_pseudo_bytes(n * (k / 256) * 144, 71, 144, 0x2C00);
+
+        let b_yr = dev.new_buffer_with_data(y_raw.as_ptr().cast(), (y_raw.len() * 4) as u64, opts);
+        let b_ysq = dev.new_buffer_with_data(y_sq.as_ptr().cast(), (y_sq.len() * 4) as u64, opts);
+        let b_qz = dev.new_buffer_with_data(qkvz.as_ptr().cast(), (qkvz.len() * 4) as u64, opts);
+        let b_sn =
+            dev.new_buffer_with_data(ssm_norm.as_ptr().cast(), (ssm_norm.len() * 4) as u64, opts);
+        let b_w = dev.new_buffer_with_data(w4.as_ptr().cast(), w4.len() as u64, opts);
+
+        for &nt in &[1u32, 2u32, 3u32] {
+            let b_gdn_out = dev.new_buffer((nt as usize * k * 4) as u64, opts);
+            let b_ref = dev.new_buffer((nt as usize * n * 4) as u64, opts);
+            let b_fus = dev.new_buffer((nt as usize * n * 4) as u64, opts);
+
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            bt.encode_gdn_evdn_batch(
+                enc,
+                &EvbGdnEvdnArgs {
+                    n_tok: nt,
+                    qkvz_stride: qkvz_stride as u32,
+                    eps: 1e-6,
+                    _pad: 0,
+                },
+                (&b_yr, 0),
+                (&b_ysq, 0),
+                (&b_qz, 0),
+                (&b_sn, 0),
+                (&b_gdn_out, 0),
+            );
+            enc.memory_barrier_with_resources(&[&b_gdn_out]);
+            bt.encode_mm(
+                enc,
+                &bt.mm_q4_k_f32,
+                false,
+                nt,
+                k as u32,
+                n as u32,
+                (&b_w, 0),
+                (&b_gdn_out, 0),
+                (&b_ref, 0),
+            );
+            bt.encode_gdn_evdn_ssm_out_q4_k(
+                enc,
+                &EvbGdnEvdnSsmOutArgs {
+                    n_tok: nt,
+                    k: k as u32,
+                    n: n as u32,
+                    qkvz_stride: qkvz_stride as u32,
+                    eps: 1e-6,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                },
+                (&b_w, 0),
+                (&b_yr, 0),
+                (&b_ysq, 0),
+                (&b_qz, 0),
+                (&b_sn, 0),
+                (&b_fus, 0),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+
+            let len = nt as usize * n;
+            let sr = unsafe { std::slice::from_raw_parts(b_ref.contents().cast::<f32>(), len) };
+            let sf = unsafe { std::slice::from_raw_parts(b_fus.contents().cast::<f32>(), len) };
+            let e = max_rel(sr, sf);
+            assert!(e < 1e-4, "gdn_evdn_ssm_out_q4_k b{nt} max_rel={e:.3e}");
+        }
+    }
+
+    #[test]
+    fn mma64_b32_q4k_q5k_bf16_match_reference() {
+        let ctx = match EvonMetalContext::new() {
+            Ok(c) => c,
+            Err(MetalError::NoDevice) => return,
+            Err(e) => panic!("Metal init failed: {e}"),
+        };
+        let bt = ctx.batch();
+        let dev = ctx.device();
+        let opts = MTLResourceOptions::StorageModeShared;
+
+        let n_tok = 32usize;
+        let k = 2048usize;
+        let n = 130usize; // non-multiple-of-64 tail check
+        let x: Vec<f32> = (0..n_tok * k)
+            .map(|i| (i as f32 * 0.013).sin() * 0.3)
+            .collect();
+        let bx = dev.new_buffer_with_data(x.as_ptr().cast(), (x.len() * 4) as u64, opts);
+
+        let w4 = fill_pseudo_bytes(n * (k / 256) * 144, 17, 144, 0x2C00);
+        let w5 = fill_pseudo_bytes(n * (k / 256) * 176, 29, 176, 0x2C00);
+        let mut wb = vec![0u8; n * k * 2];
+        for (i, chunk) in wb.chunks_exact_mut(2).enumerate() {
+            let v = ((i as f32 * 0.019).cos() * 0.25).to_bits();
+            let bf16 = (v >> 16) as u16;
+            chunk.copy_from_slice(&bf16.to_le_bytes());
+        }
+        let bw4 = dev.new_buffer_with_data(w4.as_ptr().cast(), w4.len() as u64, opts);
+        let bw5 = dev.new_buffer_with_data(w5.as_ptr().cast(), w5.len() as u64, opts);
+        let bwb = dev.new_buffer_with_data(wb.as_ptr().cast(), wb.len() as u64, opts);
+
+        let out_len = n_tok * n;
+        let by_ref = dev.new_buffer((out_len * 4) as u64, opts);
+        let by_new = dev.new_buffer((out_len * 4) as u64, opts);
+        let mm_args = EvbMmArgs {
+            n_tok: n_tok as u32,
+            k: k as u32,
+            n: n as u32,
+            _pad: 0,
+        };
+
+        let check_pair = |name: &str,
+                          old_pso: &metal::ComputePipelineState,
+                          old_gx: u64,
+                          old_gy: u64,
+                          new_pso: &metal::ComputePipelineState,
+                          bw: &Buffer| {
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(old_pso);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbMmArgs>() as u64,
+                (&mm_args as *const EvbMmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(bw), 0);
+            enc.set_buffer(2, Some(&bx), 0);
+            enc.set_buffer(3, Some(&by_ref), 0);
+            enc.dispatch_thread_groups(MTLSize::new(old_gx, old_gy, 1), MTLSize::new(128, 1, 1));
+            enc.set_compute_pipeline_state(new_pso);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbMmArgs>() as u64,
+                (&mm_args as *const EvbMmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(bw), 0);
+            enc.set_buffer(2, Some(&bx), 0);
+            enc.set_buffer(3, Some(&by_new), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new(n.div_ceil(64) as u64, 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let sr =
+                unsafe { std::slice::from_raw_parts(by_ref.contents().cast::<f32>(), out_len) };
+            let sn =
+                unsafe { std::slice::from_raw_parts(by_new.contents().cast::<f32>(), out_len) };
+            let e = max_rel(sr, sn);
+            assert!(e < 1e-4, "{name} max_rel={e:.3e}");
+        };
+
+        check_pair(
+            "mm_q4_k_mma64_b32",
+            &bt.mm_q4_k_mma_b32,
+            n.div_ceil(32) as u64,
+            1,
+            &bt.mm_q4_k_mma64_b32,
+            &bw4,
+        );
+        check_pair(
+            "mm_q5_k_mma64_b32",
+            &bt.mm_q5_k_mma_b32,
+            n.div_ceil(32) as u64,
+            1,
+            &bt.mm_q5_k_mma64_b32,
+            &bw5,
+        );
+        check_pair(
+            "mm_bf16_mma_b32",
+            &bt.mm_bf16_f32,
+            n.div_ceil(4) as u64,
+            n_tok.div_ceil(8) as u64,
+            &bt.mm_bf16_mma_b32,
+            &bwb,
+        );
     }
 }

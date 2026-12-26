@@ -9,8 +9,9 @@ fn main() {
     use evon_core::{DType, QsaKvMode};
     use evon_gguf::{GgufFile, Qwen4GgufMeta};
     use evon_metal::batch::{
-        EvbGdnConvArgs, EvbGdnConvSsmArgs, EvbGdnEvdnArgs, EvbGdnSsmArgs, EvbHcDownArgs,
-        EvbHcNormArgs, EvbHcUpArgs, EvbMmArgs, EvbRouteTop8Args, EvbRouterShexpArgs,
+        qsa_grouped_n_splits, EvbGdnConvArgs, EvbGdnConvSsmArgs, EvbGdnEvdnArgs,
+        EvbGdnEvdnSsmOutArgs, EvbGdnSsmArgs, EvbHcDownArgs, EvbHcNormArgs, EvbHcUpArgs, EvbMmArgs,
+        EvbRouteTop8Args, EvbRouterShexpArgs,
     };
     use evon_metal::{
         command_buffer_gpu_seconds, BatchLogitsMode, EvonMetalContext, ModelHeadOffsets,
@@ -1003,6 +1004,7 @@ fn main() {
             }
         });
 
+        let dn_ng = if nt == 1 { 64u64 } else { 32u64 };
         let moe_dn_ms = bench_cb(&ctx, 10, |enc| {
             for desc in &layer_descs {
                 let dn_args = MoeDownMergeArgs {
@@ -1024,7 +1026,7 @@ fn main() {
                     (&batch.blk_out, 0),
                     (&batch.blk_out, 0),
                     nt,
-                    128,
+                    dn_ng,
                     128,
                 );
             }
@@ -1614,6 +1616,300 @@ fn main() {
         });
         println!("  B={nt}: split={split_ms:.3}ms | fused={fused_ms:.3}ms");
     }
+
+    // === Stage 2C-4F A/B microbenchmarks ===
+    println!("\n=== Stage 2C-4F A/B: gdn_evdn_ssm_out_q4_k vs split (30L) ===");
+    for nt in [1u32, 2u32, 3u32] {
+        let split_ms = bench_cb(&ctx, 10, |enc| {
+            for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+                bt.encode_gdn_evdn_batch(
+                    enc,
+                    &EvbGdnEvdnArgs {
+                        n_tok: nt,
+                        qkvz_stride: 12_288,
+                        eps: rms_eps,
+                        _pad: 0,
+                    },
+                    (&batch.gdn_out, 0),
+                    (&batch.y_sq_part, 0),
+                    (&batch.qkvz, 0),
+                    (&weights, desc.ssm_norm_off),
+                    (&batch.gdn_out, 0),
+                );
+                enc.memory_barrier_with_resources(&[&batch.gdn_out]);
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_q4_k_f32,
+                    false,
+                    nt,
+                    4096,
+                    2048,
+                    (&weights, desc.ssm_out_off),
+                    (&batch.gdn_out, 0),
+                    (&batch.blk_out, 0),
+                );
+            }
+        });
+        let fused_ms = bench_cb(&ctx, 10, |enc| {
+            for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+                bt.encode_gdn_evdn_ssm_out_q4_k(
+                    enc,
+                    &EvbGdnEvdnSsmOutArgs {
+                        n_tok: nt,
+                        k: 4096,
+                        n: 2048,
+                        qkvz_stride: 12_288,
+                        eps: rms_eps,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    },
+                    (&weights, desc.ssm_out_off),
+                    (&batch.gdn_out, 0),
+                    (&batch.y_sq_part, 0),
+                    (&batch.qkvz, 0),
+                    (&weights, desc.ssm_norm_off),
+                    (&batch.blk_out, 0),
+                );
+            }
+        });
+        println!("  B={nt}: split={split_ms:.3}ms | fused={fused_ms:.3}ms");
+    }
+
+    println!("\n=== Stage 2C-4F A/B: B=32 MMA64 hw-transpose vs old MMA32 ===");
+    let nt32 = 32u32;
+    let q4_old = bench_cb(&ctx, 10, |enc| {
+        let a = EvbMmArgs {
+            n_tok: nt32,
+            k: 2048,
+            n: 12_288,
+            _pad: 0,
+        };
+        for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+            enc.set_compute_pipeline_state(&bt.mm_q4_k_mma_b32);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<EvbMmArgs>() as u64,
+                (&a as *const EvbMmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&weights), desc.attn_qkv_gate_off);
+            enc.set_buffer(2, Some(&batch.mixed), 0);
+            enc.set_buffer(3, Some(&batch.qkvz), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new(12_288u64.div_ceil(32), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+    });
+    let q4_new = bench_cb(&ctx, 10, |enc| {
+        for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+            bt.encode_mm(
+                enc,
+                &bt.mm_q4_k_f32,
+                false,
+                nt32,
+                2048,
+                12_288,
+                (&weights, desc.attn_qkv_gate_off),
+                (&batch.mixed, 0),
+                (&batch.qkvz, 0),
+            );
+        }
+    });
+    let q5_old = bench_cb(&ctx, 10, |enc| {
+        let a = EvbMmArgs {
+            n_tok: nt32,
+            k: 2048,
+            n: 8192,
+            _pad: 0,
+        };
+        for q in &qsa_layers {
+            enc.set_compute_pipeline_state(&bt.mm_q5_k_mma_b32);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<EvbMmArgs>() as u64,
+                (&a as *const EvbMmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&weights), q.attn_q_off);
+            enc.set_buffer(2, Some(&batch.mixed), 0);
+            enc.set_buffer(3, Some(&batch.q_full), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new(8192u64.div_ceil(32), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+    });
+    let q5_new = bench_cb(&ctx, 10, |enc| {
+        for q in &qsa_layers {
+            bt.encode_mm(
+                enc,
+                &bt.mm_q5_k_f32,
+                true,
+                nt32,
+                2048,
+                8192,
+                (&weights, q.attn_q_off),
+                (&batch.mixed, 0),
+                (&batch.q_full, 0),
+            );
+        }
+    });
+    let bf_old = bench_cb(&ctx, 10, |enc| {
+        let a = EvbMmArgs {
+            n_tok: nt32,
+            k: 2048,
+            n: 512,
+            _pad: 0,
+        };
+        for q in &qsa_layers {
+            enc.set_compute_pipeline_state(&bt.mm_bf16_f32);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<EvbMmArgs>() as u64,
+                (&a as *const EvbMmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&weights), q.idx_q_off);
+            enc.set_buffer(2, Some(&batch.mixed), 0);
+            enc.set_buffer(3, Some(&batch.idx_q_raw), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new(512u64.div_ceil(4), 32u64.div_ceil(8), 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+    });
+    let bf_new = bench_cb(&ctx, 10, |enc| {
+        for q in &qsa_layers {
+            bt.encode_mm(
+                enc,
+                &bt.mm_bf16_f32,
+                false,
+                nt32,
+                2048,
+                512,
+                (&weights, q.idx_q_off),
+                (&batch.mixed, 0),
+                (&batch.idx_q_raw, 0),
+            );
+        }
+    });
+    println!("  Q4_K gdn_qkvz (30x): old={q4_old:.3}ms | mma64={q4_new:.3}ms");
+    println!("  Q5_K qsa_q    (10x): old={q5_old:.3}ms | mma64={q5_new:.3}ms");
+    println!("  BF16 idx_q    (10x): old={bf_old:.3}ms | mma64={bf_new:.3}ms");
+
+    println!("\n=== Stage 2C-4F A/B: MoE DN 16-row single-barrier n_tgs sweep (tpg=128) ===");
+    for nt in [1u32, 8u32, 32u32] {
+        print!("  B={nt}: ");
+        for ng in [32u64, 64u64, 128u64] {
+            let ms = bench_cb(&ctx, 10, |enc| {
+                for desc in &layer_descs {
+                    moe.encode_down_merge_batch(
+                        enc,
+                        &MoeDownMergeArgs {
+                            k: desc.n_ff_exp,
+                            n: 2048,
+                            top_k: top_k_exp,
+                            dtype: desc.moe_down_dtype,
+                            has_shexp: 1,
+                            _pad: 0,
+                            expert_bytes: desc.moe_down_exp_bytes,
+                        },
+                        (&weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.blk_out, 0),
+                        (&batch.blk_out, 0),
+                        nt,
+                        ng,
+                        128,
+                    );
+                }
+            });
+            print!("({ng}x128)={ms:.3}ms  ");
+        }
+        println!();
+    }
+
+    println!("\n=== Stage 2C-4F A/B: QSA n_splits & selvec at p4096 ===");
+    let n_top_pool = top_k_budget / kpool;
+    let kv_layer_bytes = 2u64 * (state.max_ctx as u64) * state.kv_elem_bytes;
+    for sp in [1u32, 16u32] {
+        let ms = bench_cb(&ctx, 10, |enc| {
+            for q in &qsa_layers {
+                let qs = q.qsa_slot as u64;
+                qsa_ple.encode_qsa_gqa_grouped(
+                    enc,
+                    &QsaAttnBatchArgs {
+                        max_ctx: state.max_ctx as u32,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        seq_pos0: 4096,
+                        kpool,
+                        n_top_pool,
+                        n_tok: 32,
+                        n_splits: sp,
+                        kv_mode: state.kv_mode as u32,
+                        kq_scale: 1.0 / 16.0,
+                        q_stride: 4096,
+                        sel_stride: 2080,
+                        part_o_stride: 65_536,
+                        part_ml_stride: 512,
+                        _pad0: 0,
+                    },
+                    (&batch.q, 0),
+                    (&batch.gate, 0),
+                    (&state.kv_k, qs * kv_layer_bytes),
+                    (&state.kv_v, qs * kv_layer_bytes),
+                    (&batch.sel_idxs, 0),
+                    (&batch.part_o, 0),
+                    (&batch.part_ml, 0),
+                    (&batch.attn_gated, 0),
+                );
+            }
+        });
+        println!(
+            "  b32_p4096 gqa_grouped n_splits={sp:2}: {ms:.3}ms (helper={})",
+            qsa_grouped_n_splits(32, 2080)
+        );
+    }
+    let sel_1tg = bench_cb(&ctx, 10, |enc| {
+        for _ in &qsa_layers {
+            qsa_ple.encode_qsa_selvec_1tg(
+                enc,
+                &QsaSelBatchArgs {
+                    seq_pos0: 4096,
+                    kpool,
+                    n_top_pool,
+                    n_tok: 1,
+                    score_stride: batch.n_pools_max as u32,
+                    sel_stride: 2080,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (&batch.idx_scores, 0),
+                (&batch.sel_idxs, 0),
+            );
+        }
+    });
+    let sel_32tg = bench_cb(&ctx, 10, |enc| {
+        for _ in &qsa_layers {
+            qsa_ple.encode_qsa_selvec(
+                enc,
+                &QsaSelArgs {
+                    seq_pos: 4096,
+                    kpool,
+                    n_top_pool,
+                    n_sel_padded: 2080,
+                },
+                (&batch.idx_scores, 0),
+                (&batch.sel_idxs, 0),
+                (&batch.sel_state, 0),
+            );
+            enc.memory_barrier_with_resources(&[&batch.sel_state, &batch.sel_idxs]);
+        }
+    });
+    println!("  b1_p4096 selvec (10x): 1tg={sel_1tg:.3}ms | 32tg={sel_32tg:.3}ms");
 }
 
 #[cfg(not(target_os = "macos"))]
