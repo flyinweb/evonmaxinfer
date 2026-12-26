@@ -877,7 +877,9 @@ mod macos {
     /// Reusable unified-memory scratch and rollback snapshots for target 40L batched execution.
     pub struct Qwen4BatchScratch {
         pub token_ids: Buffer,
+        pub token_ids_b: Buffer,
         pub ple_emb: Buffer,
+        pub ple_emb_b: Buffer,
         pub res_hc: Buffer,
         pub xn: Buffer,
         pub lo: Buffer,
@@ -940,7 +942,9 @@ mod macos {
             let n_pools_max = (max_ctx / 4).max(1);
             Self {
                 token_ids: zero_shared(device, b * 4),
+                token_ids_b: zero_shared(device, b * 4),
                 ple_emb: zero_shared(device, b * 2048 * 4),
+                ple_emb_b: zero_shared(device, b * 2048 * 4),
                 res_hc: zero_shared(device, b * 8192 * 4),
                 xn: zero_shared(device, b * 8192 * 4),
                 lo: zero_shared(device, b * 256 * 4),
@@ -992,7 +996,9 @@ mod macos {
         #[must_use]
         pub fn total_bytes(&self) -> u64 {
             self.token_ids.length()
+                + self.token_ids_b.length()
                 + self.ple_emb.length()
+                + self.ple_emb_b.length()
                 + self.res_hc.length()
                 + self.xn.length()
                 + self.lo.length()
@@ -1034,25 +1040,59 @@ mod macos {
                 + self.idx_k_ring_snap.length()
         }
 
-        /// Writes `tokens` (`1..=BATCH_MAX`) into the shared input token buffer.
-        pub fn write_token_ids(&self, tokens: &[u32]) {
+        /// Returns the staging token-ID buffer for double-buffer `slot` (`0` or `1`).
+        #[must_use]
+        pub fn token_ids_buf(&self, slot: usize) -> &Buffer {
+            if slot == 0 {
+                &self.token_ids
+            } else {
+                &self.token_ids_b
+            }
+        }
+
+        /// Returns the staging PLE embedding buffer for double-buffer `slot` (`0` or `1`).
+        #[must_use]
+        pub fn ple_emb_buf(&self, slot: usize) -> &Buffer {
+            if slot == 0 {
+                &self.ple_emb
+            } else {
+                &self.ple_emb_b
+            }
+        }
+
+        /// Writes `tokens` (`1..=BATCH_MAX`) into double-buffer staging `slot` (`0` or `1`).
+        pub fn write_token_ids_slot(&self, slot: usize, tokens: &[u32]) {
             assert!(!tokens.is_empty() && tokens.len() <= BATCH_MAX);
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     tokens.as_ptr(),
-                    self.token_ids.contents().cast::<u32>(),
+                    self.token_ids_buf(slot).contents().cast::<u32>(),
                     tokens.len(),
                 );
             }
         }
 
-        /// Writes gathered PLE embedding row (`2048` floats) for batch slot `b`.
-        pub fn write_ple_emb(&self, b: usize, emb: &[f32]) {
+        /// Writes gathered PLE embedding row (`2048` floats) for batch element `b` into `slot`.
+        pub fn write_ple_emb_slot(&self, slot: usize, b: usize, emb: &[f32]) {
             assert!(b < BATCH_MAX && emb.len() == 2048);
             unsafe {
-                let dst = self.ple_emb.contents().cast::<f32>().add(b * 2048);
+                let dst = self
+                    .ple_emb_buf(slot)
+                    .contents()
+                    .cast::<f32>()
+                    .add(b * 2048);
                 std::ptr::copy_nonoverlapping(emb.as_ptr(), dst, 2048);
             }
+        }
+
+        /// Writes `tokens` (`1..=BATCH_MAX`) into the shared input token buffer.
+        pub fn write_token_ids(&self, tokens: &[u32]) {
+            self.write_token_ids_slot(0, tokens);
+        }
+
+        /// Writes gathered PLE embedding row (`2048` floats) for batch slot `b`.
+        pub fn write_ple_emb(&self, b: usize, emb: &[f32]) {
+            self.write_ple_emb_slot(0, b, emb);
         }
 
         /// Reads logits slot `slot` (`0..3`) of length `n_vocab`.
@@ -1090,6 +1130,7 @@ mod macos {
     /// Reusable unified-memory scratch and ring snapshot for batched `blk.40` MTP execution.
     pub struct MtpBatchScratch {
         pub token_ids: Buffer,
+        pub token_ids_b: Buffer,
         pub eh_buf: Buffer,
         pub res_hc: Buffer,
         pub xn: Buffer,
@@ -1133,6 +1174,7 @@ mod macos {
             let n_pools_max = (max_ctx / 4).max(1);
             Self {
                 token_ids: zero_shared(device, b * 4),
+                token_ids_b: zero_shared(device, b * 4),
                 eh_buf: zero_shared(device, b * 10_240 * 4),
                 res_hc: zero_shared(device, b * 8192 * 4),
                 xn: zero_shared(device, b * 8192 * 4),
@@ -1174,6 +1216,7 @@ mod macos {
         #[must_use]
         pub fn total_bytes(&self) -> u64 {
             self.token_ids.length()
+                + self.token_ids_b.length()
                 + self.eh_buf.length()
                 + self.res_hc.length()
                 + self.xn.length()
@@ -1215,22 +1258,37 @@ mod macos {
             unsafe { *self.argmax_out.contents().cast::<u32>().add(slot) }
         }
 
-        /// Writes `tokens` (`1..=BATCH_MAX`) into the MTP input token buffer.
-        pub fn write_token_ids(&self, tokens: &[u32]) {
+        /// Returns the staging token-ID buffer for double-buffer `slot` (`0` or `1`).
+        #[must_use]
+        pub fn token_ids_buf(&self, slot: usize) -> &Buffer {
+            if slot == 0 {
+                &self.token_ids
+            } else {
+                &self.token_ids_b
+            }
+        }
+
+        /// Writes `tokens` (`1..=BATCH_MAX`) into MTP staging `slot` (`0` or `1`).
+        pub fn write_token_ids_slot(&self, slot: usize, tokens: &[u32]) {
             assert!(!tokens.is_empty() && tokens.len() <= BATCH_MAX);
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     tokens.as_ptr(),
-                    self.token_ids.contents().cast::<u32>(),
+                    self.token_ids_buf(slot).contents().cast::<u32>(),
                     tokens.len(),
                 );
             }
         }
+
+        /// Writes `tokens` (`1..=BATCH_MAX`) into the MTP input token buffer.
+        pub fn write_token_ids(&self, tokens: &[u32]) {
+            self.write_token_ids_slot(0, tokens);
+        }
     }
 
     impl Qwen4MetalState {
-        /// Encodes a batched 40-layer Qwen4-35B-A3B forward pass (`1 <= n_tok <= 8`) on a
-        /// concurrent encoder with explicit resource barriers.
+        /// Encodes a batched 40-layer Qwen4-35B-A3B forward pass (`1 <= n_tok <= 32`) on a
+        /// concurrent encoder using double-buffer staging slot `0`.
         #[allow(clippy::too_many_arguments)]
         pub fn encode_full_40l_forward_batch(
             &mut self,
@@ -1253,6 +1311,56 @@ mod macos {
             rms_eps: f32,
             n_snaps: usize,
             logits_mode: BatchLogitsMode,
+        ) {
+            self.encode_full_40l_forward_batch_staged(
+                ctx,
+                enc,
+                batch,
+                weights,
+                layer_descs,
+                qsa_layers,
+                ple,
+                head,
+                n_tok,
+                seq_pos,
+                rope_sections,
+                rope_freq_base,
+                top_k_budget,
+                kpool,
+                n_expert,
+                top_k_exp,
+                rms_eps,
+                n_snaps,
+                logits_mode,
+                0,
+            );
+        }
+
+        /// Encodes a batched 40-layer forward pass reading `token_ids` and `ple_emb` from
+        /// double-buffer `staging_slot` (`0` or `1`) to overlap CPU staging with GPU execution.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_full_40l_forward_batch_staged(
+            &mut self,
+            ctx: &EvonMetalContext,
+            enc: &ComputeCommandEncoderRef,
+            batch: &Qwen4BatchScratch,
+            weights: &BufferRef,
+            layer_descs: &[PersistentMoeLayerDesc],
+            qsa_layers: &[QsaLayerOffsets],
+            ple: Option<&PleLayerOffsets>,
+            head: &ModelHeadOffsets,
+            n_tok: usize,
+            seq_pos: u32,
+            rope_sections: [i32; 4],
+            rope_freq_base: f32,
+            top_k_budget: u32,
+            kpool: u32,
+            n_expert: u32,
+            top_k_exp: u32,
+            rms_eps: f32,
+            n_snaps: usize,
+            logits_mode: BatchLogitsMode,
+            staging_slot: usize,
         ) {
             assert!((1..=BATCH_MAX).contains(&n_tok));
             assert!(n_snaps <= SNAP_MAX && n_snaps <= n_tok);
@@ -1289,7 +1397,7 @@ mod macos {
                     _pad1: 0,
                     _pad2: 0,
                 },
-                (&batch.token_ids, 0),
+                (batch.token_ids_buf(staging_slot), 0),
                 (weights, head.token_embd_off),
                 (weights, layer_descs[0].hc_attn_norm_off),
                 (&batch.res_hc, 0),
@@ -1342,7 +1450,7 @@ mod macos {
                             );
                             qsa_ple.encode_copy_f32(
                                 enc,
-                                (&batch.ple_emb, poff),
+                                (batch.ple_emb_buf(staging_slot), poff),
                                 (&self.ple_emb_buf, 0),
                                 2048,
                             );
@@ -2034,41 +2142,30 @@ mod macos {
                 );
                 b1(enc, &batch.exp_ids);
 
-                if n_tok >= 4 && desc.moe_gate_dtype == 16 && desc.moe_down_dtype == 16 {
-                    moe.encode_moe_group_sort(
-                        enc,
-                        &crate::MoeGroupSortArgs {
-                            n_tok: nt,
-                            top_k: top_k_exp,
-                            n_expert,
-                            _pad: 0,
-                        },
-                        (&batch.exp_ids, 0),
-                        (&batch.moe_grp, 0),
-                    );
-                    b1(enc, &batch.moe_grp);
+                // Direct 2D-batched MoE gate+up+SiLU and down+merge (overlaps with shexp_down!)
+                moe.encode_gate_up_silu_batch(
+                    enc,
+                    &MoeGateUpArgs {
+                        k: 2048,
+                        n_ff: desc.n_ff_exp,
+                        top_k: top_k_exp,
+                        dtype: desc.moe_gate_dtype,
+                        expert_bytes: desc.moe_gate_exp_bytes,
+                    },
+                    (weights, desc.ffn_gate_exps_off),
+                    (weights, desc.ffn_up_exps_off),
+                    (&batch.mixed, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.moe_mid, 0),
+                    nt,
+                    64,
+                    256,
+                );
+                enc.memory_barrier_with_resources(&[&batch.moe_mid, &batch.exp_w, &batch.blk_out]);
 
-                    moe.encode_gate_up_iq2_xxs_grouped(
-                        enc,
-                        &MoeGateUpArgs {
-                            k: 2048,
-                            n_ff: desc.n_ff_exp,
-                            top_k: top_k_exp,
-                            dtype: desc.moe_gate_dtype,
-                            expert_bytes: desc.moe_gate_exp_bytes,
-                        },
-                        (weights, desc.ffn_gate_exps_off),
-                        (weights, desc.ffn_up_exps_off),
-                        (&batch.mixed, 0),
-                        (&batch.moe_grp, 0),
-                        (&batch.moe_mid, 0),
-                        nt,
-                        16,
-                        256,
-                    );
-                    b1(enc, &batch.moe_mid);
-
-                    let dn_args = MoeDownMergeArgs {
+                moe.encode_down_merge_batch(
+                    enc,
+                    &MoeDownMergeArgs {
                         k: desc.n_ff_exp,
                         n: 2048,
                         top_k: top_k_exp,
@@ -2076,83 +2173,18 @@ mod macos {
                         has_shexp: 1,
                         _pad: 0,
                         expert_bytes: desc.moe_down_exp_bytes,
-                    };
-                    moe.encode_down_iq2_xxs_grouped(
-                        enc,
-                        &dn_args,
-                        (weights, desc.ffn_down_exps_off),
-                        (&batch.moe_mid, 0),
-                        (&batch.moe_grp, 0),
-                        (&batch.moe_dn_part, 0),
-                        nt,
-                        32,
-                        256,
-                    );
-                    enc.memory_barrier_with_resources(&[
-                        &batch.moe_dn_part,
-                        &batch.exp_w,
-                        &batch.blk_out,
-                    ]);
-                    moe.encode_down_reduce_add(
-                        enc,
-                        &dn_args,
-                        (&batch.moe_dn_part, 0),
-                        (&batch.exp_w, 0),
-                        (&batch.blk_out, 0),
-                        (&batch.blk_out, 0),
-                        nt,
-                    );
-                    b1(enc, &batch.blk_out);
-                } else {
-                    // 2D-batched sparse MoE gate+up+SiLU across batch
-                    moe.encode_gate_up_silu_batch(
-                        enc,
-                        &MoeGateUpArgs {
-                            k: 2048,
-                            n_ff: desc.n_ff_exp,
-                            top_k: top_k_exp,
-                            dtype: desc.moe_gate_dtype,
-                            expert_bytes: desc.moe_gate_exp_bytes,
-                        },
-                        (weights, desc.ffn_gate_exps_off),
-                        (weights, desc.ffn_up_exps_off),
-                        (&batch.mixed, 0),
-                        (&batch.exp_ids, 0),
-                        (&batch.moe_mid, 0),
-                        nt,
-                        64,
-                        256,
-                    );
-                    enc.memory_barrier_with_resources(&[
-                        &batch.moe_mid,
-                        &batch.exp_w,
-                        &batch.blk_out,
-                    ]);
-
-                    // 2D-batched sparse MoE down+merge across batch
-                    moe.encode_down_merge_batch(
-                        enc,
-                        &MoeDownMergeArgs {
-                            k: desc.n_ff_exp,
-                            n: 2048,
-                            top_k: top_k_exp,
-                            dtype: desc.moe_down_dtype,
-                            has_shexp: 1,
-                            _pad: 0,
-                            expert_bytes: desc.moe_down_exp_bytes,
-                        },
-                        (weights, desc.ffn_down_exps_off),
-                        (&batch.moe_mid, 0),
-                        (&batch.exp_ids, 0),
-                        (&batch.exp_w, 0),
-                        (&batch.blk_out, 0),
-                        (&batch.blk_out, 0),
-                        nt,
-                        128,
-                        128,
-                    );
-                    b1(enc, &batch.blk_out);
-                }
+                    },
+                    (weights, desc.ffn_down_exps_off),
+                    (&batch.moe_mid, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.exp_w, 0),
+                    (&batch.blk_out, 0),
+                    (&batch.blk_out, 0),
+                    nt,
+                    128,
+                    128,
+                );
+                b1(enc, &batch.blk_out);
             }
 
             // Final layer FFN HC_POST + save h_out[0..n_tok] + optional output_hc_norm

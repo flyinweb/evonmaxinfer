@@ -679,23 +679,31 @@ mod macos {
             let extra = tokens.len() - cached_tokens;
             self.token_history.reserve(extra + 64);
 
+            // Double-buffered async prefill pipeline (in-flight = 2): overlaps CPU PLE gather
+            // and command-buffer encoding of chunk `i` with GPU execution of chunk `i - 1`.
+            let mut inflight: [Option<metal::CommandBuffer>; 2] = [None, None];
+            let mut chunk_idx = 0usize;
             let mut off = cached_tokens;
             while off < tokens.len() {
+                let slot = chunk_idx & 1;
+                if let Some(prev) = inflight[slot].take() {
+                    prev.wait_until_completed();
+                }
                 let nb = (tokens.len() - off).min(BATCH_MAX);
                 let is_last = off + nb == tokens.len();
                 let chunk = &tokens[off..off + nb];
                 for &tok in chunk {
                     self.token_history.push(tok as i32);
                 }
-                self.batch.write_token_ids(chunk);
+                self.batch.write_token_ids_slot(slot, chunk);
                 for b in 0..nb {
                     let pe = self.gather_ple(off + b)?;
-                    self.batch.write_ple_emb(b, &pe);
+                    self.batch.write_ple_emb_slot(slot, b, &pe);
                 }
                 let cb = self.ctx.queue().new_command_buffer();
                 let enc =
                     cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                self.state.encode_full_40l_forward_batch(
+                self.state.encode_full_40l_forward_batch_staged(
                     &self.ctx,
                     enc,
                     &self.batch,
@@ -719,13 +727,14 @@ mod macos {
                     } else {
                         BatchLogitsMode::None
                     },
+                    slot,
                 );
                 enc.end_encoding();
 
                 // Sync blk.40 MTP KV cache in the same chunk command buffer using a blit to stage h_in
                 if sync_mtp && off == 0 && nb >= 2 {
                     let m_len = nb - 1;
-                    self.mtp_batch.write_token_ids(&chunk[1..nb]);
+                    self.mtp_batch.write_token_ids_slot(slot, &chunk[1..nb]);
                     let blit = cb.new_blit_command_encoder();
                     blit.copy_from_buffer(
                         &self.batch.h_out_ring,
@@ -744,7 +753,7 @@ mod macos {
                         &self.weights_buf,
                         &self.mtp_offsets,
                         &self.head,
-                        (&self.mtp_batch.token_ids, 0),
+                        (self.mtp_batch.token_ids_buf(slot), 0),
                         (&self.mtp_batch.h_in_batch, 0),
                         (&self.mtp_batch.argmax_out, 0),
                         m_len,
@@ -764,7 +773,7 @@ mod macos {
                     enc_m.end_encoding();
                     self.mtp_pos = m_len;
                 } else if sync_mtp && off > 0 {
-                    self.mtp_batch.write_token_ids(chunk);
+                    self.mtp_batch.write_token_ids_slot(slot, chunk);
                     let blit = cb.new_blit_command_encoder();
                     blit.copy_from_buffer(
                         &self.batch.h_out_ring,
@@ -792,7 +801,7 @@ mod macos {
                         &self.weights_buf,
                         &self.mtp_offsets,
                         &self.head,
-                        (&self.mtp_batch.token_ids, 0),
+                        (self.mtp_batch.token_ids_buf(slot), 0),
                         (&self.mtp_batch.h_in_batch, 0),
                         (&self.mtp_batch.argmax_out, 0),
                         nb,
@@ -813,7 +822,7 @@ mod macos {
                     self.mtp_pos = off - 1 + nb;
                 }
 
-                // Keep h_target[off + nb - 1] in slot 8 (`h_prev`)
+                // Keep h_target[off + nb - 1] in slot BATCH_MAX (`h_prev`)
                 let blit_prev = cb.new_blit_command_encoder();
                 blit_prev.copy_from_buffer(
                     &self.batch.h_out_ring,
@@ -825,8 +834,14 @@ mod macos {
                 blit_prev.end_encoding();
 
                 cb.commit();
-                cb.wait_until_completed();
+                inflight[slot] = Some(cb.to_owned());
                 off += nb;
+                chunk_idx += 1;
+            }
+            for slot_cb in &mut inflight {
+                if let Some(cb) = slot_cb.take() {
+                    cb.wait_until_completed();
+                }
             }
 
             self.seq_pos = tokens.len();

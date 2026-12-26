@@ -12,6 +12,7 @@ pub mod mega;
 pub mod moe;
 pub mod persistent;
 pub mod qwen4;
+pub mod scheduler;
 
 /// Embedded Metal source for `HyperHadamard-256` rotation kernels.
 pub const SHADER_HYPER_HADAMARD: &str = include_str!("../shaders/hyper_hadamard_256.metal");
@@ -40,6 +41,7 @@ pub const SHADER_BATCH: &str = include_str!("../shaders/evon_batch.metal");
 pub use batch::{BatchLogitsMode, BATCH_MAX, SNAP_MAX};
 #[cfg(target_os = "macos")]
 pub use batch::{BatchPipelines, MtpBatchScratch, Qwen4BatchScratch};
+pub use scheduler::{BatchStepPlan, BatchTokenEntry, ContinuousBatchScheduler, SeqPhase, SeqSlot};
 
 #[cfg(target_os = "macos")]
 pub use engine::{GenerateOptions, GenerateOutput, PrefillStats, Qwen4NativeEngine};

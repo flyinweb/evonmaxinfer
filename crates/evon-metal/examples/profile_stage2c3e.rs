@@ -953,57 +953,24 @@ fn main() {
 
         let moe_gu_ms = bench_cb(&ctx, 10, |enc| {
             for desc in &layer_descs {
-                if n_tok >= 4 && desc.moe_gate_dtype == 16 {
-                    moe.encode_moe_group_sort(
-                        enc,
-                        &evon_metal::MoeGroupSortArgs {
-                            n_tok: nt,
-                            top_k: top_k_exp,
-                            n_expert,
-                            _pad: 0,
-                        },
-                        (&batch.exp_ids, 0),
-                        (&batch.moe_grp, 0),
-                    );
-                    enc.memory_barrier_with_resources(&[&batch.moe_grp]);
-                    moe.encode_gate_up_iq2_xxs_grouped(
-                        enc,
-                        &MoeGateUpArgs {
-                            k: 2048,
-                            n_ff: desc.n_ff_exp,
-                            top_k: top_k_exp,
-                            dtype: desc.moe_gate_dtype,
-                            expert_bytes: desc.moe_gate_exp_bytes,
-                        },
-                        (&weights, desc.ffn_gate_exps_off),
-                        (&weights, desc.ffn_up_exps_off),
-                        (&batch.mixed, 0),
-                        (&batch.moe_grp, 0),
-                        (&batch.moe_mid, 0),
-                        nt,
-                        16,
-                        256,
-                    );
-                } else {
-                    moe.encode_gate_up_silu_batch(
-                        enc,
-                        &MoeGateUpArgs {
-                            k: 2048,
-                            n_ff: desc.n_ff_exp,
-                            top_k: top_k_exp,
-                            dtype: desc.moe_gate_dtype,
-                            expert_bytes: desc.moe_gate_exp_bytes,
-                        },
-                        (&weights, desc.ffn_gate_exps_off),
-                        (&weights, desc.ffn_up_exps_off),
-                        (&batch.mixed, 0),
-                        (&batch.exp_ids, 0),
-                        (&batch.moe_mid, 0),
-                        nt,
-                        64,
-                        256,
-                    );
-                }
+                moe.encode_gate_up_silu_batch(
+                    enc,
+                    &MoeGateUpArgs {
+                        k: 2048,
+                        n_ff: desc.n_ff_exp,
+                        top_k: top_k_exp,
+                        dtype: desc.moe_gate_dtype,
+                        expert_bytes: desc.moe_gate_exp_bytes,
+                    },
+                    (&weights, desc.ffn_gate_exps_off),
+                    (&weights, desc.ffn_up_exps_off),
+                    (&batch.mixed, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.moe_mid, 0),
+                    nt,
+                    64,
+                    256,
+                );
             }
         });
 
@@ -1018,43 +985,19 @@ fn main() {
                     _pad: 0,
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
-                if n_tok >= 4 && desc.moe_down_dtype == 16 {
-                    moe.encode_down_iq2_xxs_grouped(
-                        enc,
-                        &dn_args,
-                        (&weights, desc.ffn_down_exps_off),
-                        (&batch.moe_mid, 0),
-                        (&batch.moe_grp, 0),
-                        (&batch.moe_dn_part, 0),
-                        nt,
-                        32,
-                        256,
-                    );
-                    enc.memory_barrier_with_resources(&[&batch.moe_dn_part]);
-                    moe.encode_down_reduce_add(
-                        enc,
-                        &dn_args,
-                        (&batch.moe_dn_part, 0),
-                        (&batch.exp_w, 0),
-                        (&batch.blk_out, 0),
-                        (&batch.blk_out, 0),
-                        nt,
-                    );
-                } else {
-                    moe.encode_down_merge_batch(
-                        enc,
-                        &dn_args,
-                        (&weights, desc.ffn_down_exps_off),
-                        (&batch.moe_mid, 0),
-                        (&batch.exp_ids, 0),
-                        (&batch.exp_w, 0),
-                        (&batch.blk_out, 0),
-                        (&batch.blk_out, 0),
-                        nt,
-                        128,
-                        128,
-                    );
-                }
+                moe.encode_down_merge_batch(
+                    enc,
+                    &dn_args,
+                    (&weights, desc.ffn_down_exps_off),
+                    (&batch.moe_mid, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.exp_w, 0),
+                    (&batch.blk_out, 0),
+                    (&batch.blk_out, 0),
+                    nt,
+                    128,
+                    128,
+                );
             }
         });
 
