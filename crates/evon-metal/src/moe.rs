@@ -428,13 +428,19 @@ impl MoePipelines {
         n_tgs: u64,
         threads_per_tg: u64,
     ) {
-        if args.dtype == 16 {
+        if matches!(args.dtype, 16 | 19 | 29) {
+            let pipe = match args.dtype {
+                16 => &self.gu_iq2_xxs,
+                19 => &self.gu_iq1_s,
+                _ => &self.gu_iq1_m,
+            };
             assert!(
-                threads_per_tg <= self.gu_iq2_xxs.max_total_threads_per_threadgroup(),
-                "gu_iq2_xxs tpg {threads_per_tg} > maxTPG {}",
-                self.gu_iq2_xxs.max_total_threads_per_threadgroup()
+                threads_per_tg <= pipe.max_total_threads_per_threadgroup(),
+                "gu_iq dtype={} tpg {threads_per_tg} > maxTPG {}",
+                args.dtype,
+                pipe.max_total_threads_per_threadgroup()
             );
-            enc.set_compute_pipeline_state(&self.gu_iq2_xxs);
+            enc.set_compute_pipeline_state(pipe);
             enc.set_bytes(
                 0,
                 mem::size_of::<MoeGateUpArgs>() as u64,
@@ -1053,5 +1059,119 @@ mod tests {
         .unwrap();
         assert_eq!(out.len(), n_embd);
         assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn moe_gu_iq_2d_batch_matches_single_token() {
+        let ctx = match EvonMetalContext::new() {
+            Ok(c) => c,
+            Err(MetalError::NoDevice) => return,
+            Err(e) => panic!("Metal init failed: {e}"),
+        };
+        let opts = MTLResourceOptions::StorageModeShared;
+        let k = 2048usize;
+        let n_ff = 64usize;
+        let top_k = 8usize;
+        let n_exp = 16usize;
+        let n_tok = 3usize;
+
+        let x: Vec<f32> = (0..n_tok * k)
+            .map(|i| (i as f32 * 0.013).sin() * 0.25)
+            .collect();
+        let mut exp_ids = vec![0u32; n_tok * 16];
+        for b in 0..n_tok {
+            for s in 0..top_k {
+                exp_ids[b * 16 + s] = ((b * 5 + s * 3) % n_exp) as u32;
+            }
+        }
+        let bx = ctx
+            .device()
+            .new_buffer_with_data(x.as_ptr().cast(), (x.len() * 4) as u64, opts);
+        let bi = ctx.device().new_buffer_with_data(
+            exp_ids.as_ptr().cast(),
+            (exp_ids.len() * 4) as u64,
+            opts,
+        );
+
+        for &(dtype, dt_id, seed) in &[
+            (DType::Iq2Xxs, 16u32, 101u32),
+            (DType::Iq1S, 19u32, 202u32),
+            (DType::Iq1M, 29u32, 303u32),
+        ] {
+            let exp_bytes = (n_ff * (k / 256) * dtype.block_bytes().unwrap()) as u64;
+            let wg = make_iq_matrix(dtype, k, n_ff * n_exp, seed);
+            let wu = make_iq_matrix(dtype, k, n_ff * n_exp, seed + 17);
+            let bwg = ctx
+                .device()
+                .new_buffer_with_data(wg.as_ptr().cast(), wg.len() as u64, opts);
+            let bwu = ctx
+                .device()
+                .new_buffer_with_data(wu.as_ptr().cast(), wu.len() as u64, opts);
+            let bmid_batch = ctx
+                .device()
+                .new_buffer((n_tok * top_k * n_ff * 4) as u64, opts);
+            let bmid_single = ctx.device().new_buffer((top_k * n_ff * 4) as u64, opts);
+            let args = MoeGateUpArgs {
+                k: k as u32,
+                n_ff: n_ff as u32,
+                top_k: top_k as u32,
+                dtype: dt_id,
+                expert_bytes: exp_bytes,
+            };
+
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            ctx.moe().encode_gate_up_silu_batch(
+                enc,
+                &args,
+                (&bwg, 0),
+                (&bwu, 0),
+                (&bx, 0),
+                (&bi, 0),
+                (&bmid_batch, 0),
+                n_tok as u32,
+                64,
+                256,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let batch_out = unsafe {
+                std::slice::from_raw_parts(
+                    bmid_batch.contents().cast::<f32>(),
+                    n_tok * top_k * n_ff,
+                )
+                .to_vec()
+            };
+
+            for b in 0..n_tok {
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                ctx.moe().encode_gate_up_silu(
+                    enc,
+                    &args,
+                    (&bwg, 0),
+                    (&bwu, 0),
+                    (&bx, (b * k * 4) as u64),
+                    (&bi, (b * 16 * 4) as u64),
+                    (&bmid_single, 0),
+                    64,
+                    256,
+                );
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                let single_out = unsafe {
+                    std::slice::from_raw_parts(bmid_single.contents().cast::<f32>(), top_k * n_ff)
+                        .to_vec()
+                };
+                let slice = &batch_out[b * top_k * n_ff..(b + 1) * top_k * n_ff];
+                assert_eq!(
+                    slice,
+                    &single_out[..],
+                    "2D batch mismatch for {dtype:?} tok={b}"
+                );
+            }
+        }
     }
 }

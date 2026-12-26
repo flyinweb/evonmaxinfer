@@ -327,6 +327,18 @@ fn main() {
         ts[ts.len() / 2]
     }
 
+    let use_serial = std::env::var("EVON_SERIAL").as_deref() == Ok("1");
+    let use_fused_b1 = std::env::var("EVON_FUSED_B1").as_deref() == Ok("1");
+    let dispatch_ty = if use_serial {
+        MTLDispatchType::Serial
+    } else {
+        MTLDispatchType::Concurrent
+    };
+    println!(
+        "=== Profiler config: dispatch={:?} skip_barriers={} fused_b1={} ===",
+        dispatch_ty, use_serial, use_fused_b1
+    );
+
     let mut report = serde_json::Map::new();
     for (n_tok, seq_pos, logits_mode) in [
         (1usize, 64u32, BatchLogitsMode::LastOnly),
@@ -342,9 +354,8 @@ fn main() {
             let mut ts = Vec::with_capacity(10);
             for it in 0..13 {
                 let cb = ctx.queue().new_command_buffer();
-                let enc =
-                    cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                state.encode_full_40l_forward_batch(
+                let enc = cb.compute_command_encoder_with_dispatch_type(dispatch_ty);
+                state.encode_full_40l_forward_batch_ex(
                     &ctx,
                     enc,
                     &batch,
@@ -364,6 +375,9 @@ fn main() {
                     rms_eps,
                     if n_tok <= 3 { n_tok - 1 } else { 0 },
                     logits_mode,
+                    0,
+                    use_serial,
+                    use_fused_b1,
                 );
                 enc.end_encoding();
                 cb.commit();

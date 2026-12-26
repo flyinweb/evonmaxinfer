@@ -40,7 +40,8 @@ pub const SHADER_BATCH: &str = include_str!("../shaders/evon_batch.metal");
 
 #[cfg(target_os = "macos")]
 pub use batch::{
-    encode_full_40l_forward_multislot, BatchPipelines, MtpBatchScratch, Qwen4BatchScratch,
+    encode_full_40l_forward_multislot, encode_full_40l_forward_multislot_ex, BatchPipelines,
+    MtpBatchScratch, Qwen4BatchScratch,
 };
 pub use batch::{BatchLogitsMode, BatchSlotRun, BATCH_MAX, MAX_LOGITS_SLOTS, SNAP_MAX};
 pub use scheduler::{BatchStepPlan, BatchTokenEntry, ContinuousBatchScheduler, SeqPhase, SeqSlot};

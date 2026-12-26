@@ -2921,7 +2921,10 @@ impl Qwen4MetalState {
             enc.set_buffer(1, Some(weights), head.output_weight_off);
             enc.set_buffer(2, Some(scratch), off_mixed);
             enc.set_buffer(3, Some(&self.logits), 0);
-            enc.dispatch_thread_groups(MTLSize::new(256, 1, 1), MTLSize::new(256, 1, 1));
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(248_320u32.div_ceil(8)), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
         }
         self.conv_flip = !self.conv_flip;
     }

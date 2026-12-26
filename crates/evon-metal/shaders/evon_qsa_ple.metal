@@ -3162,6 +3162,7 @@ kernel void kernel_evon_qsa_gqa_grouped(
 
     const uint n_kv = args.seq_pos0 + b + 1u;
     const uint n_pool = n_kv / args.kpool;
+    const bool dense_sel = (n_pool <= args.n_top_pool);
     const uint tail_len = n_kv - n_pool * args.kpool;
     const uint n_sel_raw = min(args.n_top_pool, n_pool) * args.kpool + tail_len;
     const uint n_sel_padded = ((n_sel_raw + 31u) / 32u) * 32u;
@@ -3197,7 +3198,7 @@ kernel void kernel_evon_qsa_gqa_grouped(
 
     for (uint s_base = sp * 8u; s_base < n_sel_padded; s_base += n_splits * 8u) {
         const uint s_idx = s_base + sg;
-        const int c = (s_idx < n_sel_padded) ? sel_b[s_idx] : -1;
+        const int c = (s_idx < n_sel_padded) ? (dense_sel ? ((s_idx < n_kv) ? int(s_idx) : -1) : sel_b[s_idx]) : -1;
 
         if (c >= 0) {
             device const uchar *kc = k_head + ulong(c) * kv_elem_bytes;
@@ -3279,7 +3280,7 @@ kernel void kernel_evon_qsa_gqa_grouped(
                 p_max = max(p_max, tg_scores[g * 8u + i]);
             }
             if (p_max == 0.0f) continue;
-            const int cv = sel_b[s_base + i];
+            const int cv = dense_sel ? int(s_base + i) : sel_b[s_base + i];
             device const uchar *vc = v_head + ulong(cv) * kv_elem_bytes;
             float vv;
             if (args.kv_mode == 1u) {
