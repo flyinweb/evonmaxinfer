@@ -15,16 +15,17 @@ on:
 jobs:
   verify-manifest:
     name: Validate experiment manifest & scripts
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64, evon-local]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - name: Validate JSON artifacts and Python syntax
+        env:
+          GATE_TAG: ${{ inputs.tag }}
+          GATE_REF: ${{ inputs.ref_tag }}
         run: |
-          python - <<'PY'
+          python3 - <<'PY'
           import json
+          import os
           from pathlib import Path
           manifest = json.loads(Path("experiments/manifest.json").read_text())
           assert manifest["hard_gates"]["active_core_max_gib"] == 12.0
@@ -32,6 +33,8 @@ jobs:
           for entry in manifest["artifacts"]:
               p = Path(entry["path"])
               assert p.exists(), f"Missing artifact: {p}"
-          print(f"Manifest OK ({len(manifest['artifacts'])} artifacts verified) tag={ '${{ inputs.tag }}' } ref={ '${{ inputs.ref_tag }}' }")
+          tag = os.environ["GATE_TAG"]
+          ref = os.environ["GATE_REF"]
+          print(f"Manifest OK ({len(manifest['artifacts'])} artifacts verified) tag={tag} ref={ref}")
           PY
-          python -m py_compile experiments/scripts/*.py
+          python3 -m py_compile experiments/scripts/*.py

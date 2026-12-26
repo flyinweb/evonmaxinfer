@@ -21,6 +21,8 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, evon-local]
     steps:
       - uses: actions/checkout@v4
+      - name: Ensure cargo bin is on PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Show Rust toolchain
         run: rustc --version && cargo --version
       - name: Check formatting
