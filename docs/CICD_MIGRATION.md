@@ -4,6 +4,12 @@ All repository CI/CD workflows for `flyinweb/evonmaxinfer` run on self-hosted ru
 
 > **Important**: Never commit runner registration tokens, personal paths, or secrets into the repository.
 
+## Security Hardening
+- **Fork PR approval policy**: Enforced as `all_external_contributors` on GitHub (`repos/flyinweb/evonmaxinfer/actions/permissions/fork-pr-contributor-approval`), so every external contributor PR requires explicit maintainer approval before any workflow can run.
+- **SHA-pinned third-party Actions**: All workflow `uses:` references are pinned to immutable 40-character commit SHAs (`actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`, `softprops/action-gh-release`).
+- **Least-privilege permissions**: `.github/workflows/ci.yml` and `.github/workflows/bench-gate.yml` declare `permissions: { contents: read }`; only `.github/workflows/release.yml` declares `contents: write`.
+- **Untrusted fork isolation**: `check-linux-fork-pr` runs on GitHub-hosted `ubuntu-latest` rather than self-hosted local runners.
+
 ## 1. Active Runner Inventory
 
 | ID | Runner Name | Host Runtime | OS / Arch | Labels | Service / Lifecycle |

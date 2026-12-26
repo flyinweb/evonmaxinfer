@@ -12,12 +12,15 @@ on:
         required: true
         default: "wave7c_thin_dense"
 
+permissions:
+  contents: read
+
 jobs:
   verify-manifest:
     name: Validate experiment manifest & scripts
     runs-on: [self-hosted, macOS, ARM64, evon-local]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Validate JSON artifacts and Python syntax
         env:
           GATE_TAG: ${{ inputs.tag }}
