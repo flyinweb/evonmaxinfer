@@ -2413,6 +2413,424 @@ fn main() {
         }
         return;
     }
+    if std::env::var("EVON_AB_4L").as_deref() == Ok("1") {
+        let mut ab = serde_json::Map::new();
+        println!("\n=== Stage 2C-4L A/B 1: B=32 db MMA32 vs 2x2 MMA32 ===");
+        let mut ab1 = serde_json::Map::new();
+        let mm_run = |pso: &metal::ComputePipelineState,
+                      nt: u32,
+                      k: u32,
+                      n: u32,
+                      iters: usize,
+                      is_recr: Option<bool>,
+                      field: &str| {
+            let args = EvbMmArgs {
+                n_tok: nt,
+                k,
+                n,
+                _pad: 0,
+            };
+            bench_cb(&ctx, iters, |enc| {
+                for (i, d) in layer_descs.iter().enumerate() {
+                    if let Some(r) = is_recr {
+                        if (d.is_recr != 0) != r {
+                            continue;
+                        }
+                    }
+                    let (w_off, x_buf, y_buf) = match field {
+                        "gdn_qkvz" => (d.attn_qkv_gate_off, &batch.mixed, &batch.qkvz),
+                        "gdn_out" => (d.ssm_out_off, &batch.gdn_out, &batch.blk_out),
+                        "qsa_qkv" => {
+                            let q = qsa_layers.iter().find(|q| q.layer_idx == i).unwrap();
+                            (q.attn_q_off, &batch.mixed, &batch.q_full)
+                        }
+                        "qsa_out" => {
+                            let q = qsa_layers.iter().find(|q| q.layer_idx == i).unwrap();
+                            (q.attn_out_off, &batch.attn_gated, &batch.blk_out)
+                        }
+                        _ => unreachable!(),
+                    };
+                    enc.set_compute_pipeline_state(pso);
+                    enc.set_bytes(0, 16, (&args as *const EvbMmArgs).cast());
+                    enc.set_buffer(1, Some(&weights), w_off);
+                    enc.set_buffer(2, Some(x_buf), 0);
+                    enc.set_buffer(3, Some(y_buf), 0);
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(u64::from(n.div_ceil(32)), 1, 1),
+                        MTLSize::new(128, 1, 1),
+                    );
+                }
+            })
+        };
+        for (nm, p_old, p_new, k, n, r) in [
+            (
+                "gdn_qkvz",
+                &bt.mm_q4_k_mma32_2x2_b32,
+                &bt.mm_q4_k_mma32_2x2_db_b32,
+                2048u32,
+                12_288u32,
+                Some(true),
+            ),
+            (
+                "gdn_out",
+                &bt.mm_q4_k_mma32_2x2_b32,
+                &bt.mm_q4_k_mma32_2x2_db_b32,
+                4096,
+                2048,
+                Some(true),
+            ),
+            (
+                "qsa_qkv",
+                &bt.mm_q5_k_mma32_2x2_b32,
+                &bt.mm_q5_k_mma32_2x2_db_b32,
+                2048,
+                8192,
+                Some(false),
+            ),
+            (
+                "qsa_out",
+                &bt.mm_q5_k_mma32_2x2_b32,
+                &bt.mm_q5_k_mma32_2x2_db_b32,
+                4096,
+                2048,
+                Some(false),
+            ),
+        ] {
+            let mo = mm_run(p_old, 32, k, n, 12, r, nm);
+            let mn = mm_run(p_new, 32, k, n, 12, r, nm);
+            println!(
+                "  B=32 {nm:10}: 2x2={mo:.3}ms | db={mn:.3}ms ({:+.1}%)",
+                100.0 * (mn - mo) / mo
+            );
+            ab1.insert(nm.into(), json!({"old_ms": mo, "db_ms": mn}));
+        }
+        let up_run = |pso: &metal::ComputePipelineState, nt: u32, iters: usize| {
+            let ua = EvbHcUpArgs {
+                n_tok: nt,
+                n_embd: 2048,
+                hc_mult: 4,
+                hc_lr: 256,
+                inv_hc: 0.25,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            bench_cb(&ctx, iters, |enc| {
+                for d in &layer_descs {
+                    for w_off in [d.hc_attn_up_off, d.hc_ffn_up_off] {
+                        enc.set_compute_pipeline_state(pso);
+                        enc.set_bytes(
+                            0,
+                            std::mem::size_of::<EvbHcUpArgs>() as u64,
+                            (&ua as *const EvbHcUpArgs).cast(),
+                        );
+                        enc.set_buffer(1, Some(&weights), w_off);
+                        enc.set_buffer(2, Some(&batch.lo), 0);
+                        enc.set_buffer(3, Some(&batch.xn), 0);
+                        enc.set_buffer(4, Some(&batch.mixed), 0);
+                        enc.dispatch_thread_groups(
+                            MTLSize::new(2048u64.div_ceil(32), 1, 1),
+                            MTLSize::new(128, 1, 1),
+                        );
+                    }
+                }
+            })
+        };
+        let u_old = up_run(&bt.hc_up_mix_q4_k_mma32_2x2_b32, 32, 12);
+        let u_new = up_run(&bt.hc_up_mix_q4_k_mma32_2x2_db_b32, 32, 12);
+        println!(
+            "  B=32 hc_up_mix : 2x2={u_old:.3}ms | db={u_new:.3}ms ({:+.1}%)",
+            100.0 * (u_new - u_old) / u_old
+        );
+        ab1.insert("hc_up_mix".into(), json!({"old_ms": u_old, "db_ms": u_new}));
+        ab.insert("ab1_b32_db".into(), json!(ab1));
+
+        println!("\n=== Stage 2C-4L A/B 2: B=4 & B=8 hc_up_mix & router+shexp MMA ===");
+        let mut ab2 = serde_json::Map::new();
+        for &nt in &[4u32, 8u32] {
+            let u_sc = bench_cb(&ctx, 12, |enc| {
+                let ua = EvbHcUpArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    hc_lr: 256,
+                    inv_hc: 0.25,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                for d in &layer_descs {
+                    for w_off in [d.hc_attn_up_off, d.hc_ffn_up_off] {
+                        bt.encode_hc_up_mix_batch(
+                            enc,
+                            false,
+                            &ua,
+                            (&weights, w_off),
+                            (&batch.lo, 0),
+                            (&batch.xn, 0),
+                            (&batch.mixed, 0),
+                        );
+                    }
+                }
+            });
+            let u_b8 = up_run(&bt.hc_up_mix_q4_k_mma32_b8, nt, 12);
+            let u_db = up_run(&bt.hc_up_mix_q4_k_mma32_2x2_db_b32, nt, 12);
+            let rs_sc = bench_cb(&ctx, 12, |enc| {
+                let ra = EvbRouterShexpArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    n_expert,
+                    n_ff_shexp: 512,
+                };
+                for d in &layer_descs {
+                    bt.encode_ffn_router_shexp_batch(
+                        enc,
+                        false,
+                        &ra,
+                        (&weights, d.ffn_gate_inp_off),
+                        (&weights, d.ffn_gate_inp_shexp_off),
+                        (&weights, d.ffn_gate_shexp_off),
+                        (&weights, d.ffn_up_shexp_off),
+                        (&batch.mixed, 0),
+                        (&batch.router_logits, 0),
+                        (&batch.shexp_gate, 0),
+                        (&batch.shexp_mid, 0),
+                    );
+                }
+            });
+            let rs_mm = bench_cb(&ctx, 12, |enc| {
+                let ra = EvbRouterShexpArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    n_expert,
+                    n_ff_shexp: 512,
+                };
+                for d in &layer_descs {
+                    enc.set_compute_pipeline_state(&bt.ffn_router_shexp_mma_b32);
+                    enc.set_bytes(0, 16, (&ra as *const EvbRouterShexpArgs).cast());
+                    enc.set_buffer(1, Some(&weights), d.ffn_gate_inp_off);
+                    enc.set_buffer(2, Some(&weights), d.ffn_gate_inp_shexp_off);
+                    enc.set_buffer(3, Some(&weights), d.ffn_gate_shexp_off);
+                    enc.set_buffer(4, Some(&weights), d.ffn_up_shexp_off);
+                    enc.set_buffer(5, Some(&batch.mixed), 0);
+                    enc.set_buffer(6, Some(&batch.router_logits), 0);
+                    enc.set_buffer(7, Some(&batch.shexp_gate), 0);
+                    enc.set_buffer(8, Some(&batch.shexp_mid), 0);
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(u64::from(n_expert.div_ceil(16) + 512u32.div_ceil(16)), 1, 1),
+                        MTLSize::new(128, 1, 1),
+                    );
+                }
+            });
+            let sd_sc = bench_cb(&ctx, 12, |enc| {
+                let ra = EvbRouterShexpArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    n_expert,
+                    n_ff_shexp: 512,
+                };
+                for d in &layer_descs {
+                    bt.encode_ffn_shexp_down_batch(
+                        enc,
+                        false,
+                        &ra,
+                        (&weights, d.ffn_down_shexp_off),
+                        (&batch.shexp_mid, 0),
+                        (&batch.shexp_gate, 0),
+                        (&batch.blk_out, 0),
+                    );
+                }
+            });
+            let sd_mm = bench_cb(&ctx, 12, |enc| {
+                let ra = EvbRouterShexpArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    n_expert,
+                    n_ff_shexp: 512,
+                };
+                for d in &layer_descs {
+                    enc.set_compute_pipeline_state(&bt.ffn_shexp_down_q8_0_mma_b32);
+                    enc.set_bytes(0, 16, (&ra as *const EvbRouterShexpArgs).cast());
+                    enc.set_buffer(1, Some(&weights), d.ffn_down_shexp_off);
+                    enc.set_buffer(2, Some(&batch.shexp_mid), 0);
+                    enc.set_buffer(3, Some(&batch.shexp_gate), 0);
+                    enc.set_buffer(4, Some(&batch.blk_out), 0);
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(2048u64.div_ceil(32), 1, 1),
+                        MTLSize::new(128, 1, 1),
+                    );
+                }
+            });
+            println!("  B={nt} hc_up_mix : scalar={u_sc:.3}ms | mma32_b8={u_b8:.3}ms | db_b32={u_db:.3}ms");
+            println!("  B={nt} router+sh : scalar={rs_sc:.3}ms | mma_b32={rs_mm:.3}ms");
+            println!("  B={nt} shexp_dn  : scalar={sd_sc:.3}ms | mma_b32={sd_mm:.3}ms");
+            ab2.insert(format!("b{nt}"), json!({"hc_up_sc": u_sc, "hc_up_b8": u_b8, "hc_up_db": u_db, "rs_sc": rs_sc, "rs_mm": rs_mm, "sd_sc": sd_sc, "sd_mm": sd_mm}));
+        }
+        ab.insert("ab2_b4_b8".into(), json!(ab2));
+
+        println!("\n=== Stage 2C-4L A/B 3: PLE B=32 BF16 scalar vs mma_b32 ===");
+        if let Some(ref p) = ple_offsets {
+            let desc = &layer_descs[p.layer_idx];
+            let p_sc = bench_cb(&ctx, 12, |enc| {
+                bt.encode_mm_bf16_scalar(
+                    enc,
+                    32,
+                    2048,
+                    8192,
+                    (&weights, p.key_off),
+                    (&batch.ple_emb, 0),
+                    (&batch.q_full, 0),
+                );
+                bt.encode_mm_bf16_scalar(
+                    enc,
+                    32,
+                    2048,
+                    2048,
+                    (&weights, p.value_off),
+                    (&batch.ple_emb, 0),
+                    (&batch.mixed, 0),
+                );
+                enc.memory_barrier_with_resources(&[&batch.q_full, &batch.mixed]);
+                qsa_ple.encode_ple_gate_conv_batch(
+                    enc,
+                    &evon_metal::PleGateConvBatchArgs {
+                        n_tok: 32,
+                        batch_offset: 0,
+                        n_snaps: 0,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        conv_kernel: 4,
+                        ngram_size: 3,
+                        fuse_hc_norm: 1,
+                        rms_eps,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    },
+                    (&batch.q_full, 0),
+                    (&batch.mixed, 0),
+                    (&weights, p.norm_key_off),
+                    (&weights, p.norm_query_off),
+                    (&weights, p.norm_conv_off),
+                    (&weights, p.conv1d_off),
+                    (&weights, desc.hc_attn_norm_off),
+                    (&state.ple_conv_state, 0),
+                    (&batch.res_hc, 0),
+                    (&batch.xn, 0),
+                    (&batch.ple_conv_snap, 0),
+                );
+            });
+            let p_mm = bench_cb(&ctx, 12, |enc| {
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_bf16_f32,
+                    false,
+                    32,
+                    2048,
+                    8192,
+                    (&weights, p.key_off),
+                    (&batch.ple_emb, 0),
+                    (&batch.q_full, 0),
+                );
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_bf16_f32,
+                    false,
+                    32,
+                    2048,
+                    2048,
+                    (&weights, p.value_off),
+                    (&batch.ple_emb, 0),
+                    (&batch.mixed, 0),
+                );
+                enc.memory_barrier_with_resources(&[&batch.q_full, &batch.mixed]);
+                qsa_ple.encode_ple_gate_conv_batch(
+                    enc,
+                    &evon_metal::PleGateConvBatchArgs {
+                        n_tok: 32,
+                        batch_offset: 0,
+                        n_snaps: 0,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        conv_kernel: 4,
+                        ngram_size: 3,
+                        fuse_hc_norm: 1,
+                        rms_eps,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    },
+                    (&batch.q_full, 0),
+                    (&batch.mixed, 0),
+                    (&weights, p.norm_key_off),
+                    (&weights, p.norm_query_off),
+                    (&weights, p.norm_conv_off),
+                    (&weights, p.conv1d_off),
+                    (&weights, desc.hc_attn_norm_off),
+                    (&state.ple_conv_state, 0),
+                    (&batch.res_hc, 0),
+                    (&batch.xn, 0),
+                    (&batch.ple_conv_snap, 0),
+                );
+            });
+            println!(
+                "  B=32 PLE: scalar={p_sc:.3}ms | mma_b32={p_mm:.3}ms ({:+.1}%)",
+                100.0 * (p_mm - p_sc) / p_sc
+            );
+            ab.insert(
+                "ab3_ple_b32".into(),
+                json!({"scalar_ms": p_sc, "mma_ms": p_mm}),
+            );
+        }
+
+        println!("\n=== Stage 2C-4L A/B 4: moe_dn grid sweep ===");
+        let mut ab4 = serde_json::Map::new();
+        for &nt in &[1u32, 2u32, 3u32, 8u32, 32u32] {
+            let mut row = serde_json::Map::new();
+            print!("  moe_dn B={nt:2}: ");
+            for &ng in &[16u64, 32u64, 38u64, 64u64, 76u64, 128u64] {
+                let ms = bench_cb(&ctx, 10, |enc| {
+                    for d in &layer_descs {
+                        moe.encode_down_merge_batch(
+                            enc,
+                            &MoeDownMergeArgs {
+                                k: d.n_ff_exp,
+                                n: 2048,
+                                top_k: top_k_exp,
+                                dtype: d.moe_down_dtype,
+                                has_shexp: 1,
+                                _pad: 0,
+                                expert_bytes: d.moe_down_exp_bytes,
+                            },
+                            (&weights, d.ffn_down_exps_off),
+                            (&batch.moe_mid, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.exp_w, 0),
+                            (&batch.blk_out, 0),
+                            (&batch.blk_out, 0),
+                            nt,
+                            ng,
+                            128,
+                        );
+                    }
+                });
+                print!("{ng}={ms:.3} ");
+                row.insert(format!("{ng}"), json!(ms));
+            }
+            println!();
+            ab4.insert(format!("b{nt}"), json!(row));
+        }
+        ab.insert("ab4_moe_dn".into(), json!(ab4));
+        if let Ok(p) = std::env::var("EVON_AB_4L_OUT") {
+            let pp = PathBuf::from(p);
+            if let Some(par) = pp.parent() {
+                std::fs::create_dir_all(par).ok();
+            }
+            std::fs::write(&pp, serde_json::to_string_pretty(&ab).unwrap()).ok();
+            println!("Wrote {}", pp.display());
+        }
+        return;
+    }
     if std::env::var("EVON_SKIP_SWEEPS").as_deref() == Ok("1") {
         return;
     }
