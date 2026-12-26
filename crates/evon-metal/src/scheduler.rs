@@ -88,16 +88,30 @@ impl ContinuousBatchScheduler {
         prompt_tokens: Vec<u32>,
         max_tokens: usize,
     ) -> Option<usize> {
+        self.admit_with_prefix(request_id, prompt_tokens, 0, max_tokens)
+    }
+
+    /// Admits a new sequence with `cached_prefix_tokens` already loaded into KV/recurrent state.
+    ///
+    /// Clamps `prompt_cursor` so at least the final prompt token is evaluated for logits.
+    pub fn admit_with_prefix(
+        &mut self,
+        request_id: u64,
+        prompt_tokens: Vec<u32>,
+        cached_prefix_tokens: usize,
+        max_tokens: usize,
+    ) -> Option<usize> {
         if prompt_tokens.is_empty() {
             return None;
         }
+        let cursor = cached_prefix_tokens.min(prompt_tokens.len().saturating_sub(1));
         let slot_id = self.slots.iter().position(Option::is_none)?;
         self.slots[slot_id] = Some(SeqSlot {
             slot_id,
             request_id,
             phase: SeqPhase::Prefill,
             prompt_tokens,
-            prompt_cursor: 0,
+            prompt_cursor: cursor,
             last_token: None,
             generated_tokens: 0,
             max_tokens,
@@ -256,6 +270,28 @@ impl ContinuousBatchScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admit_with_prefix_skips_cached_tokens_and_keeps_final_logit() {
+        let mut sched = ContinuousBatchScheduler::new(2, 8, 4);
+        let sid = sched
+            .admit_with_prefix(7, vec![1, 2, 3, 4, 5, 6], 4, 16)
+            .unwrap();
+        assert_eq!(sid, 0);
+        let plan = sched.plan_next_step();
+        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(plan.entries[0].seq_pos, 4);
+        assert_eq!(plan.entries[0].token_id, 5);
+        assert!(!plan.entries[0].wants_logits);
+        assert_eq!(plan.entries[1].seq_pos, 5);
+        assert_eq!(plan.entries[1].token_id, 6);
+        assert!(plan.entries[1].wants_logits);
+
+        // Even if cached_prefix_tokens == prompt.len(), final token still runs.
+        let sid2 = sched.admit_with_prefix(8, vec![10, 20, 30], 3, 16).unwrap();
+        assert_eq!(sid2, 1);
+        assert_eq!(sched.slot(1).unwrap().prompt_cursor, 2);
+    }
 
     #[test]
     fn single_stream_decode_enables_mtp_k2() {

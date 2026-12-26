@@ -108,6 +108,49 @@ impl PagedKvPool {
         Some((pid, false))
     }
 
+    /// Attempts to attach to an existing cached prefix page (`refcount += 1`).
+    ///
+    /// Unlike [`Self::attach_or_alloc_prefix_page`], returns `None` on a cache miss without
+    /// allocating a physical page.
+    pub fn try_attach_prefix_page(&mut self, prefix_hash: u64) -> Option<u32> {
+        let pid = *self.prefix_map.get(&prefix_hash)?;
+        let meta = &mut self.pages[pid as usize];
+        if meta.refcount == 0 {
+            self.lru_queue.retain(|&p| p != pid);
+        }
+        meta.refcount += 1;
+        Some(pid)
+    }
+
+    /// Binds an allocated active page (`refcount > 0`) to `prefix_hash` for zero-copy sharing.
+    ///
+    /// If `prefix_hash` is already cached on a different physical page, attaches to that existing
+    /// page, releases `page_id` (deduplicating), and returns `Some(existing_pid)`.
+    pub fn seal_prefix_page(&mut self, page_id: u32, prefix_hash: u64) -> Option<u32> {
+        let idx = page_id as usize;
+        if self.pages.get(idx)?.refcount == 0 {
+            return None;
+        }
+        if let Some(&existing_pid) = self.prefix_map.get(&prefix_hash) {
+            if existing_pid == page_id {
+                return Some(page_id);
+            }
+            let existing_meta = &mut self.pages[existing_pid as usize];
+            if existing_meta.refcount == 0 {
+                self.lru_queue.retain(|&p| p != existing_pid);
+            }
+            existing_meta.refcount += 1;
+            self.release_page(page_id);
+            return Some(existing_pid);
+        }
+        if let Some(old_h) = self.pages[idx].prefix_hash.take() {
+            self.prefix_map.remove(&old_h);
+        }
+        self.pages[idx].prefix_hash = Some(prefix_hash);
+        self.prefix_map.insert(prefix_hash, page_id);
+        Some(page_id)
+    }
+
     /// Performs copy-on-write fork for a logical page handle.
     ///
     /// If `refcount == 1`, detaches any prefix hash and returns `(page_id, false)` in-place.
@@ -318,5 +361,37 @@ mod tests {
         assert_eq!(pool.active_pages(), 0);
         assert_eq!(pool.free_pages(), 3);
         assert_eq!(pool.cached_prefix_pages(), 0);
+    }
+
+    #[test]
+    fn try_attach_prefix_page_miss_does_not_allocate() {
+        let mut pool = PagedKvPool::with_capacity_pages(2, 2);
+        assert!(pool.try_attach_prefix_page(0xDEAD).is_none());
+        assert_eq!(pool.free_pages(), 2);
+        assert_eq!(pool.active_pages(), 0);
+
+        let (p0, hit) = pool.attach_or_alloc_prefix_page(0xDEAD).unwrap();
+        assert!(!hit);
+        pool.release_page(p0);
+        assert_eq!(pool.cached_prefix_pages(), 1);
+        assert_eq!(pool.try_attach_prefix_page(0xDEAD), Some(p0));
+        assert_eq!(pool.refcount(p0), 1);
+        assert_eq!(pool.cached_prefix_pages(), 0);
+    }
+
+    #[test]
+    fn seal_prefix_page_binds_and_deduplicates() {
+        let mut pool = PagedKvPool::with_capacity_pages(3, 2);
+        let p0 = pool.alloc_page().unwrap();
+        assert_eq!(pool.seal_prefix_page(p0, 0x1001), Some(p0));
+        assert_eq!(pool.seal_prefix_page(p0, 0x1001), Some(p0));
+        assert_eq!(pool.refcount(p0), 1);
+
+        // Sealing another active page with the same hash deduplicates to p0.
+        let p1 = pool.alloc_page().unwrap();
+        assert_eq!(pool.seal_prefix_page(p1, 0x1001), Some(p0));
+        assert_eq!(pool.refcount(p0), 2);
+        assert_eq!(pool.refcount(p1), 0);
+        assert_eq!(pool.free_pages(), 2);
     }
 }

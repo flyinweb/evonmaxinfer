@@ -965,6 +965,11 @@ fn main() {
             }
         });
 
+        let (gu_ng, gu_tpg) = match nt {
+            1 => (128u64, 128u64),
+            2..=8 => (64u64, 256u64),
+            _ => (32u64, 512u64),
+        };
         let moe_gu_ms = bench_cb(&ctx, 10, |enc| {
             for desc in &layer_descs {
                 moe.encode_gate_up_silu_batch(
@@ -982,8 +987,8 @@ fn main() {
                     (&batch.exp_ids, 0),
                     (&batch.moe_mid, 0),
                     nt,
-                    64,
-                    256,
+                    gu_ng,
+                    gu_tpg,
                 );
             }
         });

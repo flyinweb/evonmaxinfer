@@ -100,10 +100,10 @@ mod macos {
     use metal::{Buffer, MTLDispatchType};
 
     use crate::{
-        encode_full_40l_forward_multislot, BatchLogitsMode, BatchSlotRun, BatchTokenEntry,
+        encode_full_40l_forward_multislot_paged, BatchLogitsMode, BatchSlotRun, BatchTokenEntry,
         EvonMetalContext, MetalError, ModelHeadOffsets, MtpBatchScratch, MtpLayerOffsets,
-        MtpMetalState, PersistentMoeLayerDesc, PleLayerOffsets, QsaLayerOffsets, Qwen4BatchScratch,
-        Qwen4MetalState, BATCH_MAX, MAX_LOGITS_SLOTS,
+        MtpMetalState, PagedKvGpuPool, PersistentMoeLayerDesc, PleLayerOffsets, QsaLayerOffsets,
+        Qwen4BatchScratch, Qwen4MetalState, RecurrentPrefixCache, BATCH_MAX, MAX_LOGITS_SLOTS,
     };
 
     use super::{GenerateOptions, GenerateOutput, PrefillStats};
@@ -272,6 +272,12 @@ mod macos {
         pub batch: Qwen4BatchScratch,
         /// Batched `blk.40` MTP scratch + ring snapshot.
         pub mtp_batch: MtpBatchScratch,
+        /// Shared physical GPU KV pool (active when `max_slots > 1`).
+        paged_kv: Option<PagedKvGpuPool>,
+        /// Per-slot logical-to-physical page tables mirroring GPU `slot.page_table`.
+        slot_page_tables: Vec<Vec<u32>>,
+        /// Single-entry hot recurrent prefix snapshot for zero-copy cross-session reuse.
+        prefix_cache: Option<RecurrentPrefixCache>,
         weights_buf: Buffer,
         layer_descs: Vec<PersistentMoeLayerDesc>,
         qsa_layers: Vec<QsaLayerOffsets>,
@@ -339,15 +345,21 @@ mod macos {
             let meta = Qwen4GgufMeta::from_gguf(&s1)?;
             let tokenizer = Qwen4Tokenizer::from_gguf(&s1)?;
             let shard1_gib = (s1.as_bytes().len() as f64) / (1024.0 * 1024.0 * 1024.0);
-            let slot_ctx = if max_slots > 1 {
-                let pool =
-                    evon_kv::PagedKvPool::for_memory_budget(11.6, shard1_gib, 0.28, max_slots);
-                let per_slot = (pool.capacity_tokens() / max_slots) & !63;
-                max_ctx.min(per_slot.max(256))
-            } else {
-                max_ctx
-            };
             let ctx = EvonMetalContext::new()?;
+            let (slot_ctx, paged_pool_opt) = if max_slots > 1 {
+                let mut pool =
+                    evon_kv::PagedKvPool::for_memory_budget(11.6, shard1_gib, 0.345, max_slots);
+                if matches!(kv_mode, QsaKvMode::F16) {
+                    let bytes_per_tok_f16 = meta.n_qsa_layers() * (4 * 512 + 64);
+                    let scaled = (pool.total_pages() * evon_kv::QSA_MTP_KV_BYTES_PER_TOKEN)
+                        / bytes_per_tok_f16.max(1);
+                    pool = evon_kv::PagedKvPool::with_capacity_pages(scaled.max(16), max_slots);
+                }
+                let cap_ctx = max_ctx.min(pool.capacity_tokens() & !63);
+                (cap_ctx.max(256), Some(pool))
+            } else {
+                (max_ctx, None)
+            };
             let zview = ctx.map_zero_copy(s1.as_bytes())?;
             let weights_buf = zview.single_buffer()?;
 
@@ -518,19 +530,47 @@ mod macos {
                 moe_dn_exp_bytes: m_lde / (meta.n_expert as u64),
             };
 
-            let slots: Vec<Qwen4MetalState> = (0..max_slots)
-                .map(|_| {
-                    Qwen4MetalState::new(
-                        ctx.device(),
-                        &layer_descs,
-                        meta.n_gdn_layers(),
-                        meta.n_qsa_layers(),
-                        slot_ctx,
-                        kv_mode,
-                        meta.n_vocab,
-                    )
-                })
-                .collect();
+            let (slots, paged_kv, prefix_cache): (
+                Vec<Qwen4MetalState>,
+                Option<PagedKvGpuPool>,
+                Option<RecurrentPrefixCache>,
+            ) = if let Some(pool) = paged_pool_opt {
+                let ss = (0..max_slots)
+                    .map(|_| {
+                        Qwen4MetalState::new_paged_slot(
+                            ctx.device(),
+                            &layer_descs,
+                            meta.n_gdn_layers(),
+                            meta.n_qsa_layers(),
+                            slot_ctx,
+                            kv_mode,
+                            meta.n_vocab,
+                        )
+                    })
+                    .collect();
+                let gp = PagedKvGpuPool::new(ctx.device(), pool, meta.n_qsa_layers(), kv_mode);
+                let pc = RecurrentPrefixCache::new(
+                    ctx.device(),
+                    meta.n_gdn_layers(),
+                    meta.n_qsa_layers(),
+                );
+                (ss, Some(gp), Some(pc))
+            } else {
+                let ss = (0..max_slots)
+                    .map(|_| {
+                        Qwen4MetalState::new(
+                            ctx.device(),
+                            &layer_descs,
+                            meta.n_gdn_layers(),
+                            meta.n_qsa_layers(),
+                            slot_ctx,
+                            kv_mode,
+                            meta.n_vocab,
+                        )
+                    })
+                    .collect();
+                (ss, None, None)
+            };
             let mtp_state = MtpMetalState::new(ctx.device(), slot_ctx, kv_mode, meta.n_vocab);
             let batch = Qwen4BatchScratch::new(
                 ctx.device(),
@@ -548,6 +588,9 @@ mod macos {
                 mtp_state,
                 batch,
                 mtp_batch,
+                paged_kv,
+                slot_page_tables: (0..max_slots).map(|_| Vec::new()).collect(),
+                prefix_cache,
                 weights_buf,
                 layer_descs,
                 qsa_layers,
@@ -584,15 +627,265 @@ mod macos {
         #[must_use]
         pub fn state_bytes(&self) -> u64 {
             let slots_bytes: u64 = self.slots.iter().map(Qwen4MetalState::state_bytes).sum();
+            let pool_bytes = self.paged_kv.as_ref().map_or(0, PagedKvGpuPool::gpu_bytes);
+            let prefix_bytes = self
+                .prefix_cache
+                .as_ref()
+                .map_or(0, RecurrentPrefixCache::gpu_bytes);
             slots_bytes
+                + pool_bytes
+                + prefix_bytes
                 + self.mtp_state.state_bytes()
                 + self.batch.total_bytes()
                 + self.mtp_batch.total_bytes()
         }
 
+        /// Returns the shared physical GPU KV pool when running in paged multi-slot mode.
+        #[must_use]
+        pub fn paged_kv_pool(&self) -> Option<&PagedKvGpuPool> {
+            self.paged_kv.as_ref()
+        }
+
+        /// Returns the active logical-to-physical page table for `slot_id`.
+        #[must_use]
+        pub fn slot_page_table(&self, slot_id: usize) -> &[u32] {
+            &self.slot_page_tables[slot_id]
+        }
+
+        fn ensure_slot_writable_pages(
+            &mut self,
+            slot_id: usize,
+            start_pos: usize,
+            end_pos: usize,
+        ) -> Result<(), MetalError> {
+            if self.paged_kv.is_none() || end_pos <= start_pos {
+                return Ok(());
+            }
+            let first_lp = start_pos / evon_kv::PAGE_TOKENS;
+            let last_lp = (end_pos - 1) / evon_kv::PAGE_TOKENS;
+            while self.slot_page_tables[slot_id].len() <= last_lp {
+                let lp = self.slot_page_tables[slot_id].len();
+                let pid = self
+                    .paged_kv
+                    .as_mut()
+                    .unwrap()
+                    .pool
+                    .alloc_page()
+                    .ok_or_else(|| MetalError::Runtime("paged KV pool exhausted".into()))?;
+                self.slot_page_tables[slot_id].push(pid);
+                self.slots[slot_id].write_page_table_entry(lp, pid);
+            }
+            for lp in first_lp..=last_lp {
+                let pid = self.slot_page_tables[slot_id][lp];
+                if self.paged_kv.as_ref().unwrap().pool.refcount(pid) > 1 {
+                    let _ = self.cow_fork_slot_page(slot_id, lp)?;
+                }
+            }
+            Ok(())
+        }
+
+        /// Performs copy-on-write fork for `logical_page` in `slot_id`.
+        ///
+        /// Returns `(physical_page_id, did_fork)`.
+        pub fn cow_fork_slot_page(
+            &mut self,
+            slot_id: usize,
+            logical_page: usize,
+        ) -> Result<(u32, bool), MetalError> {
+            let old_pid = *self.slot_page_tables[slot_id]
+                .get(logical_page)
+                .ok_or_else(|| {
+                    MetalError::Runtime(format!(
+                        "slot {slot_id} logical page {logical_page} out of range"
+                    ))
+                })?;
+            let Some(gpu_pool) = self.paged_kv.as_mut() else {
+                return Ok((old_pid, false));
+            };
+            let (new_pid, forked) = gpu_pool
+                .pool
+                .cow_fork_page(old_pid)
+                .ok_or_else(|| MetalError::Runtime("paged KV pool exhausted during CoW".into()))?;
+            if forked {
+                let cb = self.ctx.queue().new_command_buffer();
+                gpu_pool.encode_copy_page(cb, old_pid, new_pid);
+                cb.commit();
+                cb.wait_until_completed();
+                self.slot_page_tables[slot_id][logical_page] = new_pid;
+                self.slots[slot_id].write_page_table_entry(logical_page, new_pid);
+            }
+            Ok((new_pid, forked))
+        }
+
+        /// Seals all full 64-token pages currently in `slot_id` into the shared prefix cache and
+        /// snapshots its recurrent state for zero-copy cross-session reuse.
+        pub fn capture_prefix_snapshot(&mut self, slot_id: usize) -> Result<usize, MetalError> {
+            let (Some(gpu_pool), Some(cache)) =
+                (self.paged_kv.as_mut(), self.prefix_cache.as_mut())
+            else {
+                return Ok(0);
+            };
+            let hist_len = self.slot_histories[slot_id].len();
+            if hist_len < evon_kv::PAGE_TOKENS || !hist_len.is_multiple_of(evon_kv::PAGE_TOKENS) {
+                return Ok(0);
+            }
+            let n_pages = hist_len / evon_kv::PAGE_TOKENS;
+            if self.slot_page_tables[slot_id].len() < n_pages {
+                return Ok(0);
+            }
+            let toks: Vec<u32> = self.slot_histories[slot_id]
+                .iter()
+                .map(|&t| t as u32)
+                .collect();
+            let hashes = RecurrentPrefixCache::chained_page_hashes(&toks);
+            for (lp, &h) in hashes.iter().enumerate() {
+                let pid = self.slot_page_tables[slot_id][lp];
+                if let Some(canon_pid) = gpu_pool.pool.seal_prefix_page(pid, h) {
+                    if canon_pid != pid {
+                        self.slot_page_tables[slot_id][lp] = canon_pid;
+                        self.slots[slot_id].write_page_table_entry(lp, canon_pid);
+                    }
+                }
+            }
+            let slot = &self.slots[slot_id];
+            let live_conv = if !slot.conv_flip {
+                &slot.conv_a
+            } else {
+                &slot.conv_b
+            };
+            let cb = self.ctx.queue().new_command_buffer();
+            let blit = cb.new_blit_command_encoder();
+            blit.copy_from_buffer(
+                &slot.ssm_state,
+                0,
+                &cache.ssm_state,
+                0,
+                cache.ssm_state.length(),
+            );
+            blit.copy_from_buffer(
+                live_conv,
+                0,
+                &cache.conv_state,
+                0,
+                cache.conv_state.length(),
+            );
+            blit.copy_from_buffer(
+                &slot.ple_conv_state,
+                0,
+                &cache.ple_conv_state,
+                0,
+                cache.ple_conv_state.length(),
+            );
+            blit.copy_from_buffer(
+                &slot.idx_k_ring,
+                0,
+                &cache.idx_k_ring,
+                0,
+                cache.idx_k_ring.length(),
+            );
+            blit.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            cache.tokens = toks;
+            cache.page_hashes = hashes;
+            Ok(n_pages)
+        }
+
+        /// Attempts to attach `slot_id` zero-copy to the cached shared prompt prefix.
+        ///
+        /// Returns the number of cached prefix tokens attached (`0` on miss or evicted page).
+        pub fn attach_shared_prefix(
+            &mut self,
+            slot_id: usize,
+            prompt_tokens: &[u32],
+        ) -> Result<usize, MetalError> {
+            let matches = self.prefix_cache.as_ref().is_some_and(|c| {
+                !c.tokens.is_empty()
+                    && prompt_tokens.len() > c.tokens.len()
+                    && prompt_tokens[..c.tokens.len()] == c.tokens[..]
+            });
+            if !matches {
+                return Ok(0);
+            }
+            let hashes = self.prefix_cache.as_ref().unwrap().page_hashes.clone();
+            let mut attached = Vec::with_capacity(hashes.len());
+            if let Some(gpu_pool) = self.paged_kv.as_mut() {
+                for &h in &hashes {
+                    if let Some(pid) = gpu_pool.pool.try_attach_prefix_page(h) {
+                        attached.push(pid);
+                    } else {
+                        for pid in attached {
+                            gpu_pool.pool.release_page(pid);
+                        }
+                        return Ok(0);
+                    }
+                }
+            } else {
+                return Ok(0);
+            }
+
+            // Release any prior slot pages/history now that all prefix pages are pinned.
+            self.reset_slot(slot_id);
+            for (lp, &pid) in attached.iter().enumerate() {
+                self.slots[slot_id].write_page_table_entry(lp, pid);
+            }
+            self.slot_page_tables[slot_id] = attached;
+
+            let cache = self.prefix_cache.as_ref().unwrap();
+            let slot = &mut self.slots[slot_id];
+            let cb = self.ctx.queue().new_command_buffer();
+            let blit = cb.new_blit_command_encoder();
+            blit.copy_from_buffer(
+                &cache.ssm_state,
+                0,
+                &slot.ssm_state,
+                0,
+                cache.ssm_state.length(),
+            );
+            blit.copy_from_buffer(
+                &cache.conv_state,
+                0,
+                &slot.conv_a,
+                0,
+                cache.conv_state.length(),
+            );
+            blit.copy_from_buffer(
+                &cache.ple_conv_state,
+                0,
+                &slot.ple_conv_state,
+                0,
+                cache.ple_conv_state.length(),
+            );
+            blit.copy_from_buffer(
+                &cache.idx_k_ring,
+                0,
+                &slot.idx_k_ring,
+                0,
+                cache.idx_k_ring.length(),
+            );
+            blit.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            slot.conv_flip = false;
+
+            let cached_len = cache.tokens.len();
+            self.slot_histories[slot_id] = cache.tokens.iter().map(|&t| t as i32).collect();
+            if slot_id == 0 {
+                self.seq_pos = cached_len;
+            }
+            Ok(cached_len)
+        }
+
         /// Resets recurrent and KV cache state for a single concurrent slot.
         pub fn reset_slot(&mut self, slot_id: usize) {
             assert!(slot_id < self.slots.len(), "slot_id out of range");
+            if let Some(gpu_pool) = self.paged_kv.as_mut() {
+                for pid in self.slot_page_tables[slot_id].drain(..) {
+                    gpu_pool.pool.release_page(pid);
+                }
+            } else {
+                self.slot_page_tables[slot_id].clear();
+            }
             self.slots[slot_id].reset();
             self.slot_histories[slot_id].clear();
             if slot_id == 0 {
@@ -778,6 +1071,14 @@ mod macos {
                 )));
             }
 
+            for run in &runs {
+                self.ensure_slot_writable_pages(
+                    run.slot_id,
+                    run.seq_pos as usize,
+                    (run.seq_pos as usize) + run.len,
+                )?;
+            }
+
             let packed_toks: Vec<u32> = packed_entries.iter().map(|e| e.token_id).collect();
             self.batch.write_token_ids(&packed_toks);
             for (b_idx, e) in packed_entries.iter().enumerate() {
@@ -793,7 +1094,7 @@ mod macos {
             self.live_h_prev_valid = false;
             let cb = self.ctx.queue().new_command_buffer();
             let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-            encode_full_40l_forward_multislot(
+            encode_full_40l_forward_multislot_paged(
                 &self.ctx,
                 enc,
                 &mut self.slots,
@@ -812,6 +1113,8 @@ mod macos {
                 self.meta.n_expert as u32,
                 self.meta.n_expert_used as u32,
                 self.meta.rms_eps,
+                false,
+                self.paged_kv.as_ref(),
             );
             enc.end_encoding();
             cb.commit();
@@ -887,6 +1190,7 @@ mod macos {
             };
             self.live_h_prev_valid = false;
             let extra = tokens.len() - cached_tokens;
+            self.ensure_slot_writable_pages(0, cached_tokens, tokens.len())?;
             self.slot_histories[0].reserve(extra + 64);
 
             // Double-buffered async prefill pipeline (in-flight = 2): overlaps CPU PLE gather
@@ -913,7 +1217,9 @@ mod macos {
                 let cb = self.ctx.queue().new_command_buffer();
                 let enc =
                     cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                self.slots[0].encode_full_40l_forward_batch_staged(
+                let pt_buf = self.slots[0].page_table.clone();
+                let paged_arg = self.paged_kv.as_ref().map(|p| (p, pt_buf.as_ref()));
+                self.slots[0].encode_full_40l_forward_batch_paged(
                     &self.ctx,
                     enc,
                     &self.batch,
@@ -938,6 +1244,9 @@ mod macos {
                         BatchLogitsMode::None
                     },
                     slot,
+                    false,
+                    false,
+                    paged_arg,
                 );
                 enc.end_encoding();
 
@@ -1077,13 +1386,16 @@ mod macos {
                 )));
             }
             let pos = self.seq_pos;
+            self.ensure_slot_writable_pages(0, pos, pos + 1)?;
             self.slot_histories[0].push(token as i32);
             self.batch.write_token_ids(&[token]);
             let pe = self.gather_ple(pos)?;
             self.batch.write_ple_emb(0, &pe);
             let cb = self.ctx.queue().new_command_buffer();
             let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-            self.slots[0].encode_full_40l_forward_batch(
+            let pt_buf = self.slots[0].page_table.clone();
+            let paged_arg = self.paged_kv.as_ref().map(|p| (p, pt_buf.as_ref()));
+            self.slots[0].encode_full_40l_forward_batch_paged(
                 &self.ctx,
                 enc,
                 &self.batch,
@@ -1103,6 +1415,10 @@ mod macos {
                 self.meta.rms_eps,
                 0,
                 BatchLogitsMode::LastOnly,
+                0,
+                false,
+                false,
+                paged_arg,
             );
             enc.end_encoding();
             cb.commit();
@@ -1122,13 +1438,16 @@ mod macos {
                 )));
             }
             let pos = self.seq_pos;
+            self.ensure_slot_writable_pages(0, pos, pos + 1)?;
             self.slot_histories[0].push(token as i32);
             self.batch.write_token_ids(&[token]);
             let pe = self.gather_ple(pos)?;
             self.batch.write_ple_emb(0, &pe);
             let cb = self.ctx.queue().new_command_buffer();
             let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-            self.slots[0].encode_full_40l_forward_batch(
+            let pt_buf = self.slots[0].page_table.clone();
+            let paged_arg = self.paged_kv.as_ref().map(|p| (p, pt_buf.as_ref()));
+            self.slots[0].encode_full_40l_forward_batch_paged(
                 &self.ctx,
                 enc,
                 &self.batch,
@@ -1148,6 +1467,10 @@ mod macos {
                 self.meta.rms_eps,
                 0,
                 BatchLogitsMode::LastOnly,
+                0,
+                false,
+                false,
+                paged_arg,
             );
             enc.end_encoding();
             cb.commit();
@@ -1644,6 +1967,7 @@ mod macos {
                     {
                         // Single-token target step via batch path (keeps h_out_ring[0] valid)
                         let p = self.seq_pos;
+                        self.ensure_slot_writable_pages(0, p, p + 1)?;
                         self.slot_histories[0].push(last_tok as i32);
                         self.batch.write_token_ids(&[last_tok]);
                         let pe = self.gather_ple(p)?;
@@ -1652,7 +1976,9 @@ mod macos {
                         let enc = cb.compute_command_encoder_with_dispatch_type(
                             MTLDispatchType::Concurrent,
                         );
-                        self.slots[0].encode_full_40l_forward_batch(
+                        let pt_buf = self.slots[0].page_table.clone();
+                        let paged_arg = self.paged_kv.as_ref().map(|p| (p, pt_buf.as_ref()));
+                        self.slots[0].encode_full_40l_forward_batch_paged(
                             &self.ctx,
                             enc,
                             &self.batch,
@@ -1672,6 +1998,10 @@ mod macos {
                             self.meta.rms_eps,
                             0,
                             BatchLogitsMode::LastOnly,
+                            0,
+                            false,
+                            false,
+                            paged_arg,
                         );
                         enc.end_encoding();
                         cb.commit();
@@ -1712,6 +2042,7 @@ mod macos {
                     self.live_h_prev_valid = false;
                     let p = self.seq_pos;
                     let n_ver = k_eff + 1;
+                    self.ensure_slot_writable_pages(0, p, p + n_ver)?;
                     let mut ver_toks = Vec::with_capacity(n_ver);
                     ver_toks.push(last_tok);
                     for &(dt, _) in &drafts {
@@ -1726,7 +2057,9 @@ mod macos {
                     let cb = self.ctx.queue().new_command_buffer();
                     let enc =
                         cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                    self.slots[0].encode_full_40l_forward_batch(
+                    let pt_buf = self.slots[0].page_table.clone();
+                    let paged_arg = self.paged_kv.as_ref().map(|p| (p, pt_buf.as_ref()));
+                    self.slots[0].encode_full_40l_forward_batch_paged(
                         &self.ctx,
                         enc,
                         &self.batch,
@@ -1746,6 +2079,10 @@ mod macos {
                         self.meta.rms_eps,
                         k_eff,
                         BatchLogitsMode::All,
+                        0,
+                        false,
+                        false,
+                        paged_arg,
                     );
                     enc.end_encoding();
                     cb.commit();

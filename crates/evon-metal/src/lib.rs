@@ -40,8 +40,8 @@ pub const SHADER_BATCH: &str = include_str!("../shaders/evon_batch.metal");
 
 #[cfg(target_os = "macos")]
 pub use batch::{
-    encode_full_40l_forward_multislot, encode_full_40l_forward_multislot_ex, BatchPipelines,
-    MtpBatchScratch, Qwen4BatchScratch,
+    encode_full_40l_forward_multislot, encode_full_40l_forward_multislot_ex,
+    encode_full_40l_forward_multislot_paged, BatchPipelines, MtpBatchScratch, Qwen4BatchScratch,
 };
 pub use batch::{BatchLogitsMode, BatchSlotRun, BATCH_MAX, MAX_LOGITS_SLOTS, SNAP_MAX};
 pub use scheduler::{BatchStepPlan, BatchTokenEntry, ContinuousBatchScheduler, SeqPhase, SeqSlot};
@@ -60,10 +60,11 @@ pub use persistent::{PersistentDecodeArgs, PersistentLayerDesc, PersistentPipeli
 #[cfg(target_os = "macos")]
 pub use qwen4::{
     CopyArgs, GdnFastArgs, GdnQkvzBaArgs, HcDownFastArgs, HcDownQ4KArgs, ModelHeadOffsets,
-    MtpEhArgs, MtpLayerOffsets, MtpMetalState, OutputHcArgs, PleGateConvArgs, PleLayerOffsets,
-    PleProjArgs, QsaAttnArgs, QsaAttnBatchArgs, QsaIdxScoreArgs, QsaIdxScoreBatchArgs,
-    QsaLayerOffsets, QsaOutArgs, QsaPlePipelines, QsaPrepArgs, QsaPrepBatchArgs, QsaProjArgs,
-    QsaSelArgs, QsaSelBatchArgs, Qwen4MetalState, RouterShexpArgs, SsmOutEvdnArgs, TokEmbdArgs,
+    MtpEhArgs, MtpLayerOffsets, MtpMetalState, OutputHcArgs, PagedKvGpuPool, PleGateConvArgs,
+    PleLayerOffsets, PleProjArgs, QsaAttnArgs, QsaAttnBatchArgs, QsaIdxScoreArgs,
+    QsaIdxScoreBatchArgs, QsaLayerOffsets, QsaOutArgs, QsaPlePipelines, QsaPrepArgs,
+    QsaPrepBatchArgs, QsaProjArgs, QsaSelArgs, QsaSelBatchArgs, Qwen4MetalState,
+    RecurrentPrefixCache, RouterShexpArgs, SsmOutEvdnArgs, TokEmbdArgs,
 };
 
 /// Errors returned by Metal initialization, shader compilation, or kernel dispatch.

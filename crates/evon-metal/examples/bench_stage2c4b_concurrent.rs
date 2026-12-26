@@ -477,6 +477,233 @@ fn main() {
         "  overlap_steps={overlap_steps} | starvation_steps={starvation_steps} | decode_parity={t2_parity}/3 | ITL(ms) min={itl_min:.1} med={itl_med:.1} max={itl_max:.1}"
     );
 
+    // -----------------------------------------------------------------------
+    // Test 3: Paged-KV 82,944 Ctx + Zero-Copy Cross-Session Prefix Sharing + CoW Fork
+    // -----------------------------------------------------------------------
+    println!("\n=== Test 3: Paged-KV 82,944 Ctx + Prefix Page Sharing + CoW Fork ===");
+    assert_eq!(
+        engine.max_ctx(),
+        82_944,
+        "expected full 82,944 ctx per slot in 4-way paged mode, got {}",
+        engine.max_ctx()
+    );
+    let shared_sys = "You are an expert Rust systems engineer building a low-latency Apple Silicon Metal inference engine. ".repeat(18);
+    let shared_prefix_toks: Vec<u32> = engine
+        .tokenizer
+        .encode(&shared_sys, true)
+        .into_iter()
+        .take(192)
+        .collect();
+    assert_eq!(
+        shared_prefix_toks.len(),
+        192,
+        "expected exactly 192 shared prefix tokens (3 pages)"
+    );
+    let suffixes = [
+        "Write a Rust function fn fib(n: u32) -> u32.",
+        "Explain RAII in one short paragraph.",
+        "Write a Rust struct Point { x: f32, y: f32 } with dot().",
+        "List three benefits of unified memory on Apple Silicon.",
+    ];
+    let t3_prompts: Vec<Vec<u32>> = suffixes
+        .iter()
+        .map(|s| {
+            let mut v = shared_prefix_toks.clone();
+            v.extend(engine.tokenizer.encode(s, false));
+            v
+        })
+        .collect();
+    let t3_max_tok = 24usize;
+
+    let mut t3_ref_ids: Vec<Vec<u32>> = Vec::with_capacity(4);
+    for ids in &t3_prompts {
+        engine.reset_slot(0);
+        let out = engine
+            .generate_with_callback(
+                ids,
+                &GenerateOptions {
+                    max_tokens: t3_max_tok,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: 0,
+                    presence_penalty: 0.0,
+                    mtp_draft_k: 0,
+                    adaptive_mtp: false,
+                    reasoning_budget: None,
+                    seed: Some(42),
+                },
+                |_, _| {},
+            )
+            .expect("t3 serial ref");
+        t3_ref_ids.push(out.token_ids);
+    }
+
+    // Prefill the 192-token shared prefix once into slot 0 and seal/snapshot its 3 pages.
+    engine.reset();
+    for chunk_start in (0..shared_prefix_toks.len()).step_by(32) {
+        let end = (chunk_start + 32).min(shared_prefix_toks.len());
+        let entries: Vec<BatchTokenEntry> = (chunk_start..end)
+            .map(|p| BatchTokenEntry {
+                slot_id: 0,
+                seq_pos: p as u32,
+                token_id: shared_prefix_toks[p],
+                wants_logits: false,
+            })
+            .collect();
+        let _ = engine
+            .step_multislot(&entries, false)
+            .expect("t3 prefill prefix");
+    }
+    let sealed_pages = engine
+        .capture_prefix_snapshot(0)
+        .expect("capture prefix snapshot");
+    assert_eq!(sealed_pages, 3, "expected 3 sealed prefix pages");
+
+    // Attach all 4 slots zero-copy to the same 3 physical pages.
+    let mut attached_counts = [0usize; 4];
+    for (sid, t3_prompt) in t3_prompts.iter().enumerate().take(4) {
+        let cached = engine
+            .attach_shared_prefix(sid, t3_prompt)
+            .expect("attach shared prefix");
+        assert_eq!(cached, 192, "slot {sid} expected 192 cached prefix tokens");
+        attached_counts[sid] = cached;
+    }
+    let (active_pages_shared, refcount_p0_shared, old_p0, total_pool_pages, pool_cap_tokens) = {
+        let gp = engine.paged_kv_pool().expect("paged KV pool active");
+        let p0 = engine.slot_page_table(0)[0];
+        for sid in 1..4 {
+            assert_eq!(
+                engine.slot_page_table(sid)[0..3],
+                engine.slot_page_table(0)[0..3],
+                "slots must share identical physical pages"
+            );
+        }
+        (
+            gp.pool.active_pages(),
+            gp.pool.refcount(p0),
+            p0,
+            gp.total_pages(),
+            gp.pool.capacity_tokens(),
+        )
+    };
+    assert_eq!(active_pages_shared, 3, "expected 3 shared physical pages");
+    assert_eq!(
+        refcount_p0_shared, 4,
+        "expected refcount=4 on shared page 0"
+    );
+
+    // Run 4-way concurrent decode starting from cached prefix cursor 192.
+    let mut sched3 = ContinuousBatchScheduler::new(4, 32, 16);
+    let mut t3_conc_ids: Vec<Vec<u32>> = vec![Vec::new(); 4];
+    for (sid, t3_prompt) in t3_prompts.iter().enumerate().take(4) {
+        let got = sched3
+            .admit_with_prefix((sid + 1) as u64, t3_prompt.clone(), 192, t3_max_tok)
+            .expect("t3 admit_with_prefix");
+        assert_eq!(got, sid);
+    }
+    while sched3.active_slots() > 0 {
+        let plan = sched3.plan_next_step();
+        let outs = engine
+            .step_multislot(&plan.entries, false)
+            .expect("t3 multislot step");
+        let mut commits = Vec::with_capacity(outs.len());
+        for (slot_id, tok, _) in outs {
+            let is_eos = engine.tokenizer.is_eos(tok);
+            if !is_eos {
+                t3_conc_ids[slot_id].push(tok);
+            }
+            commits.push((slot_id, tok, is_eos));
+        }
+        let _ = sched3.commit_step(&plan, &commits);
+        peak_phys_gib = peak_phys_gib.max(Qwen4NativeEngine::phys_footprint_gib());
+    }
+    let mut t3_parity = 0usize;
+    for i in 0..4 {
+        if t3_conc_ids[i] == t3_ref_ids[i] {
+            t3_parity += 1;
+        } else {
+            let diff_pos = t3_conc_ids[i]
+                .iter()
+                .zip(t3_ref_ids[i].iter())
+                .position(|(a, b)| a != b);
+            println!(
+                "  [T3 MISMATCH slot {i}] len_conc={} len_ref={} first_diff={diff_pos:?}",
+                t3_conc_ids[i].len(),
+                t3_ref_ids[i].len()
+            );
+        }
+    }
+
+    // Verify CoW fork on shared page 0 of slot 1 across all 10 QSA layers.
+    let (new_p0, did_fork) = engine.cow_fork_slot_page(1, 0).expect("cow fork");
+    assert!(did_fork, "expected CoW fork on refcount=4 page");
+    assert_ne!(
+        new_p0, old_p0,
+        "CoW fork must allocate a distinct physical page"
+    );
+    let (cow_old_rc, cow_new_rc, cow_bit_exact) = {
+        let gp = engine.paged_kv_pool().expect("paged KV pool");
+        let old_rc = gp.pool.refcount(old_p0);
+        let new_rc = gp.pool.refcount(new_p0);
+        let page_kv_bytes = evon_kv::PAGE_TOKENS * gp.kv_elem_bytes as usize;
+        let kv_layer_bytes = gp.kv_layer_bytes() as usize;
+        let phys_max_ctx = gp.phys_max_ctx();
+        let page_pool_bytes = (evon_kv::PAGE_TOKENS / 4) * 128 * 2;
+        let pool_layer_bytes = gp.pooled_layer_bytes() as usize;
+        let mut exact = true;
+        for qs in 0..gp.n_qsa {
+            for kh in 0..2 {
+                let base = qs * kv_layer_bytes + kh * phys_max_ctx * gp.kv_elem_bytes as usize;
+                for buf in [&gp.kv_k, &gp.kv_v] {
+                    let p = buf.contents().cast::<u8>();
+                    let sa = unsafe {
+                        std::slice::from_raw_parts(
+                            p.add(base + (old_p0 as usize) * page_kv_bytes),
+                            page_kv_bytes,
+                        )
+                    };
+                    let sb = unsafe {
+                        std::slice::from_raw_parts(
+                            p.add(base + (new_p0 as usize) * page_kv_bytes),
+                            page_kv_bytes,
+                        )
+                    };
+                    if sa != sb {
+                        exact = false;
+                    }
+                }
+            }
+            let p_base = qs * pool_layer_bytes;
+            let ptr = gp.idx_k_pooled.contents().cast::<u8>();
+            let pa = unsafe {
+                std::slice::from_raw_parts(
+                    ptr.add(p_base + (old_p0 as usize) * page_pool_bytes),
+                    page_pool_bytes,
+                )
+            };
+            let pb = unsafe {
+                std::slice::from_raw_parts(
+                    ptr.add(p_base + (new_p0 as usize) * page_pool_bytes),
+                    page_pool_bytes,
+                )
+            };
+            if pa != pb {
+                exact = false;
+            }
+        }
+        (old_rc, new_rc, exact)
+    };
+    assert_eq!(cow_old_rc, 3);
+    assert_eq!(cow_new_rc, 1);
+    assert!(
+        cow_bit_exact,
+        "CoW fork page bytes differed across QSA layers"
+    );
+    println!(
+        "  slot_ctx={} | pool_pages={total_pool_pages} ({pool_cap_tokens} tok) | active_shared={active_pages_shared} (rc={refcount_p0_shared}) | prefix_parity={t3_parity}/4 | cow_fork=({old_p0}->{new_p0}, rc={cow_old_rc}/{cow_new_rc}, bit_exact={cow_bit_exact})",
+        engine.max_ctx(),
+    );
+
     let swap_after = swap_used_mb();
     let swap_delta_mb = (swap_after - swap_before).max(0.0);
     let active_core_gib = shard1_gib + peak_phys_gib;
@@ -532,6 +759,24 @@ fn main() {
             "decode_itl_min_ms": itl_min,
             "decode_itl_median_ms": itl_med,
             "decode_itl_max_ms": itl_max,
+        },
+        "test3_paged_kv_prefix_sharing_cow": {
+            "slot_ctx": engine.max_ctx(),
+            "total_pool_pages": total_pool_pages,
+            "pool_capacity_tokens": pool_cap_tokens,
+            "shared_prefix_tokens": 192,
+            "sealed_pages": sealed_pages,
+            "attached_counts": attached_counts,
+            "active_pages_while_shared": active_pages_shared,
+            "shared_page0_refcount": refcount_p0_shared,
+            "parity_passed": t3_parity,
+            "parity_total": 4,
+            "cow_old_page_id": old_p0,
+            "cow_new_page_id": new_p0,
+            "cow_did_fork": did_fork,
+            "cow_old_refcount": cow_old_rc,
+            "cow_new_refcount": cow_new_rc,
+            "cow_bit_exact_all_10_qsa": cow_bit_exact,
         }
     });
 
@@ -553,6 +798,7 @@ fn main() {
     );
     assert_eq!(starvation_steps, 0, "decode starvation detected");
     assert_eq!(t2_parity, 3, "3/3 mixed decode parity failed");
+    assert_eq!(t3_parity, 4, "4/4 prefix-shared paged-KV parity failed");
     assert!(
         active_core_gib <= 12.0,
         "active_core_gib {active_core_gib:.3} exceeded 12.0 GiB"

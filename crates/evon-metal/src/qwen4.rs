@@ -8,8 +8,8 @@ use std::mem;
 use evon_core::QsaKvMode;
 #[cfg(target_os = "macos")]
 use metal::{
-    Buffer, BufferRef, ComputeCommandEncoderRef, ComputePipelineState, DeviceRef, Library,
-    MTLResourceOptions, MTLSize,
+    Buffer, BufferRef, CommandBufferRef, ComputeCommandEncoderRef, ComputePipelineState, DeviceRef,
+    Library, MTLResourceOptions, MTLSize,
 };
 
 #[cfg(target_os = "macos")]
@@ -649,6 +649,16 @@ pub struct QsaPlePipelines {
     pub ffn_router_shexp_q4_k: ComputePipelineState,
     /// `Q4_K` shared expert down projection (`blk.40`).
     pub ffn_shexp_down_q4_k: ComputePipelineState,
+    /// Paged-KV single-token QSA prep (`page_table` indirection).
+    pub qsa_prep_paged: ComputePipelineState,
+    /// Paged-KV 2D parallel batched QSA prep (`page_table` indirection).
+    pub qsa_prep_batch_paged: ComputePipelineState,
+    /// Paged-KV 2D parallel batched QSA indexer pool scoring (`page_table` indirection).
+    pub qsa_idx_score_batch_paged: ComputePipelineState,
+    /// Paged-KV split-KV Flash-Decoding GQA (`page_table` indirection).
+    pub qsa_gqa_decode_paged: ComputePipelineState,
+    /// Paged-KV shared-KV grouped GQA Flash-Decoding (`page_table` indirection).
+    pub qsa_gqa_grouped_paged: ComputePipelineState,
 }
 
 #[cfg(target_os = "macos")]
@@ -698,6 +708,11 @@ impl QsaPlePipelines {
             qsa_out_proj_q4_k: make("kernel_evon_qsa_out_proj_q4_k")?,
             ffn_router_shexp_q4_k: make("kernel_evon_ffn_router_shexp_q4_k")?,
             ffn_shexp_down_q4_k: make("kernel_evon_ffn_shexp_down_q4_k")?,
+            qsa_prep_paged: make("kernel_evon_qsa_prep_paged")?,
+            qsa_prep_batch_paged: make("kernel_evon_qsa_prep_batch_paged")?,
+            qsa_idx_score_batch_paged: make("kernel_evon_qsa_idx_score_batch_paged")?,
+            qsa_gqa_decode_paged: make("kernel_evon_qsa_gqa_decode_paged")?,
+            qsa_gqa_grouped_paged: make("kernel_evon_qsa_gqa_grouped_paged")?,
         })
     }
 
@@ -1137,6 +1152,55 @@ impl QsaPlePipelines {
         enc.dispatch_thread_groups(MTLSize::new(n_tgs, 1, 1), MTLSize::new(256, 1, 1));
     }
 
+    /// Encodes paged-KV single-token QSA norm, IMRoPE, Hadamard-256, KV store, and k-pool update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_qsa_prep_paged(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaPrepArgs,
+        q_full_in: (&BufferRef, u64),
+        k_in: (&BufferRef, u64),
+        v_in: (&BufferRef, u64),
+        idx_q_in: (&BufferRef, u64),
+        idx_k_ring: (&BufferRef, u64),
+        q_norm_w: (&BufferRef, u64),
+        k_norm_w: (&BufferRef, u64),
+        iq_norm_w: (&BufferRef, u64),
+        ik_norm_w: (&BufferRef, u64),
+        q_out: (&BufferRef, u64),
+        gate_out: (&BufferRef, u64),
+        idx_q_out: (&BufferRef, u64),
+        kv_k_cache: (&BufferRef, u64),
+        kv_v_cache: (&BufferRef, u64),
+        idx_k_pooled: (&BufferRef, u64),
+        page_table: (&BufferRef, u64),
+    ) {
+        let n_tgs = u64::from(args.n_head + 2 * args.n_head_kv + args.n_idx_head + 1);
+        enc.set_compute_pipeline_state(&self.qsa_prep_paged);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaPrepArgs>() as u64,
+            (args as *const QsaPrepArgs).cast(),
+        );
+        enc.set_buffer(1, Some(q_full_in.0), q_full_in.1);
+        enc.set_buffer(2, Some(k_in.0), k_in.1);
+        enc.set_buffer(3, Some(v_in.0), v_in.1);
+        enc.set_buffer(4, Some(idx_q_in.0), idx_q_in.1);
+        enc.set_buffer(5, Some(idx_k_ring.0), idx_k_ring.1);
+        enc.set_buffer(6, Some(q_norm_w.0), q_norm_w.1);
+        enc.set_buffer(7, Some(k_norm_w.0), k_norm_w.1);
+        enc.set_buffer(8, Some(iq_norm_w.0), iq_norm_w.1);
+        enc.set_buffer(9, Some(ik_norm_w.0), ik_norm_w.1);
+        enc.set_buffer(10, Some(q_out.0), q_out.1);
+        enc.set_buffer(11, Some(gate_out.0), gate_out.1);
+        enc.set_buffer(12, Some(idx_q_out.0), idx_q_out.1);
+        enc.set_buffer(13, Some(kv_k_cache.0), kv_k_cache.1);
+        enc.set_buffer(14, Some(kv_v_cache.0), kv_v_cache.1);
+        enc.set_buffer(15, Some(idx_k_pooled.0), idx_k_pooled.1);
+        enc.set_buffer(16, Some(page_table.0), page_table.1);
+        enc.dispatch_thread_groups(MTLSize::new(n_tgs, 1, 1), MTLSize::new(256, 1, 1));
+    }
+
     /// Encodes QSA indexer pool scoring.
     pub fn encode_qsa_idx_score(
         &self,
@@ -1211,6 +1275,60 @@ impl QsaPlePipelines {
         );
     }
 
+    /// Encodes paged-KV 2D parallel batched QSA prep using `page_table` indirection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_qsa_prep_batch_paged(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaPrepBatchArgs,
+        q_full_all: (&BufferRef, u64),
+        k_all: (&BufferRef, u64),
+        v_all: (&BufferRef, u64),
+        idx_q_raw_all: (&BufferRef, u64),
+        idx_k_raw_all: (&BufferRef, u64),
+        idx_k_ring: (&BufferRef, u64),
+        q_norm_w: (&BufferRef, u64),
+        k_norm_w: (&BufferRef, u64),
+        iq_norm_w: (&BufferRef, u64),
+        ik_norm_w: (&BufferRef, u64),
+        q_all: (&BufferRef, u64),
+        gate_all: (&BufferRef, u64),
+        idx_q_all: (&BufferRef, u64),
+        kv_k_cache: (&BufferRef, u64),
+        kv_v_cache: (&BufferRef, u64),
+        idx_k_pooled: (&BufferRef, u64),
+        page_table: (&BufferRef, u64),
+    ) {
+        let n_tgs_x = u64::from(args.n_head + 2 * args.n_head_kv + args.n_idx_head + 1);
+        enc.set_compute_pipeline_state(&self.qsa_prep_batch_paged);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaPrepBatchArgs>() as u64,
+            (args as *const QsaPrepBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(q_full_all.0), q_full_all.1);
+        enc.set_buffer(2, Some(k_all.0), k_all.1);
+        enc.set_buffer(3, Some(v_all.0), v_all.1);
+        enc.set_buffer(4, Some(idx_q_raw_all.0), idx_q_raw_all.1);
+        enc.set_buffer(5, Some(idx_k_raw_all.0), idx_k_raw_all.1);
+        enc.set_buffer(6, Some(idx_k_ring.0), idx_k_ring.1);
+        enc.set_buffer(7, Some(q_norm_w.0), q_norm_w.1);
+        enc.set_buffer(8, Some(k_norm_w.0), k_norm_w.1);
+        enc.set_buffer(9, Some(iq_norm_w.0), iq_norm_w.1);
+        enc.set_buffer(10, Some(ik_norm_w.0), ik_norm_w.1);
+        enc.set_buffer(11, Some(q_all.0), q_all.1);
+        enc.set_buffer(12, Some(gate_all.0), gate_all.1);
+        enc.set_buffer(13, Some(idx_q_all.0), idx_q_all.1);
+        enc.set_buffer(14, Some(kv_k_cache.0), kv_k_cache.1);
+        enc.set_buffer(15, Some(kv_v_cache.0), kv_v_cache.1);
+        enc.set_buffer(16, Some(idx_k_pooled.0), idx_k_pooled.1);
+        enc.set_buffer(17, Some(page_table.0), page_table.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs_x, u64::from(args.n_tok), 1),
+            MTLSize::new(256, 1, 1),
+        );
+    }
+
     /// Updates `idx_k_ring` with the last `min(n_tok, kpool)` raw indexer keys.
     pub fn encode_qsa_ring_update_batch(
         &self,
@@ -1253,6 +1371,34 @@ impl QsaPlePipelines {
         enc.set_buffer(1, Some(idx_q_all.0), idx_q_all.1);
         enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
         enc.set_buffer(3, Some(pool_scores_all.0), pool_scores_all.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs_x, u64::from(args.n_tok), 1),
+            MTLSize::new(256, 1, 1),
+        );
+    }
+
+    /// Encodes paged-KV 2D parallel batched QSA indexer pool scoring across `n_tok`.
+    pub fn encode_qsa_idx_score_batch_paged(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaIdxScoreBatchArgs,
+        idx_q_all: (&BufferRef, u64),
+        idx_k_pooled: (&BufferRef, u64),
+        pool_scores_all: (&BufferRef, u64),
+        page_table: (&BufferRef, u64),
+    ) {
+        let max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
+        let n_tgs_x = u64::from((max_n_pool / 8).clamp(1, 64));
+        enc.set_compute_pipeline_state(&self.qsa_idx_score_batch_paged);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaIdxScoreBatchArgs>() as u64,
+            (args as *const QsaIdxScoreBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(idx_q_all.0), idx_q_all.1);
+        enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
+        enc.set_buffer(3, Some(pool_scores_all.0), pool_scores_all.1);
+        enc.set_buffer(4, Some(page_table.0), page_table.1);
         enc.dispatch_thread_groups(
             MTLSize::new(n_tgs_x, u64::from(args.n_tok), 1),
             MTLSize::new(256, 1, 1),
@@ -1414,6 +1560,64 @@ impl QsaPlePipelines {
         }
     }
 
+    /// Encodes paged-KV split-KV Flash-Decoding GQA attention (plus optional reduction dispatch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_qsa_gqa_paged(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaAttnArgs,
+        q_in: (&BufferRef, u64),
+        gate_in: (&BufferRef, u64),
+        kv_k_cache: (&BufferRef, u64),
+        kv_v_cache: (&BufferRef, u64),
+        sel_idxs: (&BufferRef, u64),
+        part_o: (&BufferRef, u64),
+        part_ml: (&BufferRef, u64),
+        out_gated: (&BufferRef, u64),
+        page_table: (&BufferRef, u64),
+    ) {
+        let out_buf = if args.n_splits == 1 {
+            out_gated
+        } else {
+            part_o
+        };
+        enc.set_compute_pipeline_state(&self.qsa_gqa_decode_paged);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaAttnArgs>() as u64,
+            (args as *const QsaAttnArgs).cast(),
+        );
+        enc.set_buffer(1, Some(q_in.0), q_in.1);
+        enc.set_buffer(2, Some(gate_in.0), gate_in.1);
+        enc.set_buffer(3, Some(kv_k_cache.0), kv_k_cache.1);
+        enc.set_buffer(4, Some(kv_v_cache.0), kv_v_cache.1);
+        enc.set_buffer(5, Some(sel_idxs.0), sel_idxs.1);
+        enc.set_buffer(6, Some(out_buf.0), out_buf.1);
+        enc.set_buffer(7, Some(part_ml.0), part_ml.1);
+        enc.set_buffer(8, Some(page_table.0), page_table.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(args.n_head * args.n_splits), 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+        if args.n_splits > 1 {
+            enc.memory_barrier_with_resources(&[part_o.0, part_ml.0]);
+            enc.set_compute_pipeline_state(&self.qsa_gqa_reduce);
+            enc.set_bytes(
+                0,
+                mem::size_of::<QsaAttnArgs>() as u64,
+                (args as *const QsaAttnArgs).cast(),
+            );
+            enc.set_buffer(1, Some(part_o.0), part_o.1);
+            enc.set_buffer(2, Some(part_ml.0), part_ml.1);
+            enc.set_buffer(3, Some(gate_in.0), gate_in.1);
+            enc.set_buffer(4, Some(out_gated.0), out_gated.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.n_head), 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+    }
+
     /// Encodes shared-KV grouped GQA Flash-Decoding across `n_tok` (loads K & V once per 8 query heads).
     #[allow(clippy::too_many_arguments)]
     pub fn encode_qsa_gqa_grouped(
@@ -1447,6 +1651,68 @@ impl QsaPlePipelines {
         enc.set_buffer(5, Some(sel_all.0), sel_all.1);
         enc.set_buffer(6, Some(out_buf.0), out_buf.1);
         enc.set_buffer(7, Some(part_ml_all.0), part_ml_all.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(
+                u64::from(args.n_head_kv * args.n_splits),
+                u64::from(args.n_tok),
+                1,
+            ),
+            MTLSize::new(256, 1, 1),
+        );
+        if args.n_splits > 1 {
+            enc.memory_barrier_with_resources(&[part_o_all.0, part_ml_all.0]);
+            enc.set_compute_pipeline_state(&self.qsa_gqa_reduce_batch);
+            enc.set_bytes(
+                0,
+                mem::size_of::<QsaAttnBatchArgs>() as u64,
+                (args as *const QsaAttnBatchArgs).cast(),
+            );
+            enc.set_buffer(1, Some(part_o_all.0), part_o_all.1);
+            enc.set_buffer(2, Some(part_ml_all.0), part_ml_all.1);
+            enc.set_buffer(3, Some(gate_all.0), gate_all.1);
+            enc.set_buffer(4, Some(out_gated_all.0), out_gated_all.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.n_head), u64::from(args.n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+    }
+
+    /// Encodes paged-KV shared-KV grouped GQA Flash-Decoding across `n_tok`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_qsa_gqa_grouped_paged(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaAttnBatchArgs,
+        q_all: (&BufferRef, u64),
+        gate_all: (&BufferRef, u64),
+        kv_k_cache: (&BufferRef, u64),
+        kv_v_cache: (&BufferRef, u64),
+        sel_all: (&BufferRef, u64),
+        part_o_all: (&BufferRef, u64),
+        part_ml_all: (&BufferRef, u64),
+        out_gated_all: (&BufferRef, u64),
+        page_table: (&BufferRef, u64),
+    ) {
+        let out_buf = if args.n_splits == 1 {
+            out_gated_all
+        } else {
+            part_o_all
+        };
+        enc.set_compute_pipeline_state(&self.qsa_gqa_grouped_paged);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaAttnBatchArgs>() as u64,
+            (args as *const QsaAttnBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(q_all.0), q_all.1);
+        enc.set_buffer(2, Some(gate_all.0), gate_all.1);
+        enc.set_buffer(3, Some(kv_k_cache.0), kv_k_cache.1);
+        enc.set_buffer(4, Some(kv_v_cache.0), kv_v_cache.1);
+        enc.set_buffer(5, Some(sel_all.0), sel_all.1);
+        enc.set_buffer(6, Some(out_buf.0), out_buf.1);
+        enc.set_buffer(7, Some(part_ml_all.0), part_ml_all.1);
+        enc.set_buffer(8, Some(page_table.0), page_table.1);
         enc.dispatch_thread_groups(
             MTLSize::new(
                 u64::from(args.n_head_kv * args.n_splits),
@@ -1542,6 +1808,197 @@ impl QsaPlePipelines {
     }
 }
 
+/// Shared physical GPU KV pool backing all concurrent slots via page-table indirection.
+#[cfg(target_os = "macos")]
+pub struct PagedKvGpuPool {
+    /// Host page allocator, refcounts, prefix map, and LRU eviction queue.
+    pub pool: evon_kv::PagedKvPool,
+    /// Shared physical K cache (`[n_qsa, 2, total_pages * 64, kv_elem_bytes]`).
+    pub kv_k: Buffer,
+    /// Shared physical V cache (`[n_qsa, 2, total_pages * 64, kv_elem_bytes]`).
+    pub kv_v: Buffer,
+    /// Shared physical pooled indexer K cache (`[n_qsa, total_pages * 16, 128 * 2]`).
+    pub idx_k_pooled: Buffer,
+    /// Number of QSA layers (`10`).
+    pub n_qsa: usize,
+    /// KV cache encoding mode.
+    pub kv_mode: QsaKvMode,
+    /// Per-layer KV bytes per token per KV head (`512` for `F16`, `144` for `Q4_0`).
+    pub kv_elem_bytes: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl PagedKvGpuPool {
+    /// Allocates the single shared physical KV cache buffers sized by `pool.total_pages()`.
+    pub fn new(
+        device: &DeviceRef,
+        pool: evon_kv::PagedKvPool,
+        n_qsa: usize,
+        kv_mode: QsaKvMode,
+    ) -> Self {
+        let opts = MTLResourceOptions::StorageModeShared;
+        let zero_buf = |bytes: u64| -> Buffer {
+            let len = bytes.max(16);
+            let b = device.new_buffer(len, opts);
+            // SAFETY: freshly allocated shared buffer of length `len`.
+            unsafe { std::ptr::write_bytes(b.contents().cast::<u8>(), 0, len as usize) };
+            b
+        };
+        let kv_elem_bytes = match kv_mode {
+            QsaKvMode::F16 => 256 * 2,
+            QsaKvMode::HadamardQ4_0 => 144,
+        };
+        let total_pages = pool.total_pages();
+        let phys_max_ctx = total_pages * evon_kv::PAGE_TOKENS;
+        let kv_layer_bytes = 2u64 * (phys_max_ctx as u64) * kv_elem_bytes;
+        let pooled_layer_bytes = (total_pages * (evon_kv::PAGE_TOKENS / 4) * 128 * 2) as u64;
+        Self {
+            pool,
+            kv_k: zero_buf(kv_layer_bytes * (n_qsa as u64)),
+            kv_v: zero_buf(kv_layer_bytes * (n_qsa as u64)),
+            idx_k_pooled: zero_buf(pooled_layer_bytes * (n_qsa as u64)),
+            n_qsa,
+            kv_mode,
+            kv_elem_bytes,
+        }
+    }
+
+    /// Total physical pages allocated.
+    #[must_use]
+    pub fn total_pages(&self) -> usize {
+        self.pool.total_pages()
+    }
+
+    /// Physical token stride per KV head (`total_pages * 64`).
+    #[must_use]
+    pub fn phys_max_ctx(&self) -> usize {
+        self.pool.total_pages() * evon_kv::PAGE_TOKENS
+    }
+
+    /// Byte stride between QSA layers in `kv_k` / `kv_v`.
+    #[must_use]
+    pub fn kv_layer_bytes(&self) -> u64 {
+        2u64 * (self.phys_max_ctx() as u64) * self.kv_elem_bytes
+    }
+
+    /// Byte stride between QSA layers in `idx_k_pooled`.
+    #[must_use]
+    pub fn pooled_layer_bytes(&self) -> u64 {
+        (self.pool.total_pages() * (evon_kv::PAGE_TOKENS / 4) * 128 * 2) as u64
+    }
+
+    /// Total GPU unified memory backing `kv_k`, `kv_v`, and `idx_k_pooled`.
+    #[must_use]
+    pub fn gpu_bytes(&self) -> u64 {
+        self.kv_k.length() + self.kv_v.length() + self.idx_k_pooled.length()
+    }
+
+    /// Copies one physical 64-token KV page (K, V, and 16 pooled indexer keys) across all QSA layers.
+    pub fn encode_copy_page(&self, cb: &CommandBufferRef, src_pid: u32, dst_pid: u32) {
+        let blit = cb.new_blit_command_encoder();
+        let phys_max_ctx = self.phys_max_ctx() as u64;
+        let kv_layer_bytes = self.kv_layer_bytes();
+        let pooled_layer_bytes = self.pooled_layer_bytes();
+        let page_tok = evon_kv::PAGE_TOKENS as u64;
+        let page_kv_bytes = page_tok * self.kv_elem_bytes;
+        let page_pool_bytes = ((evon_kv::PAGE_TOKENS / 4) * 128 * 2) as u64;
+        let src_p = u64::from(src_pid);
+        let dst_p = u64::from(dst_pid);
+
+        for qs in 0..(self.n_qsa as u64) {
+            for kh in 0..2u64 {
+                let head_base = qs * kv_layer_bytes + kh * phys_max_ctx * self.kv_elem_bytes;
+                let src_off = head_base + src_p * page_kv_bytes;
+                let dst_off = head_base + dst_p * page_kv_bytes;
+                blit.copy_from_buffer(&self.kv_k, src_off, &self.kv_k, dst_off, page_kv_bytes);
+                blit.copy_from_buffer(&self.kv_v, src_off, &self.kv_v, dst_off, page_kv_bytes);
+            }
+            let p_base = qs * pooled_layer_bytes;
+            blit.copy_from_buffer(
+                &self.idx_k_pooled,
+                p_base + src_p * page_pool_bytes,
+                &self.idx_k_pooled,
+                p_base + dst_p * page_pool_bytes,
+                page_pool_bytes,
+            );
+        }
+        blit.end_encoding();
+    }
+}
+
+/// Lightweight single-entry recurrent state snapshot for zero-copy shared prompt prefixes.
+#[cfg(target_os = "macos")]
+pub struct RecurrentPrefixCache {
+    /// DeltaNet SSM state snapshot (`30 * 32 * 128 * 128 * f32` = `60 MiB`).
+    pub ssm_state: Buffer,
+    /// Active DeltaNet conv state snapshot (`30 * 3 * 8192 * f32` = `2.8125 MiB`).
+    pub conv_state: Buffer,
+    /// PLE dilated causal conv state snapshot (`9 * 8192 * f32` = `0.28125 MiB`).
+    pub ple_conv_state: Buffer,
+    /// QSA rolling raw indexer K ring snapshot (`10 * 4 * 128 * f32` = `20 KiB`).
+    pub idx_k_ring: Buffer,
+    /// Exact cached prefix tokens (always a multiple of `evon_kv::PAGE_TOKENS = 64`).
+    pub tokens: Vec<u32>,
+    /// Chained FNV-1a 64-bit hashes per 64-token page (`len() == tokens.len() / 64`).
+    pub page_hashes: Vec<u64>,
+}
+
+#[cfg(target_os = "macos")]
+impl RecurrentPrefixCache {
+    /// Allocates unified-memory snapshot buffers for one hot shared prompt prefix.
+    pub fn new(device: &DeviceRef, n_gdn: usize, n_qsa: usize) -> Self {
+        let opts = MTLResourceOptions::StorageModeShared;
+        let zero_buf = |bytes: u64| -> Buffer {
+            let len = bytes.max(16);
+            let b = device.new_buffer(len, opts);
+            // SAFETY: freshly allocated shared buffer of length `len`.
+            unsafe { std::ptr::write_bytes(b.contents().cast::<u8>(), 0, len as usize) };
+            b
+        };
+        Self {
+            ssm_state: zero_buf((n_gdn * 32 * 16_384 * 4) as u64),
+            conv_state: zero_buf((n_gdn * 3 * 8192 * 4) as u64),
+            ple_conv_state: zero_buf(9 * 8192 * 4),
+            idx_k_ring: zero_buf((n_qsa * 4 * 128 * 4) as u64),
+            tokens: Vec::new(),
+            page_hashes: Vec::new(),
+        }
+    }
+
+    /// Total unified memory bytes held by the recurrent prefix snapshot.
+    #[must_use]
+    pub fn gpu_bytes(&self) -> u64 {
+        self.ssm_state.length()
+            + self.conv_state.length()
+            + self.ple_conv_state.length()
+            + self.idx_k_ring.length()
+    }
+
+    /// Drops the cached token/hash metadata (buffers remain allocated for reuse).
+    pub fn clear(&mut self) {
+        self.tokens.clear();
+        self.page_hashes.clear();
+    }
+
+    /// Computes deterministic chained 64-bit FNV-1a hashes for each full 64-token page.
+    #[must_use]
+    pub fn chained_page_hashes(tokens: &[u32]) -> Vec<u64> {
+        let n_pages = tokens.len() / evon_kv::PAGE_TOKENS;
+        let mut hashes = Vec::with_capacity(n_pages);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for chunk in tokens.chunks_exact(evon_kv::PAGE_TOKENS) {
+            for &t in chunk {
+                for b in t.to_le_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            hashes.push(h);
+        }
+        hashes
+    }
+}
+
 /// Complete single-CommandBuffer 40-layer Qwen4-35B-A3B (`qwen4exp`) Metal execution state.
 #[cfg(target_os = "macos")]
 pub struct Qwen4MetalState {
@@ -1573,6 +2030,8 @@ pub struct Qwen4MetalState {
     pub idx_k_ring: Buffer,
     /// QSA pooled indexer K cache (`10 * (max_ctx/4) * 128` f16).
     pub idx_k_pooled: Buffer,
+    /// Logical-to-physical KV page table (`u32[max_ctx.div_ceil(64)]`, `16 B` stub in linear mode).
+    pub page_table: Buffer,
     /// QSA temporary buffers (`q_full[8192]`, `k[512]`, `v[512]`, `idx_q_raw[512]`, `q[4096]`, `gate[4096]`, `idx_q[512]`, `attn_gated[4096]`, `part_o[64*256]`, `part_ml[64*2]`).
     pub qsa_tmp: Buffer,
     /// QSA indexer pool scores (`max_ctx/4` floats).
@@ -1645,6 +2104,7 @@ impl Qwen4MetalState {
             kv_v: zero_buf(kv_layer_bytes * (n_qsa as u64)),
             idx_k_ring: zero_buf((n_qsa * 4 * 128 * 4) as u64),
             idx_k_pooled: zero_buf((n_qsa * n_pools_max * 128 * 2) as u64),
+            page_table: zero_buf(16),
             qsa_tmp: zero_buf(88_576 * 4),
             idx_scores: zero_buf((n_pools_max * 4) as u64),
             sel_idxs: zero_buf(2080 * 4),
@@ -1656,6 +2116,81 @@ impl Qwen4MetalState {
             kv_mode,
             conv_flip: false,
             kv_elem_bytes,
+        }
+    }
+
+    /// Allocates a concurrent slot backed by a shared [`PagedKvGpuPool`]: skips private
+    /// `kv_k`/`kv_v`/`idx_k_pooled` allocations and allocates a compact `page_table` buffer.
+    pub fn new_paged_slot(
+        device: &DeviceRef,
+        layer_descs: &[PersistentMoeLayerDesc],
+        n_gdn: usize,
+        n_qsa: usize,
+        max_ctx: usize,
+        kv_mode: QsaKvMode,
+        n_vocab: usize,
+    ) -> Self {
+        let opts = MTLResourceOptions::StorageModeShared;
+        let zero_buf = |bytes: u64| -> Buffer {
+            let b = device.new_buffer(bytes.max(16), opts);
+            // SAFETY: freshly allocated shared buffer of length `bytes`.
+            unsafe { std::ptr::write_bytes(b.contents().cast::<u8>(), 0, bytes.max(16) as usize) };
+            b
+        };
+        let descs_buf = device.new_buffer_with_data(
+            layer_descs.as_ptr().cast(),
+            mem::size_of_val(layer_descs) as u64,
+            opts,
+        );
+        let kv_elem_bytes = match kv_mode {
+            QsaKvMode::F16 => 256 * 2,
+            QsaKvMode::HadamardQ4_0 => 144,
+        };
+        let max_pages = max_ctx.div_ceil(evon_kv::PAGE_TOKENS).max(1);
+        let conv_bytes = (n_gdn * 3 * 8192 * 4) as u64;
+        let ssm_bytes = (n_gdn * 32 * 16_384 * 4) as u64;
+
+        Self {
+            descs_buf,
+            scratch: zero_buf((moe_scratch_layout::TOTAL_MOE_FLOATS * 4) as u64),
+            conv_a: zero_buf(conv_bytes),
+            conv_b: zero_buf(conv_bytes),
+            ssm_state: zero_buf(ssm_bytes),
+            bar_state: zero_buf(64 * 4),
+            ple_conv_state: zero_buf(9 * 8192 * 4),
+            ple_emb_buf: zero_buf(2048 * 4),
+            ple_key_buf: zero_buf(8192 * 4),
+            ple_val_buf: zero_buf(2048 * 4),
+            kv_k: zero_buf(16),
+            kv_v: zero_buf(16),
+            idx_k_ring: zero_buf((n_qsa * 4 * 128 * 4) as u64),
+            idx_k_pooled: zero_buf(16),
+            page_table: zero_buf((max_pages * 4) as u64),
+            qsa_tmp: zero_buf(16),
+            idx_scores: zero_buf(16),
+            sel_idxs: zero_buf(16),
+            sel_state: zero_buf(16),
+            logits: zero_buf((n_vocab.min(1) * 4).max(16) as u64),
+            gdn_y_sq: zero_buf(16),
+            max_ctx,
+            n_qsa,
+            kv_mode,
+            conv_flip: false,
+            kv_elem_bytes,
+        }
+    }
+
+    /// Writes a single `logical_page -> phys_page` mapping into the GPU page table buffer.
+    pub fn write_page_table_entry(&self, logical_page: usize, phys_page: u32) {
+        let cap = (self.page_table.length() as usize) / 4;
+        assert!(logical_page < cap, "page_table logical_page out of bounds");
+        // SAFETY: bounds checked above against shared `page_table` buffer.
+        unsafe {
+            self.page_table
+                .contents()
+                .cast::<u32>()
+                .add(logical_page)
+                .write(phys_page);
         }
     }
 
@@ -1695,6 +2230,7 @@ impl Qwen4MetalState {
             + self.kv_v.length()
             + self.idx_k_pooled.length()
             + self.idx_k_ring.length()
+            + self.page_table.length()
             + self.ssm_state.length()
             + self.conv_a.length()
             + self.conv_b.length()
@@ -3776,5 +4312,332 @@ mod tests {
         let err = max_rel(&res_cpu, res_gpu);
         assert!(err < 1e-4, "PLE GPU/CPU max_rel={err:.3e}");
         let _ = QsaKvMode::F16;
+    }
+
+    #[test]
+    fn qsa_paged_matches_linear_bit_exact() {
+        let Ok(ctx) = EvonMetalContext::new() else {
+            return;
+        };
+        let opts = MTLResourceOptions::StorageModeShared;
+        let mk_f32 = |data: &[f32]| {
+            ctx.device()
+                .new_buffer_with_data(data.as_ptr().cast(), (data.len() * 4) as u64, opts)
+        };
+        let zero_buf = |bytes: u64| {
+            let b = ctx.device().new_buffer(bytes.max(16), opts);
+            unsafe { std::ptr::write_bytes(b.contents().cast::<u8>(), 0, bytes.max(16) as usize) };
+            b
+        };
+
+        let n_tok = 192usize; // spans 3 full 64-token pages + crosses page boundaries
+        let max_ctx_lin = 256usize;
+        let total_pages = 8usize;
+        let phys_max_ctx = total_pages * evon_kv::PAGE_TOKENS;
+        let n_head = 16usize;
+        let n_kv = 2usize;
+        let hd = 256usize;
+        let n_ih = 4usize;
+        let id = 128usize;
+        let kpool = 4u32;
+        let kv_elem_bytes = 144u64; // HadamardQ4_0
+        let sections = [11i32, 11, 10, 0];
+        let rope_base = 1_000_000.0f32;
+        let eps = 1e-6f32;
+
+        // Deterministic scrambled page table: logical [0,1,2,3] -> physical [7,2,5,0]
+        let page_map = [7u32, 2u32, 5u32, 0u32];
+        let pt_buf = ctx.device().new_buffer_with_data(
+            page_map.as_ptr().cast(),
+            (page_map.len() * 4) as u64,
+            opts,
+        );
+
+        let rng_vec = |n: usize, seed: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i as f32 * 1.13 + seed) * 0.37).sin()) * 0.25)
+                .collect()
+        };
+        let q_full = mk_f32(&rng_vec(n_tok * n_head * hd * 2, 1.0));
+        let k_in = mk_f32(&rng_vec(n_tok * n_kv * hd, 2.0));
+        let v_in = mk_f32(&rng_vec(n_tok * n_kv * hd, 3.0));
+        let iq_in = mk_f32(&rng_vec(n_tok * n_ih * id, 4.0));
+        let ik_in = mk_f32(&rng_vec(n_tok * id, 5.0));
+        let q_nw = mk_f32(&vec![1.0f32; hd]);
+        let k_nw = mk_f32(&vec![1.0f32; hd]);
+        let iq_nw = mk_f32(&vec![1.0f32; id]);
+        let ik_nw = mk_f32(&vec![1.0f32; id]);
+        let ring = zero_buf((4 * id * 4) as u64);
+
+        let lin_kv_k = zero_buf(2 * max_ctx_lin as u64 * kv_elem_bytes);
+        let lin_kv_v = zero_buf(2 * max_ctx_lin as u64 * kv_elem_bytes);
+        let lin_pool = zero_buf((max_ctx_lin / 4 * id * 2) as u64);
+        let lin_q = zero_buf((n_tok * n_head * hd * 4) as u64);
+        let lin_gate = zero_buf((n_tok * n_head * hd * 4) as u64);
+        let lin_iq = zero_buf((n_tok * n_ih * id * 4) as u64);
+        let lin_scores = zero_buf((n_tok * 64 * 4) as u64);
+        let lin_sel = zero_buf((n_tok * 256 * 4) as u64);
+        let lin_po = zero_buf((n_tok * 16 * 16 * hd * 4) as u64);
+        let lin_pml = zero_buf((n_tok * 16 * 16 * 2 * 4) as u64);
+        let lin_out_grp = zero_buf((n_tok * n_head * hd * 4) as u64);
+        let lin_out_dec = zero_buf((n_head * hd * 4) as u64);
+
+        let pool = evon_kv::PagedKvPool::with_capacity_pages(total_pages, 2);
+        let gpu_pool = PagedKvGpuPool::new(ctx.device(), pool, 1, QsaKvMode::HadamardQ4_0);
+        let pag_q = zero_buf((n_tok * n_head * hd * 4) as u64);
+        let pag_gate = zero_buf((n_tok * n_head * hd * 4) as u64);
+        let pag_iq = zero_buf((n_tok * n_ih * id * 4) as u64);
+        let pag_scores = zero_buf((n_tok * 64 * 4) as u64);
+        let pag_po = zero_buf((n_tok * 16 * 16 * hd * 4) as u64);
+        let pag_pml = zero_buf((n_tok * 16 * 16 * 2 * 4) as u64);
+        let pag_out_grp = zero_buf((n_tok * n_head * hd * 4) as u64);
+        let pag_out_dec = zero_buf((n_head * hd * 4) as u64);
+
+        // Build exact logical selection vector [0..n_tok] padded with -1 for gqa_decode test
+        let mut sel_data = vec![-1i32; 256];
+        for (i, slot) in sel_data.iter_mut().take(n_tok).enumerate() {
+            *slot = i as i32;
+        }
+        let dec_sel = ctx.device().new_buffer_with_data(
+            sel_data.as_ptr().cast(),
+            (sel_data.len() * 4) as u64,
+            opts,
+        );
+
+        let prep_lin = QsaPrepBatchArgs {
+            seq_pos0: 0,
+            n_tok: n_tok as u32,
+            max_ctx: max_ctx_lin as u32,
+            n_head: n_head as u32,
+            n_head_kv: n_kv as u32,
+            head_dim: hd as u32,
+            n_idx_head: n_ih as u32,
+            idx_dim: id as u32,
+            kpool,
+            n_rot: 64,
+            kv_mode: 1,
+            rope_freq_base: rope_base,
+            rms_eps: eps,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+            sections,
+        };
+        let mut prep_pag = prep_lin;
+        prep_pag.max_ctx = phys_max_ctx as u32;
+
+        // Score with n_top_pool = 1 so pool scoring actually executes across all 48 pools.
+        let score_args = QsaIdxScoreBatchArgs {
+            seq_pos0: 0,
+            n_tok: n_tok as u32,
+            kpool,
+            n_top_pool: 1,
+            n_idx_head: n_ih as u32,
+            idx_dim: id as u32,
+            score_stride: 64,
+            scale: 1.0 / 128.0f32.sqrt(),
+        };
+        let attn_grp_lin = QsaAttnBatchArgs {
+            max_ctx: max_ctx_lin as u32,
+            n_head: n_head as u32,
+            n_head_kv: n_kv as u32,
+            head_dim: hd as u32,
+            seq_pos0: 0,
+            kpool,
+            n_top_pool: 512,
+            n_tok: n_tok as u32,
+            n_splits: 4,
+            kv_mode: 1,
+            kq_scale: 1.0 / 16.0,
+            q_stride: (n_head * hd) as u32,
+            sel_stride: 256,
+            part_o_stride: (16 * 16 * hd) as u32,
+            part_ml_stride: (16 * 16 * 2) as u32,
+            _pad0: 0,
+        };
+        let mut attn_grp_pag = attn_grp_lin;
+        attn_grp_pag.max_ctx = phys_max_ctx as u32;
+
+        let attn_dec_lin = QsaAttnArgs {
+            max_ctx: max_ctx_lin as u32,
+            n_head: n_head as u32,
+            n_head_kv: n_kv as u32,
+            head_dim: hd as u32,
+            n_sel_padded: 192,
+            n_splits: 4,
+            kv_mode: 1,
+            kq_scale: 1.0 / 16.0,
+        };
+        let mut attn_dec_pag = attn_dec_lin;
+        attn_dec_pag.max_ctx = phys_max_ctx as u32;
+
+        let last_q_off = ((n_tok - 1) * n_head * hd * 4) as u64;
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        ctx.qsa_ple().encode_qsa_prep_batch(
+            enc,
+            &prep_lin,
+            (&q_full, 0),
+            (&k_in, 0),
+            (&v_in, 0),
+            (&iq_in, 0),
+            (&ik_in, 0),
+            (&ring, 0),
+            (&q_nw, 0),
+            (&k_nw, 0),
+            (&iq_nw, 0),
+            (&ik_nw, 0),
+            (&lin_q, 0),
+            (&lin_gate, 0),
+            (&lin_iq, 0),
+            (&lin_kv_k, 0),
+            (&lin_kv_v, 0),
+            (&lin_pool, 0),
+        );
+        ctx.qsa_ple().encode_qsa_prep_batch_paged(
+            enc,
+            &prep_pag,
+            (&q_full, 0),
+            (&k_in, 0),
+            (&v_in, 0),
+            (&iq_in, 0),
+            (&ik_in, 0),
+            (&ring, 0),
+            (&q_nw, 0),
+            (&k_nw, 0),
+            (&iq_nw, 0),
+            (&ik_nw, 0),
+            (&pag_q, 0),
+            (&pag_gate, 0),
+            (&pag_iq, 0),
+            (&gpu_pool.kv_k, 0),
+            (&gpu_pool.kv_v, 0),
+            (&gpu_pool.idx_k_pooled, 0),
+            (&pt_buf, 0),
+        );
+        enc.memory_barrier_with_resources(&[
+            &lin_kv_k,
+            &lin_kv_v,
+            &lin_pool,
+            &lin_q,
+            &lin_gate,
+            &lin_iq,
+            &gpu_pool.kv_k,
+            &gpu_pool.kv_v,
+            &gpu_pool.idx_k_pooled,
+            &pag_q,
+            &pag_gate,
+            &pag_iq,
+        ]);
+        ctx.qsa_ple().encode_qsa_idx_score_batch(
+            enc,
+            &score_args,
+            (&lin_iq, 0),
+            (&lin_pool, 0),
+            (&lin_scores, 0),
+        );
+        ctx.qsa_ple().encode_qsa_idx_score_batch_paged(
+            enc,
+            &score_args,
+            (&pag_iq, 0),
+            (&gpu_pool.idx_k_pooled, 0),
+            (&pag_scores, 0),
+            (&pt_buf, 0),
+        );
+        ctx.qsa_ple().encode_qsa_gqa_grouped(
+            enc,
+            &attn_grp_lin,
+            (&lin_q, 0),
+            (&lin_gate, 0),
+            (&lin_kv_k, 0),
+            (&lin_kv_v, 0),
+            (&lin_sel, 0),
+            (&lin_po, 0),
+            (&lin_pml, 0),
+            (&lin_out_grp, 0),
+        );
+        ctx.qsa_ple().encode_qsa_gqa_grouped_paged(
+            enc,
+            &attn_grp_pag,
+            (&pag_q, 0),
+            (&pag_gate, 0),
+            (&gpu_pool.kv_k, 0),
+            (&gpu_pool.kv_v, 0),
+            (&lin_sel, 0),
+            (&pag_po, 0),
+            (&pag_pml, 0),
+            (&pag_out_grp, 0),
+            (&pt_buf, 0),
+        );
+        ctx.qsa_ple().encode_qsa_gqa(
+            enc,
+            &attn_dec_lin,
+            (&lin_q, last_q_off),
+            (&lin_gate, last_q_off),
+            (&lin_kv_k, 0),
+            (&lin_kv_v, 0),
+            (&dec_sel, 0),
+            (&lin_po, 0),
+            (&lin_pml, 0),
+            (&lin_out_dec, 0),
+        );
+        ctx.qsa_ple().encode_qsa_gqa_paged(
+            enc,
+            &attn_dec_pag,
+            (&pag_q, last_q_off),
+            (&pag_gate, last_q_off),
+            (&gpu_pool.kv_k, 0),
+            (&gpu_pool.kv_v, 0),
+            (&dec_sel, 0),
+            (&pag_po, 0),
+            (&pag_pml, 0),
+            (&pag_out_dec, 0),
+            (&pt_buf, 0),
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+
+        let max_abs = |a: &Buffer, b: &Buffer, len: usize| -> f32 {
+            let sa = unsafe { std::slice::from_raw_parts(a.contents().cast::<f32>(), len) };
+            let sb = unsafe { std::slice::from_raw_parts(b.contents().cast::<f32>(), len) };
+            sa.iter()
+                .zip(sb.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert_eq!(
+            max_abs(&lin_scores, &pag_scores, n_tok * 64),
+            0.0,
+            "paged idx_score diverged from linear"
+        );
+        assert_eq!(
+            max_abs(&lin_out_grp, &pag_out_grp, n_tok * n_head * hd),
+            0.0,
+            "paged gqa_grouped diverged from linear"
+        );
+        assert_eq!(
+            max_abs(&lin_out_dec, &pag_out_dec, n_head * hd),
+            0.0,
+            "paged gqa_decode diverged from linear"
+        );
+
+        // Verify encode_copy_page CoW blit copies physical page 7 -> 3 bit-exact across K, V, pool
+        let cb2 = ctx.queue().new_command_buffer();
+        gpu_pool.encode_copy_page(cb2, 7, 3);
+        cb2.commit();
+        cb2.wait_until_completed();
+
+        let check_page_eq =
+            |buf: &Buffer, stride_bytes: usize, page_bytes: usize, a: usize, b: usize| {
+                let ptr = buf.contents().cast::<u8>();
+                let sa = unsafe { std::slice::from_raw_parts(ptr.add(a * page_bytes), page_bytes) };
+                let sb = unsafe { std::slice::from_raw_parts(ptr.add(b * page_bytes), page_bytes) };
+                assert_eq!(sa, sb, "copied page bytes mismatch (stride={stride_bytes})");
+            };
+        let page_kv_bytes = evon_kv::PAGE_TOKENS * kv_elem_bytes as usize;
+        check_page_eq(&gpu_pool.kv_k, phys_max_ctx, page_kv_bytes, 7, 3);
+        check_page_eq(&gpu_pool.kv_v, phys_max_ctx, page_kv_bytes, 7, 3);
+        check_page_eq(&gpu_pool.idx_k_pooled, total_pages * 16, 16 * id * 2, 7, 3);
     }
 }

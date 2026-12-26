@@ -67,6 +67,7 @@ pub struct NativeMetalBackend {
 struct ActiveRequest {
     request_id: u64,
     prompt_tokens: usize,
+    cached_prompt_tokens: usize,
     opts: GenerateOptions,
     stream_tx: Option<tokio::sync::mpsc::UnboundedSender<Result<String, String>>>,
     reply: Option<tokio::sync::oneshot::Sender<Result<GenerateOutput, String>>>,
@@ -132,7 +133,7 @@ impl ActiveRequest {
             token_ids: self.generated.clone(),
             text,
             prompt_tokens: self.prompt_tokens,
-            cached_prompt_tokens: 0,
+            cached_prompt_tokens: self.cached_prompt_tokens,
             ttft_ms: self.prefill_ms,
             prefill_tok_s: self.prefill_tok_s,
             decode_ms,
@@ -286,7 +287,7 @@ fn run_concurrent_worker(
             });
             let prompt_len = ids.len();
             let max_tokens = opts.max_tokens;
-            let Some(slot_id) = scheduler.admit(req_id, ids, max_tokens) else {
+            let Some(slot_id) = (0..max_slots).find(|&s| scheduler.slot(s).is_none()) else {
                 pending.push_front(NativeJob::Generate {
                     prompt,
                     opts,
@@ -295,10 +296,27 @@ fn run_concurrent_worker(
                 });
                 break;
             };
-            engine.reset_slot(slot_id);
+            let cached_prefix = engine.attach_shared_prefix(slot_id, &ids).unwrap_or(0);
+            if cached_prefix == 0 {
+                engine.reset_slot(slot_id);
+            }
+            let Some(admitted_slot) =
+                scheduler.admit_with_prefix(req_id, ids, cached_prefix, max_tokens)
+            else {
+                engine.reset_slot(slot_id);
+                pending.push_front(NativeJob::Generate {
+                    prompt,
+                    opts,
+                    stream_tx,
+                    reply,
+                });
+                break;
+            };
+            debug_assert_eq!(admitted_slot, slot_id);
             active[slot_id] = Some(ActiveRequest {
                 request_id: req_id,
                 prompt_tokens: prompt_len,
+                cached_prompt_tokens: cached_prefix,
                 opts,
                 stream_tx,
                 reply: Some(reply),
@@ -396,6 +414,19 @@ fn run_concurrent_worker(
         }
 
         let finished_ids = scheduler.commit_step(&plan, &commit_outputs);
+        // Capture full 64-token prefix snapshot when a fresh request finishes its last full page.
+        for (sid, req_opt) in active.iter().enumerate().take(max_slots) {
+            if let (Some(sl), Some(req)) = (scheduler.slot(sid), req_opt.as_ref()) {
+                if sl.phase == evon_metal::SeqPhase::Prefill
+                    && req.cached_prompt_tokens == 0
+                    && sl.prompt_cursor >= 64
+                    && sl.prompt_cursor.is_multiple_of(64)
+                    && sl.prompt_tokens.len().saturating_sub(sl.prompt_cursor) < 64
+                {
+                    let _ = engine.capture_prefix_snapshot(sid);
+                }
+            }
+        }
         for req_id in finished_ids {
             if let Some(pos) = active
                 .iter()
