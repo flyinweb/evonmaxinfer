@@ -8,9 +8,11 @@ on:
 permissions:
   contents: write
 
+# Require owner review before assigning a runner. Never trust commit authors.
 jobs:
   build-macos-arm64:
     name: Build aarch64-apple-darwin
+    environment: owner-approval
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
