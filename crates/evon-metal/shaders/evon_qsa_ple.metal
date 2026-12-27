@@ -5921,3 +5921,193 @@ kernel void kernel_evon_qsa_selvec_top512_1tg_r256_t1024(
         tg_sg_a, tg_sg_b, tg_hist, tg_pref, tg_rem, tg_emit_gt, tg_emit_eq, tg_base_gt, tg_base_eq);
 }
 
+// ===========================================================================
+// Stage 2C-5J: Strictly 0.000e0 bit-exact 3-kernel parallel PLE gate+conv
+//   Replaces serial grid=(4,1,1) ple_gate_conv_batch (0.928 ms @ B=32) with:
+//     K1 ple_prep_2d      : (hc_mult, n_tok, 1) x (256, 1, 1) -> 128 TGs
+//     K2 ple_conv_only_32tg: (hc_mult, 8, 1)    x (256, 1, 1) -> 32 TGs, 0 TG barriers, reg-window st[9]
+//     K3 ple_hcnorm_2d    : (hc_mult, n_tok, 1) x (256, 1, 1) -> 128 TGs
+//   Total @ B=32: 0.928 -> 0.037 ms (25.1x speedup), diff_bits=0 on rhc/xn/state/snap!
+//   Note: K1 writes per-(s,bo) scalar (gate_s, inv_g) into key_batch[bo*hc_dim + s*n_embd + 0..1]
+//   after steps 1-2 finish reading key_batch (0 extra buffers, disjoint across slots/runs).
+// ===========================================================================
+kernel void kernel_evon_ple_prep_2d(
+        constant EvonPleGateConvBatchArgs &args [[buffer(0)]],
+        device float *key_batch                 [[buffer(1)]],
+        device const float *val_batch           [[buffer(2)]],
+        device const float *norm_key_w          [[buffer(3)]],
+        device const float *norm_query_w        [[buffer(4)]],
+        device const float *res_hc_batch        [[buffer(5)]],
+        uint2 tg   [[threadgroup_position_in_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint sg    [[simdgroup_index_in_threadgroup]],
+        uint lane  [[thread_index_in_simdgroup]]) {
+    const uint s = tg.x;
+    const uint b = tg.y;
+    const uint n_embd = args.n_embd;
+    const uint hc_dim = n_embd * args.hc_mult;
+    const uint base = s * n_embd;
+    const uint bo = args.batch_offset + b;
+    device float *key_in = key_batch + ulong(bo) * ulong(hc_dim) + base;
+    device const float *val_in = val_batch + ulong(bo) * ulong(n_embd);
+    device const float *res_hc = res_hc_batch + ulong(bo) * ulong(hc_dim) + base;
+    threadgroup float tg_red[16];
+    threadgroup float tg_s[4];
+
+    float k_sq = 0.0f, q_sq = 0.0f;
+    for (uint j = tid; j < n_embd; j += 256u) {
+        const float kv = key_in[j];
+        const float qv = res_hc[j];
+        k_sq = fma(kv, kv, k_sq);
+        q_sq = fma(qv, qv, q_sq);
+    }
+    k_sq = simd_sum(k_sq);
+    q_sq = simd_sum(q_sq);
+    if (lane == 0u) { tg_red[sg] = k_sq; tg_red[8u + sg] = q_sq; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float tk = simd_sum(lane < 8u ? tg_red[lane] : 0.0f);
+        const float tq = simd_sum(lane < 8u ? tg_red[8u + lane] : 0.0f);
+        if (lane == 0u) {
+            tg_s[0] = 1.0f / sqrt(tk / float(n_embd) + args.rms_eps);
+            tg_s[1] = 1.0f / sqrt(tq / float(n_embd) + args.rms_eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv_k = tg_s[0];
+    const float inv_q = tg_s[1];
+    float dot_acc = 0.0f;
+    for (uint j = tid; j < n_embd; j += 256u) {
+        const float kn = (key_in[j] * inv_k) * norm_key_w[base + j];
+        const float qn = (res_hc[j] * inv_q) * norm_query_w[base + j];
+        dot_acc = fma(kn, qn, dot_acc);
+    }
+    dot_acc = simd_sum(dot_acc);
+    if (lane == 0u) tg_red[sg] = dot_acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float td = simd_sum(lane < 8u ? tg_red[lane] : 0.0f) / sqrt(float(n_embd));
+        if (lane == 0u) {
+            const float sgn = (td > 0.0f) ? 1.0f : ((td < 0.0f) ? -1.0f : 0.0f);
+            tg_s[2] = evq_sigmoid(sgn * sqrt(max(fabs(td), 1.0e-6f)));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float gate_s = tg_s[2];
+    float g_sq = 0.0f;
+    for (uint j = tid; j < n_embd; j += 256u) {
+        const float gv = val_in[j] * gate_s;
+        g_sq = fma(gv, gv, g_sq);
+    }
+    g_sq = simd_sum(g_sq);
+    if (lane == 0u) tg_red[sg] = g_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float tg_val = simd_sum(lane < 8u ? tg_red[lane] : 0.0f);
+        if (lane == 0u) {
+            key_in[0] = gate_s;
+            key_in[1] = 1.0f / sqrt(tg_val / float(n_embd) + args.rms_eps);
+        }
+    }
+}
+
+kernel void kernel_evon_ple_conv_only_32tg(
+        constant EvonPleGateConvBatchArgs &args [[buffer(0)]],
+        device const float *stats_key           [[buffer(1)]],
+        device const float *val_batch           [[buffer(2)]],
+        device const float *norm_conv_w         [[buffer(3)]],
+        device const uchar *conv1d_f16          [[buffer(4)]],
+        device float *ple_conv_state            [[buffer(5)]],
+        device float *res_hc_batch              [[buffer(6)]],
+        device float *ple_conv_snap             [[buffer(7)]],
+        uint2 tg  [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]]) {
+    const uint s = tg.x;
+    const uint j = tg.y * 256u + tid;
+    const uint n_embd = args.n_embd;
+    if (j >= n_embd) return;
+    const uint hc_dim = n_embd * args.hc_mult;
+    const uint base = s * n_embd;
+    const uint c = base + j;
+    constexpr uint hist = 9u;
+    const float ncw = norm_conv_w[c];
+    device const half *wp = (device const half *)(conv1d_f16 + ulong(c) * 8ul);
+    const float4 wc = float4(float(wp[0]), float(wp[1]), float(wp[2]), float(wp[3]));
+    float st[9];
+    #pragma unroll
+    for (uint t = 0u; t < hist; ++t) {
+        st[t] = ple_conv_state[ulong(t) * ulong(hc_dim) + ulong(c)];
+    }
+    for (uint b = 0u; b < args.n_tok; ++b) {
+        const uint bo = args.batch_offset + b;
+        const float gate_s = stats_key[ulong(bo) * ulong(hc_dim) + base];
+        const float inv_g = stats_key[ulong(bo) * ulong(hc_dim) + base + 1u];
+        const float gv = fma(val_batch[ulong(bo) * ulong(n_embd) + j], gate_s, 0.0f);
+        const float ng = fma(fma(gv, inv_g, 0.0f), ncw, 0.0f);
+        float acc = 0.0f;
+        acc = fma(wc.x, st[0], acc);
+        acc = fma(wc.y, st[3], acc);
+        acc = fma(wc.z, st[6], acc);
+        acc = fma(wc.w, ng, acc);
+        const float co = evq_silu(acc);
+        #pragma unroll
+        for (uint t = 0u; t + 1u < hist; ++t) {
+            st[t] = st[t + 1u];
+        }
+        st[hist - 1u] = ng;
+        if (b < args.n_snaps) {
+            #pragma unroll
+            for (uint t = 0u; t < hist; ++t) {
+                ple_conv_snap[(ulong(b) * ulong(hist) + ulong(t)) * ulong(hc_dim) + ulong(c)] = st[t];
+            }
+        }
+        const ulong r_idx = ulong(bo) * ulong(hc_dim) + ulong(c);
+        const float rg = res_hc_batch[r_idx] + gv;
+        res_hc_batch[r_idx] = rg + co;
+    }
+    #pragma unroll
+    for (uint t = 0u; t < hist; ++t) {
+        ple_conv_state[ulong(t) * ulong(hc_dim) + ulong(c)] = st[t];
+    }
+}
+
+kernel void kernel_evon_ple_hcnorm_2d(
+        constant EvonPleGateConvBatchArgs &args [[buffer(0)]],
+        device const float *next_hc_norm_w      [[buffer(1)]],
+        device const float *res_hc_batch        [[buffer(2)]],
+        device float *xn_batch                  [[buffer(3)]],
+        uint2 tg   [[threadgroup_position_in_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint sg    [[simdgroup_index_in_threadgroup]],
+        uint lane  [[thread_index_in_simdgroup]]) {
+    const uint s = tg.x;
+    const uint b = tg.y;
+    const uint n_embd = args.n_embd;
+    const uint hc_dim = n_embd * args.hc_mult;
+    const uint base = s * n_embd;
+    const uint bo = args.batch_offset + b;
+    device const float *res_hc = res_hc_batch + ulong(bo) * ulong(hc_dim) + base;
+    device float *xn = xn_batch + ulong(bo) * ulong(hc_dim) + base;
+    threadgroup float tg_red[8];
+    threadgroup float tg_r[1];
+    float r_sq = 0.0f;
+    for (uint j = tid; j < n_embd; j += 256u) {
+        const float rv = res_hc[j];
+        r_sq = fma(rv, rv, r_sq);
+    }
+    r_sq = simd_sum(r_sq);
+    if (lane == 0u) tg_red[sg] = r_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float tr = simd_sum(lane < 8u ? tg_red[lane] : 0.0f);
+        if (lane == 0u) tg_r[0] = 1.0f / sqrt(tr / float(n_embd) + args.rms_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_r = tg_r[0];
+    for (uint j = tid; j < n_embd; j += 256u) {
+        xn[j] = (res_hc[j] * inv_r) * next_hc_norm_w[base + j];
+    }
+}
+

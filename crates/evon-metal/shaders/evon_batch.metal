@@ -12268,3 +12268,77 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v5_pipe12_t512(
         *((device float4 *)(s_head + (r * N_SG + sg) * 128u) + lane) = ls[r];
     }
 }
+
+// ===========================================================================
+// Stage 2C-5J: Strictly 0.000e0 bit-exact B=1 HC up_mix (Q4_K)
+//   Grid: (ceil(n_embd / 2) = 1024, 1, 1) x (64, 1, 1) | 1 KiB tg_lo SRAM
+//   Hoists lo[256] once per TG + 2 sgs/TG (80L: 0.629 -> 0.602 ms, -4.3%).
+// ===========================================================================
+kernel void kernel_evon_hc_up_mix_q4_k_b1_s64(
+        constant EvbHcUpArgs &args [[buffer(0)]],
+        device const uchar *w_up   [[buffer(1)]],
+        device const float *lo     [[buffer(2)]],
+        device const float *xn     [[buffer(3)]],
+        device float *mixed_out    [[buffer(4)]],
+        uint tg_id [[threadgroup_position_in_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint sg    [[simdgroup_index_in_threadgroup]],
+        uint lane  [[thread_index_in_simdgroup]]) {
+    threadgroup float tg_lo[256];
+    ((threadgroup float4 *)tg_lo)[tid] = ((device const float4 *)lo)[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint i = tg_id * 2u + sg;
+    if (i >= args.n_embd || args.hc_mult != 4u || args.hc_lr != 256u) return;
+
+    const uint it = lane & 7u;
+    const uint iq_b = it >> 2u;
+    const uint ir_b = it & 3u;
+    const uint s = lane >> 3u;
+    const uint y_lane_off = (iq_b << 6u) + (ir_b << 3u);
+    const uint qs_lane_off = 16u + (iq_b << 5u) + (ir_b << 3u);
+    const uint sc_lane_off = 4u + (iq_b << 1u);
+
+    const uint row = s * args.n_embd + i;
+    device const uchar *blk = w_up + ulong(row) * 144ul;
+    float2 dm;
+    float4 d_vec, m_vec;
+    ushort4 q1, q2;
+    evb_q4_k_block_unpack(blk, sc_lane_off, qs_lane_off, dm, d_vec, m_vec, q1, q2);
+
+    threadgroup const float *y4 = tg_lo + y_lane_off;
+    const float4 yl_a = *(threadgroup const float4 *)(y4 + 0u);
+    const float4 yl_b = *(threadgroup const float4 *)(y4 + 4u);
+    const float4 yl_c = *(threadgroup const float4 *)(y4 + 32u);
+    const float4 yl_d = *(threadgroup const float4 *)(y4 + 36u);
+    const float4 yh_a = *(threadgroup const float4 *)(y4 + 128u);
+    const float4 yh_b = *(threadgroup const float4 *)(y4 + 132u);
+    const float4 yh_c = *(threadgroup const float4 *)(y4 + 160u);
+    const float4 yh_d = *(threadgroup const float4 *)(y4 + 164u);
+    const float sy0 = (yl_a.x + yl_a.y) + (yl_a.z + yl_a.w) + (yl_b.x + yl_b.y) + (yl_b.z + yl_b.w);
+    const float sy1 = (yl_c.x + yl_c.y) + (yl_c.z + yl_c.w) + (yl_d.x + yl_d.y) + (yl_d.z + yl_d.w);
+    const float sy2 = (yh_a.x + yh_a.y) + (yh_a.z + yh_a.w) + (yh_b.x + yh_b.y) + (yh_b.z + yh_b.w);
+    const float sy3 = (yh_c.x + yh_c.y) + (yh_c.z + yh_c.w) + (yh_d.x + yh_d.y) + (yh_d.z + yh_d.w);
+    const float a10 = dot(float4(yl_a.x, yl_a.z, yl_b.x, yl_b.z), float4(q1 & 0x000Fu));
+    const float a11 = dot(float4(yl_a.y, yl_a.w, yl_b.y, yl_b.w), float4(q1 & 0x0F00u));
+    const float a12 = dot(float4(yl_c.x, yl_c.z, yl_d.x, yl_d.z), float4(q1 & 0x00F0u));
+    const float a13 = dot(float4(yl_c.y, yl_c.w, yl_d.y, yl_d.w), float4(q1 & 0xF000u));
+    const float a20 = dot(float4(yh_a.x, yh_a.z, yh_b.x, yh_b.z), float4(q2 & 0x000Fu));
+    const float a21 = dot(float4(yh_a.y, yh_a.w, yh_b.y, yh_b.w), float4(q2 & 0x0F00u));
+    const float a22 = dot(float4(yh_c.x, yh_c.z, yh_d.x, yh_d.z), float4(q2 & 0x00F0u));
+    const float a23 = dot(float4(yh_c.y, yh_c.w, yh_d.y, yh_d.w), float4(q2 & 0xF000u));
+    const float pos = fma(d_vec.x, fma(a11, 1.0f / 256.0f, a10),
+                      fma(d_vec.y, fma(a13, 1.0f / 256.0f, a12),
+                      fma(d_vec.z, fma(a21, 1.0f / 256.0f, a20),
+                          d_vec.w * fma(a23, 1.0f / 256.0f, a22))));
+    const float neg = dot(float4(sy0, sy1, sy2, sy3), m_vec);
+    float g_part = fma(dm.x, pos, -dm.y * neg);
+    g_part += simd_shuffle_xor(g_part, 4u);
+    g_part += simd_shuffle_xor(g_part, 2u);
+    g_part += simd_shuffle_xor(g_part, 1u);
+    float contrib = (it == 0u) ? (xn[row] * evb_sigmoid(g_part)) : 0.0f;
+    const float mixed = simd_sum(contrib);
+    if (lane == 0u) {
+        mixed_out[i] = mixed * args.inv_hc;
+    }
+}

@@ -637,6 +637,12 @@ pub struct QsaPlePipelines {
     pub ple_gate_conv: ComputePipelineState,
     /// Batched PLE gate + dilated causal conv1d + optional snapshots & next `hc_attn_norm`.
     pub ple_gate_conv_batch: ComputePipelineState,
+    /// Stage 2C-5J: 2D parallel PLE RMS/gate stats (`(hc_mult, n_tok) x 256`).
+    pub ple_prep_2d: ComputePipelineState,
+    /// Stage 2C-5J: 32-TG register-window PLE causal conv1d + state shift (`0` TG barriers).
+    pub ple_conv_only_32tg: ComputePipelineState,
+    /// Stage 2C-5J: 2D parallel next `hc_attn_norm` (`(hc_mult, n_tok) x 256`).
+    pub ple_hcnorm_2d: ComputePipelineState,
     /// Combined QSA `attn_q/k/v` (`Q5_K`) + `indexer.q/k` (`BF16`) projections.
     pub qsa_qkv_idx_proj: ComputePipelineState,
     /// QSA norm + IMRoPE + optional Hadamard-256 + KV write + k-pool update.
@@ -756,6 +762,9 @@ impl QsaPlePipelines {
             ple_proj: make("kernel_evon_ple_proj")?,
             ple_gate_conv: make("kernel_evon_ple_gate_conv")?,
             ple_gate_conv_batch: make("kernel_evon_ple_gate_conv_batch")?,
+            ple_prep_2d: make("kernel_evon_ple_prep_2d")?,
+            ple_conv_only_32tg: make("kernel_evon_ple_conv_only_32tg")?,
+            ple_hcnorm_2d: make("kernel_evon_ple_hcnorm_2d")?,
             qsa_qkv_idx_proj: make("kernel_evon_qsa_qkv_idx_proj")?,
             qsa_prep_kv_and_pool: make("kernel_evon_qsa_prep_kv_and_pool")?,
             qsa_prep_batch: make("kernel_evon_qsa_prep_batch")?,
@@ -1424,6 +1433,9 @@ impl QsaPlePipelines {
     }
 
     /// Encodes batched PLE gate + dilated causal conv1d + optional snapshots & next `hc_attn_norm`.
+    /// For standard `(conv_kernel=4, ngram_size=3, n_embd=2048, fuse_hc_norm!=0)`, uses the
+    /// Stage 2C-5J strictly `0.000e0` bit-exact 3-kernel parallel pipeline (`0.928 -> 0.037 ms @ B=32`).
+    /// `key_batch` is overwritten in its per-`(s, bo)` `[0..2)` scalar slots after K1 finishes reading it.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_ple_gate_conv_batch(
         &self,
@@ -1441,6 +1453,67 @@ impl QsaPlePipelines {
         xn_batch: (&BufferRef, u64),
         ple_conv_snap: (&BufferRef, u64),
     ) {
+        if args.conv_kernel == 4
+            && args.ngram_size == 3
+            && args.n_embd == 2048
+            && args.fuse_hc_norm != 0
+            && args.n_tok > 0
+        {
+            enc.set_compute_pipeline_state(&self.ple_prep_2d);
+            enc.set_bytes(
+                0,
+                mem::size_of::<PleGateConvBatchArgs>() as u64,
+                (args as *const PleGateConvBatchArgs).cast(),
+            );
+            enc.set_buffer(1, Some(key_batch.0), key_batch.1);
+            enc.set_buffer(2, Some(val_batch.0), val_batch.1);
+            enc.set_buffer(3, Some(norm_key_w.0), norm_key_w.1);
+            enc.set_buffer(4, Some(norm_query_w.0), norm_query_w.1);
+            enc.set_buffer(5, Some(res_hc_batch.0), res_hc_batch.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.hc_mult), u64::from(args.n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+            enc.memory_barrier_with_resources(&[key_batch.0]);
+
+            enc.set_compute_pipeline_state(&self.ple_conv_only_32tg);
+            enc.set_bytes(
+                0,
+                mem::size_of::<PleGateConvBatchArgs>() as u64,
+                (args as *const PleGateConvBatchArgs).cast(),
+            );
+            enc.set_buffer(1, Some(key_batch.0), key_batch.1);
+            enc.set_buffer(2, Some(val_batch.0), val_batch.1);
+            enc.set_buffer(3, Some(norm_conv_w.0), norm_conv_w.1);
+            enc.set_buffer(4, Some(conv1d_f16.0), conv1d_f16.1);
+            enc.set_buffer(5, Some(ple_conv_state.0), ple_conv_state.1);
+            enc.set_buffer(6, Some(res_hc_batch.0), res_hc_batch.1);
+            enc.set_buffer(7, Some(ple_conv_snap.0), ple_conv_snap.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(
+                    u64::from(args.hc_mult),
+                    u64::from(args.n_embd.div_ceil(256)),
+                    1,
+                ),
+                MTLSize::new(256, 1, 1),
+            );
+            enc.memory_barrier_with_resources(&[res_hc_batch.0]);
+
+            enc.set_compute_pipeline_state(&self.ple_hcnorm_2d);
+            enc.set_bytes(
+                0,
+                mem::size_of::<PleGateConvBatchArgs>() as u64,
+                (args as *const PleGateConvBatchArgs).cast(),
+            );
+            enc.set_buffer(1, Some(next_hc_norm_w.0), next_hc_norm_w.1);
+            enc.set_buffer(2, Some(res_hc_batch.0), res_hc_batch.1);
+            enc.set_buffer(3, Some(xn_batch.0), xn_batch.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(args.hc_mult), u64::from(args.n_tok), 1),
+                MTLSize::new(256, 1, 1),
+            );
+            return;
+        }
         enc.set_compute_pipeline_state(&self.ple_gate_conv_batch);
         enc.set_bytes(
             0,
@@ -6445,6 +6518,221 @@ mod tests {
                         "selvec_r256_t1024 mismatch n_pool={n_pool} mode={mode}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn stage2c5j_ple_3k_bit_exact() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let qp = ctx.qsa_ple();
+        let n_embd = 2048usize;
+        let hc_mult = 4usize;
+        let hc_dim = n_embd * hc_mult;
+        let hist = 9usize;
+        let max_b = 36usize;
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+        let mk = |n: usize| ctx.device().new_buffer((n * 4) as u64, opts);
+        let k_orig = mk(max_b * hc_dim);
+        let k_ref = mk(max_b * hc_dim);
+        let k_alt = mk(max_b * hc_dim);
+        let val = mk(max_b * n_embd);
+        let nk = mk(hc_dim);
+        let nq = mk(hc_dim);
+        let nc = mk(hc_dim);
+        let nh = mk(hc_dim);
+        let cv = ctx.device().new_buffer((hc_dim * 4 * 2) as u64, opts);
+        let rhc_orig = mk(max_b * hc_dim);
+        let rhc_ref = mk(max_b * hc_dim);
+        let rhc_alt = mk(max_b * hc_dim);
+        let xn_ref = mk(max_b * hc_dim);
+        let xn_alt = mk(max_b * hc_dim);
+        let st_orig = mk(hist * hc_dim);
+        let st_ref = mk(hist * hc_dim);
+        let st_alt = mk(hist * hc_dim);
+        let sn_ref = mk(4 * hist * hc_dim);
+        let sn_alt = mk(4 * hist * hc_dim);
+
+        let mut seed = 0x2C5A_0001_CAFE_BABEu64;
+        let mut rng = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (((seed >> 32) & 0xFFFF) as f32 / 65535.0) - 0.5
+        };
+        unsafe {
+            for (b, n) in [
+                (&k_orig, max_b * hc_dim),
+                (&val, max_b * n_embd),
+                (&nk, hc_dim),
+                (&nq, hc_dim),
+                (&nc, hc_dim),
+                (&nh, hc_dim),
+                (&rhc_orig, max_b * hc_dim),
+                (&st_orig, hist * hc_dim),
+            ] {
+                let p = b.contents().cast::<f32>();
+                for i in 0..n {
+                    *p.add(i) = rng() * 0.5;
+                }
+            }
+            let cp = cv.contents().cast::<u16>();
+            for i in 0..(hc_dim * 4) {
+                *cp.add(i) = 0x3800u16; // +0.5 in f16
+            }
+        }
+        let assert_eq_f32 = |a: &metal::BufferRef, b: &metal::BufferRef, n: usize, lbl: &str| {
+            let mut diffs = 0usize;
+            let mut ma = 0.0f32;
+            let mut first = None;
+            unsafe {
+                let pa = a.contents().cast::<f32>();
+                let pb = b.contents().cast::<f32>();
+                for i in 0..n {
+                    let va = *pa.add(i);
+                    let vb = *pb.add(i);
+                    if va.to_bits() != vb.to_bits() {
+                        diffs += 1;
+                        ma = ma.max((va - vb).abs());
+                        if first.is_none() {
+                            first = Some((i, va, vb));
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                diffs, 0,
+                "stage2c5j_ple_3k_bit_exact mismatch in {lbl} max_abs={ma:.3e} first={first:?}"
+            );
+        };
+        for &(nt, bo, nsn) in &[
+            (1u32, 0u32, 0u32),
+            (3, 0, 2),
+            (4, 3, 2),
+            (8, 0, 0),
+            (32, 0, 0),
+        ] {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    k_orig.contents(),
+                    k_ref.contents(),
+                    max_b * hc_dim * 4,
+                );
+                std::ptr::copy_nonoverlapping(
+                    k_orig.contents(),
+                    k_alt.contents(),
+                    max_b * hc_dim * 4,
+                );
+                std::ptr::copy_nonoverlapping(
+                    rhc_orig.contents(),
+                    rhc_ref.contents(),
+                    max_b * hc_dim * 4,
+                );
+                std::ptr::copy_nonoverlapping(
+                    rhc_orig.contents(),
+                    rhc_alt.contents(),
+                    max_b * hc_dim * 4,
+                );
+                std::ptr::copy_nonoverlapping(
+                    st_orig.contents(),
+                    st_ref.contents(),
+                    hist * hc_dim * 4,
+                );
+                std::ptr::copy_nonoverlapping(
+                    st_orig.contents(),
+                    st_alt.contents(),
+                    hist * hc_dim * 4,
+                );
+            }
+            let args = PleGateConvBatchArgs {
+                n_tok: nt,
+                batch_offset: bo,
+                n_snaps: nsn,
+                n_embd: n_embd as u32,
+                hc_mult: hc_mult as u32,
+                conv_kernel: 4,
+                ngram_size: 3,
+                fuse_hc_norm: 1,
+                rms_eps: 1e-6,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            // Reference: original single-kernel ple_gate_conv_batch
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&qp.ple_gate_conv_batch);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<PleGateConvBatchArgs>() as u64,
+                (&args as *const PleGateConvBatchArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&k_ref), 0);
+            enc.set_buffer(2, Some(&val), 0);
+            enc.set_buffer(3, Some(&nk), 0);
+            enc.set_buffer(4, Some(&nq), 0);
+            enc.set_buffer(5, Some(&nc), 0);
+            enc.set_buffer(6, Some(&cv), 0);
+            enc.set_buffer(7, Some(&nh), 0);
+            enc.set_buffer(8, Some(&st_ref), 0);
+            enc.set_buffer(9, Some(&rhc_ref), 0);
+            enc.set_buffer(10, Some(&xn_ref), 0);
+            enc.set_buffer(11, Some(&sn_ref), 0);
+            enc.dispatch_thread_groups(MTLSize::new(hc_mult as u64, 1, 1), MTLSize::new(256, 1, 1));
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+
+            // Candidate: encode_ple_gate_conv_batch (routes to 3-kernel path)
+            let cb2 = ctx.queue().new_command_buffer();
+            let enc2 =
+                cb2.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
+            qp.encode_ple_gate_conv_batch(
+                enc2,
+                &args,
+                (&k_alt, 0),
+                (&val, 0),
+                (&nk, 0),
+                (&nq, 0),
+                (&nc, 0),
+                (&cv, 0),
+                (&nh, 0),
+                (&st_alt, 0),
+                (&rhc_alt, 0),
+                (&xn_alt, 0),
+                (&sn_alt, 0),
+            );
+            enc2.end_encoding();
+            cb2.commit();
+            cb2.wait_until_completed();
+
+            let off_n = bo as usize * hc_dim;
+            let len_n = nt as usize * hc_dim;
+            assert_eq_f32(
+                &rhc_ref,
+                &rhc_alt,
+                off_n + len_n,
+                &format!("rhc nt={nt} bo={bo}"),
+            );
+            assert_eq_f32(
+                &xn_ref,
+                &xn_alt,
+                off_n + len_n,
+                &format!("xn nt={nt} bo={bo}"),
+            );
+            assert_eq_f32(
+                &st_ref,
+                &st_alt,
+                hist * hc_dim,
+                &format!("st nt={nt} bo={bo}"),
+            );
+            if nsn > 0 {
+                assert_eq_f32(
+                    &sn_ref,
+                    &sn_alt,
+                    nsn as usize * hist * hc_dim,
+                    &format!("snap nt={nt} bo={bo}"),
+                );
             }
         }
     }

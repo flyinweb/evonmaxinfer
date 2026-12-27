@@ -274,6 +274,7 @@ mod macos {
         pub hc_down_q8_0_mma_f16_b32: ComputePipelineState,
         pub hc_down_q4_k_batch: ComputePipelineState,
         pub hc_up_mix_q4_k_batch: ComputePipelineState,
+        pub hc_up_mix_q4_k_b1_s64: ComputePipelineState,
         pub hc_up_mix_q4_k_mma_hw_b8: ComputePipelineState,
         pub hc_up_mix_q4_k_mma_b32: ComputePipelineState,
         pub hc_up_mix_q4_k_mma_hw_b32: ComputePipelineState,
@@ -438,6 +439,7 @@ mod macos {
                 hc_down_q8_0_mma_f16_b32: p("kernel_evon_hc_down_q8_0_mma_f16_b32")?,
                 hc_down_q4_k_batch: p("kernel_evon_hc_down_q4_k_batch")?,
                 hc_up_mix_q4_k_batch: p("kernel_evon_hc_up_mix_q4_k_batch")?,
+                hc_up_mix_q4_k_b1_s64: p("kernel_evon_hc_up_mix_q4_k_b1_s64")?,
                 hc_up_mix_q4_k_mma_hw_b8: p("kernel_evon_hc_up_mix_q4_k_mma_hw_b8")?,
                 hc_up_mix_q4_k_mma_b32: p("kernel_evon_hc_up_mix_q4_k_mma_b32")?,
                 hc_up_mix_q4_k_mma_hw_b32: p("kernel_evon_hc_up_mix_q4_k_mma_hw_b32")?,
@@ -877,6 +879,16 @@ mod macos {
                     &self.hc_up_mix_q4_k_h[(args.n_tok - 2) as usize],
                     u64::from(args.n_embd.div_ceil(4)),
                     128u64,
+                )
+            } else if args.n_tok == 1
+                && args.n_embd == 2048
+                && args.hc_mult == 4
+                && args.hc_lr == 256
+            {
+                (
+                    &self.hc_up_mix_q4_k_b1_s64,
+                    u64::from(args.n_embd.div_ceil(2)),
+                    64u64,
                 )
             } else {
                 (
@@ -10631,6 +10643,98 @@ mod tests {
                 0.0,
                 "gdn v5_pipe12 co nt={nt}"
             );
+        }
+    }
+
+    #[test]
+    fn stage2c5j_hc_up_b1_s64_bit_exact() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let bt = ctx.batch();
+        let n_embd = 2048usize;
+        let hc_mult = 4usize;
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+        let w = ctx
+            .device()
+            .new_buffer((hc_mult * n_embd * 144) as u64, opts);
+        let lo = ctx.device().new_buffer((256 * 4) as u64, opts);
+        let xn = ctx.device().new_buffer((hc_mult * n_embd * 4) as u64, opts);
+        let out_ref = ctx.device().new_buffer((n_embd * 4) as u64, opts);
+        let out_alt = ctx.device().new_buffer((n_embd * 4) as u64, opts);
+        let mut seed = 0x2C5A_BEEF_1234_5678u64;
+        let mut rng = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        unsafe {
+            let pw = w.contents().cast::<u8>();
+            for r in 0..(hc_mult * n_embd) {
+                let b = pw.add(r * 144);
+                *b.cast::<u16>() = 0x3400u16; // d = 0.25 in f16
+                *b.add(2).cast::<u16>() = 0x3000u16; // dmin = 0.125 in f16
+                for i in 4..144 {
+                    *b.add(i) = (rng() & 0xFF) as u8;
+                }
+            }
+            let pl = lo.contents().cast::<f32>();
+            for i in 0..256 {
+                *pl.add(i) = ((rng() & 0xFFFF) as f32 / 65535.0) - 0.5;
+            }
+            let px = xn.contents().cast::<f32>();
+            for i in 0..(hc_mult * n_embd) {
+                *px.add(i) = ((rng() & 0xFFFF) as f32 / 65535.0) - 0.5;
+            }
+        }
+        let args = EvbHcUpArgs {
+            n_tok: 1,
+            n_embd: n_embd as u32,
+            hc_mult: hc_mult as u32,
+            hc_lr: 256,
+            inv_hc: 0.25,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&bt.hc_up_mix_q4_k_batch);
+        enc.set_bytes(
+            0,
+            std::mem::size_of::<EvbHcUpArgs>() as u64,
+            (&args as *const EvbHcUpArgs).cast(),
+        );
+        enc.set_buffer(1, Some(&w), 0);
+        enc.set_buffer(2, Some(&lo), 0);
+        enc.set_buffer(3, Some(&xn), 0);
+        enc.set_buffer(4, Some(&out_ref), 0);
+        enc.dispatch_thread_groups(
+            MTLSize::new((n_embd / 4) as u64, 1, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+
+        let cb2 = ctx.queue().new_command_buffer();
+        let enc2 = cb2.new_compute_command_encoder();
+        bt.encode_hc_up_mix_batch(
+            enc2,
+            false,
+            &args,
+            (&w, 0),
+            (&lo, 0),
+            (&xn, 0),
+            (&out_alt, 0),
+        );
+        enc2.end_encoding();
+        cb2.commit();
+        cb2.wait_until_completed();
+
+        unsafe {
+            let a = std::slice::from_raw_parts(out_ref.contents().cast::<u32>(), n_embd);
+            let b = std::slice::from_raw_parts(out_alt.contents().cast::<u32>(), n_embd);
+            assert_eq!(a, b, "hc_up_mix_q4_k_b1_s64 must be bit-exact");
         }
     }
 }
