@@ -1364,7 +1364,7 @@ kernel void kernel_evon_qsa_gqa_decode(
             float vv;
             if (args.kv_mode == 1u) {
                 device const uchar *blk = vc + sg * 18u;
-                const float d = evq_half_load(blk);
+                const float d = simd_broadcast((lane == 0u) ? evq_half_load(blk) : 0.0f, 0u);
                 const uchar byte = blk[2u + (lane & 15u)];
                 const int q = (lane < 16u) ? int(byte & 0x0Fu) : int(byte >> 4u);
                 vv = float(q - 8) * d;
@@ -3285,7 +3285,7 @@ kernel void kernel_evon_qsa_gqa_grouped(
             float vv;
             if (args.kv_mode == 1u) {
                 device const uchar *blk = vc + sg * 18u;
-                const float d = evq_half_load(blk);
+                const float d = simd_broadcast((lane == 0u) ? evq_half_load(blk) : 0.0f, 0u);
                 const uchar byte = blk[2u + (lane & 15u)];
                 const int q = (lane < 16u) ? int(byte & 0x0Fu) : int(byte >> 4u);
                 vv = float(q - 8) * d;
@@ -4099,7 +4099,7 @@ kernel void kernel_evon_qsa_gqa_decode_paged(
             float vv;
             if (args.kv_mode == 1u) {
                 device const uchar *blk = vc + sg * 18u;
-                const float d = evq_half_load(blk);
+                const float d = simd_broadcast((lane == 0u) ? evq_half_load(blk) : 0.0f, 0u);
                 const uchar byte = blk[2u + (lane & 15u)];
                 const int q = (lane < 16u) ? int(byte & 0x0Fu) : int(byte >> 4u);
                 vv = float(q - 8) * d;
@@ -4279,7 +4279,7 @@ kernel void kernel_evon_qsa_gqa_grouped_paged(
             float vv;
             if (args.kv_mode == 1u) {
                 device const uchar *blk = vc + sg * 18u;
-                const float d = evq_half_load(blk);
+                const float d = simd_broadcast((lane == 0u) ? evq_half_load(blk) : 0.0f, 0u);
                 const uchar byte = blk[2u + (lane & 15u)];
                 const int q = (lane < 16u) ? int(byte & 0x0Fu) : int(byte >> 4u);
                 vv = float(q - 8) * d;
@@ -4839,7 +4839,7 @@ inline void evq_gqa_grouped_v2_body(
             float vv;
             if (args.kv_mode == 1u) {
                 device const uchar *blk = vc + sg * 18u;
-                const float d = evq_half_load(blk);
+                const float d = simd_broadcast((lane == 0u) ? evq_half_load(blk) : 0.0f, 0u);
                 const uchar byte = blk[2u + (lane & 15u)];
                 const int q = (lane < 16u) ? int(byte & 0x0Fu) : int(byte >> 4u);
                 vv = float(q - 8) * d;
