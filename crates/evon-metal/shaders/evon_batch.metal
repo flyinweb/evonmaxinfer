@@ -2000,6 +2000,11 @@ kernel void kernel_evon_mm_q4_k_pre_t(
 template [[host_name("kernel_evon_mm_q4_k_nr2_b1")]] kernel void kernel_evon_mm_q4_k_nr2_t<1u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
 template [[host_name("kernel_evon_mm_q4_k_nr2_b2")]] kernel void kernel_evon_mm_q4_k_nr2_t<2u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
 template [[host_name("kernel_evon_mm_q4_k_nr2_b3")]] kernel void kernel_evon_mm_q4_k_nr2_t<3u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
+template [[host_name("kernel_evon_mm_q4_k_nr2_b4")]] kernel void kernel_evon_mm_q4_k_nr2_t<4u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
+template [[host_name("kernel_evon_mm_q4_k_nr2_b5")]] kernel void kernel_evon_mm_q4_k_nr2_t<5u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
+template [[host_name("kernel_evon_mm_q4_k_nr2_b6")]] kernel void kernel_evon_mm_q4_k_nr2_t<6u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
+template [[host_name("kernel_evon_mm_q4_k_nr2_b7")]] kernel void kernel_evon_mm_q4_k_nr2_t<7u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
+template [[host_name("kernel_evon_mm_q4_k_nr2_b8")]] kernel void kernel_evon_mm_q4_k_nr2_t<8u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
 template [[host_name("kernel_evon_mm_q4_k_pre_b2")]] kernel void kernel_evon_mm_q4_k_pre_t<2u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
 template [[host_name("kernel_evon_mm_q4_k_pre_b3")]] kernel void kernel_evon_mm_q4_k_pre_t<3u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
 

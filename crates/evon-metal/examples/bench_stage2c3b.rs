@@ -160,12 +160,26 @@ fn main() {
     ] {
         let mut ref_ids: Option<Vec<u32>> = None;
         let mut entries = serde_json::Map::new();
-        for (label, k, adaptive) in [
-            ("k0", 0usize, false),
-            ("k1", 1usize, false),
-            ("k2", 2usize, false),
-            ("adaptive", 2usize, true),
-        ] {
+        let cases: &[(&str, usize, bool)] = if std::env::var("EVON_SWEEP_MTP").as_deref() == Ok("1")
+        {
+            &[
+                ("k0", 0, false),
+                ("k2", 2, false),
+                ("k5", 5, false),
+                ("adap2", 2, true),
+                ("adap4", 4, true),
+                ("adap5", 5, true),
+                ("adap6", 6, true),
+            ]
+        } else {
+            &[
+                ("k0", 0, false),
+                ("k1", 1, false),
+                ("k2", 2, false),
+                ("adaptive", 5, true),
+            ]
+        };
+        for &(label, k, adaptive) in cases {
             let opts = GenerateOptions {
                 max_tokens: max_tok,
                 temperature: 0.0,
@@ -187,7 +201,20 @@ fn main() {
                     ref_ids = Some(out.token_ids.clone());
                     true
                 }
-                Some(r) => *r == out.token_ids,
+                Some(r) => {
+                    if *r != out.token_ids {
+                        let first_diff =
+                            r.iter().zip(out.token_ids.iter()).position(|(a, b)| a != b);
+                        println!(
+                            "  DIFF [{name} {label}] len={} vs ref={} first_diff={first_diff:?} ref={:?} got={:?}",
+                            out.token_ids.len(),
+                            r.len(),
+                            first_diff.map(|i| &r[i..(i + 6).min(r.len())]),
+                            first_diff.map(|i| &out.token_ids[i..(i + 6).min(out.token_ids.len())]),
+                        );
+                    }
+                    *r == out.token_ids
+                }
             };
             let acc_rate = if out.mtp_drafted > 0 {
                 out.mtp_accepted as f64 / out.mtp_drafted as f64

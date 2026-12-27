@@ -13,9 +13,9 @@ pub struct GenerateOptions {
     pub top_k: usize,
     /// Presence penalty (strictly `0.0` in coding mode).
     pub presence_penalty: f32,
-    /// Number of speculative draft tokens proposed by `blk.40` MTP (`0`, `1`, or `2`).
+    /// Number of speculative draft tokens proposed by `blk.40` MTP (`0..=5`).
     pub mtp_draft_k: usize,
-    /// Dynamically adapts `mtp_draft_k` between `1` and `2` based on acceptance streaks (lossless).
+    /// Dynamically adapts `mtp_draft_k` between `1` and `mtp_draft_k` via lossless AIMD streaks.
     pub adaptive_mtp: bool,
     /// Optional `<think>` reasoning token budget enabling 8-gram loop early-exit.
     pub reasoning_budget: Option<usize>,
@@ -1531,8 +1531,9 @@ mod macos {
                 std::ptr::copy_nonoverlapping(prev, dst.add(m * 8192), 8192);
             }
             let start_pos = self.mtp_pos;
-            let fuse_k2 =
-                draft_k == 2 && opts.temperature <= 0.0 && start_pos + n_sync + 1 < self.max_ctx;
+            let fuse_kn = draft_k >= 2
+                && opts.temperature <= 0.0
+                && start_pos + n_sync + draft_k - 1 < self.max_ctx;
             let cb = self.ctx.queue().new_command_buffer();
             let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
             self.mtp_state.encode_mtp_batch(
@@ -1561,7 +1562,7 @@ mod macos {
             );
             enc.end_encoding();
             // Save ring state right after `d_0` finishes (exact post-`d_0` ring for rollback)
-            if draft_k == 2 {
+            if draft_k >= 2 {
                 let blit = cb.new_blit_command_encoder();
                 blit.copy_from_buffer(
                     &self.mtp_state.idx_k_ring,
@@ -1572,36 +1573,42 @@ mod macos {
                 );
                 blit.end_encoding();
             }
-            // Single-CB fused greedy `d_1` draft (zero CPU-GPU sync bubble between d0 & d1!)
-            if fuse_k2 {
-                let h_off = (m * 8192 * 4) as u64;
-                let enc2 =
-                    cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                self.mtp_state.encode_mtp_batch(
-                    &self.ctx,
-                    enc2,
-                    &self.mtp_batch,
-                    &self.weights_buf,
-                    &self.mtp_offsets,
-                    &self.head,
-                    (&self.mtp_batch.argmax_out, 0),
-                    (&self.mtp_batch.h_out_batch, h_off),
-                    (&self.mtp_batch.argmax_out, 4),
-                    1,
-                    (start_pos + n_sync) as u32,
-                    self.meta.rope_sections,
-                    self.meta.rope_freq_base,
-                    self.meta.indexer_top_k as u32,
-                    self.meta.indexer_kpool as u32,
-                    self.meta.n_expert as u32,
-                    self.meta.n_expert_used as u32,
-                    self.meta.n_ff_exp as u32,
-                    self.meta.rms_eps,
-                    0,
-                    true,
-                    self.meta.n_vocab,
-                );
-                enc2.end_encoding();
+            // Single-CB fused greedy `d_1..d_{k-1}` drafts (zero CPU-GPU sync bubble!)
+            if fuse_kn {
+                for step in 1..draft_k {
+                    let h_off = if step == 1 {
+                        (m * 8192 * 4) as u64
+                    } else {
+                        0u64
+                    };
+                    let enc_s =
+                        cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+                    self.mtp_state.encode_mtp_batch(
+                        &self.ctx,
+                        enc_s,
+                        &self.mtp_batch,
+                        &self.weights_buf,
+                        &self.mtp_offsets,
+                        &self.head,
+                        (&self.mtp_batch.argmax_out, ((step - 1) * 4) as u64),
+                        (&self.mtp_batch.h_out_batch, h_off),
+                        (&self.mtp_batch.argmax_out, (step * 4) as u64),
+                        1,
+                        (start_pos + n_sync + step - 1) as u32,
+                        self.meta.rope_sections,
+                        self.meta.rope_freq_base,
+                        self.meta.indexer_top_k as u32,
+                        self.meta.indexer_kpool as u32,
+                        self.meta.n_expert as u32,
+                        self.meta.n_expert_used as u32,
+                        self.meta.n_ff_exp as u32,
+                        self.meta.rms_eps,
+                        0,
+                        true,
+                        self.meta.n_vocab,
+                    );
+                    enc_s.end_encoding();
+                }
                 self.mtp_state.restore_ring_snapshot(cb, &self.mtp_batch, 0);
             }
             cb.commit();
@@ -1612,13 +1619,16 @@ mod macos {
             self.mtp_sync_toks.clear();
             self.mtp_sync_h.clear();
 
-            if fuse_k2 {
-                let d0 = self.mtp_batch.read_argmax_slot(0);
-                if self.tokenizer.is_eos(d0) {
-                    return vec![(d0, None)];
+            if fuse_kn {
+                let mut drafts = Vec::with_capacity(draft_k);
+                for step in 0..draft_k {
+                    let d = self.mtp_batch.read_argmax_slot(step);
+                    drafts.push((d, None));
+                    if self.tokenizer.is_eos(d) {
+                        break;
+                    }
                 }
-                let d1 = self.mtp_batch.read_argmax_slot(1);
-                return vec![(d0, None), (d1, None)];
+                return drafts;
             }
 
             let (d0, q0) = if opts.temperature <= 0.0 {
@@ -1631,52 +1641,75 @@ mod macos {
             };
             let mut drafts = vec![(d0, q0)];
 
-            if draft_k == 2 && !self.tokenizer.is_eos(d0) && self.mtp_pos + 1 < self.max_ctx {
-                self.mtp_batch.write_token_ids(&[d0]);
-                let h_off = (m * 8192 * 4) as u64;
-                let cb2 = self.ctx.queue().new_command_buffer();
-                let enc2 =
-                    cb2.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                self.mtp_state.encode_mtp_batch(
-                    &self.ctx,
-                    enc2,
-                    &self.mtp_batch,
-                    &self.weights_buf,
-                    &self.mtp_offsets,
-                    &self.head,
-                    (&self.mtp_batch.token_ids, 0),
-                    (&self.mtp_batch.h_out_batch, h_off),
-                    (&self.mtp_batch.argmax_out, 0),
-                    1,
-                    self.mtp_pos as u32,
-                    self.meta.rope_sections,
-                    self.meta.rope_freq_base,
-                    self.meta.indexer_top_k as u32,
-                    self.meta.indexer_kpool as u32,
-                    self.meta.n_expert as u32,
-                    self.meta.n_expert_used as u32,
-                    self.meta.n_ff_exp as u32,
-                    self.meta.rms_eps,
-                    0,
-                    true,
-                    self.meta.n_vocab,
-                );
-                enc2.end_encoding();
-                // Always restore `idx_k_ring` back to exact post-`d_0` state
-                self.mtp_state
-                    .restore_ring_snapshot(cb2, &self.mtp_batch, 0);
-                cb2.commit();
-                cb2.wait_until_completed();
+            if draft_k >= 2
+                && !self.tokenizer.is_eos(d0)
+                && self.mtp_pos + draft_k - 1 < self.max_ctx
+            {
+                let mut prev_d = d0;
+                for step in 1..draft_k {
+                    self.mtp_batch.write_token_ids(&[prev_d]);
+                    let h_off = if step == 1 {
+                        (m * 8192 * 4) as u64
+                    } else {
+                        0u64
+                    };
+                    let cb2 = self.ctx.queue().new_command_buffer();
+                    let enc2 =
+                        cb2.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+                    self.mtp_state.encode_mtp_batch(
+                        &self.ctx,
+                        enc2,
+                        &self.mtp_batch,
+                        &self.weights_buf,
+                        &self.mtp_offsets,
+                        &self.head,
+                        (&self.mtp_batch.token_ids, 0),
+                        (&self.mtp_batch.h_out_batch, h_off),
+                        (&self.mtp_batch.argmax_out, 0),
+                        1,
+                        (self.mtp_pos + step - 1) as u32,
+                        self.meta.rope_sections,
+                        self.meta.rope_freq_base,
+                        self.meta.indexer_top_k as u32,
+                        self.meta.indexer_kpool as u32,
+                        self.meta.n_expert as u32,
+                        self.meta.n_expert_used as u32,
+                        self.meta.n_ff_exp as u32,
+                        self.meta.rms_eps,
+                        0,
+                        true,
+                        self.meta.n_vocab,
+                    );
+                    enc2.end_encoding();
+                    if step + 1 == draft_k {
+                        self.mtp_state
+                            .restore_ring_snapshot(cb2, &self.mtp_batch, 0);
+                    }
+                    cb2.commit();
+                    cb2.wait_until_completed();
 
-                let (d1, q1) = if opts.temperature <= 0.0 {
-                    (self.mtp_batch.read_argmax_slot(0), None)
-                } else {
-                    let l1 = self.mtp_state.read_logits(self.meta.n_vocab);
-                    let probs = top_k_top_p_probs(&l1, opts);
-                    let tok = sample_from_probs(&probs, rng);
-                    (tok, Some(probs))
-                };
-                drafts.push((d1, q1));
+                    let (ds, qs) = if opts.temperature <= 0.0 {
+                        (self.mtp_batch.read_argmax_slot(0), None)
+                    } else {
+                        let ls = self.mtp_state.read_logits(self.meta.n_vocab);
+                        let probs = top_k_top_p_probs(&ls, opts);
+                        let tok = sample_from_probs(&probs, rng);
+                        (tok, Some(probs))
+                    };
+                    let stop = self.tokenizer.is_eos(ds);
+                    drafts.push((ds, qs));
+                    if stop {
+                        if step + 1 < draft_k {
+                            let cb_rb = self.ctx.queue().new_command_buffer();
+                            self.mtp_state
+                                .restore_ring_snapshot(cb_rb, &self.mtp_batch, 0);
+                            cb_rb.commit();
+                            cb_rb.wait_until_completed();
+                        }
+                        break;
+                    }
+                    prev_d = ds;
+                }
             }
             drafts
         }
@@ -1800,7 +1833,7 @@ mod macos {
             ts[ts.len() / 2]
         }
 
-        /// Runs batched prefill + optional zero-copy MTP speculative decode (`mtp_draft_k = 0..=2`).
+        /// Runs batched prefill + optional zero-copy MTP speculative decode (`mtp_draft_k = 0..=5`).
         pub fn generate_with_callback(
             &mut self,
             prompt_tokens: &[u32],
@@ -1813,7 +1846,7 @@ mod macos {
                     opts.presence_penalty
                 )));
             }
-            let draft_k = opts.mtp_draft_k.min(2);
+            let draft_k = opts.mtp_draft_k.min(crate::SNAP_MAX);
             let pf = self.prefill_tokens_ex(prompt_tokens, draft_k > 0)?;
             let mut rng = opts.seed.unwrap_or_else(|| {
                 SystemTime::now()
@@ -1948,8 +1981,11 @@ mod macos {
                     last_tok = next_tok;
                 }
             } else {
-                let mut cur_k = draft_k;
-                let mut low_acc_streak = 0u32;
+                let mut cur_k = if opts.adaptive_mtp && draft_k >= 2 {
+                    2.min(draft_k)
+                } else {
+                    draft_k
+                };
                 let mut full_acc_streak = 0u32;
                 while generated.len() < opts.max_tokens && self.seq_pos + 1 < self.max_ctx {
                     let remaining = opts.max_tokens - generated.len();
@@ -2205,30 +2241,21 @@ mod macos {
                         cb_rb.wait_until_completed();
                     }
 
-                    // Lossless adaptive MTP draft width controller
-                    if opts.adaptive_mtp && draft_k == 2 {
-                        if k_eff == 2 {
-                            if n_acc == 0 {
-                                cur_k = 1;
-                                low_acc_streak = 0;
-                                full_acc_streak = 0;
-                            } else if n_acc == 1 {
-                                low_acc_streak += 1;
-                                if low_acc_streak >= 2 {
-                                    cur_k = 1;
-                                    low_acc_streak = 0;
-                                }
-                            } else {
-                                low_acc_streak = 0;
-                            }
-                        } else if k_eff == 1 {
-                            if n_acc == 1 {
-                                full_acc_streak += 1;
-                                if full_acc_streak >= 2 {
-                                    cur_k = 2;
-                                    full_acc_streak = 0;
-                                }
-                            } else {
+                    // Lossless AIMD adaptive MTP draft width controller (`1..=draft_k`):
+                    // starts at `k=2`, ramps `+1` on full acceptance (2-streak from `k=1`),
+                    // drops immediately to `1` on 0 accept or `n_acc.min(cur_k - 1)` on partial miss.
+                    if opts.adaptive_mtp && draft_k >= 2 {
+                        if n_acc == 0 {
+                            cur_k = 1;
+                            full_acc_streak = 0;
+                        } else if n_acc < k_eff {
+                            full_acc_streak = 0;
+                            cur_k = n_acc.min(cur_k.saturating_sub(1)).max(1);
+                        } else {
+                            full_acc_streak += 1;
+                            let need = if cur_k == 1 { 2 } else { 1 };
+                            if cur_k < draft_k && full_acc_streak >= need {
+                                cur_k += 1;
                                 full_acc_streak = 0;
                             }
                         }

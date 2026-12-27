@@ -179,7 +179,7 @@ impl ContinuousBatchScheduler {
         }
 
         let recommended_mtp_k = if active_count == 1 && all_decode && !entries.is_empty() {
-            2
+            5
         } else {
             0
         };
@@ -305,7 +305,7 @@ mod tests {
         sched.commit_step(&p0, &[(s0, 99, false)]);
 
         let p1 = sched.plan_next_step();
-        assert_eq!(p1.recommended_mtp_k, 2);
+        assert_eq!(p1.recommended_mtp_k, 5);
         assert_eq!(p1.entries.len(), 1);
         assert_eq!(p1.entries[0].token_id, 99);
         assert_eq!(p1.entries[0].seq_pos, 2);
@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(sched.active_slots(), 1);
 
         let p2 = sched.plan_next_step();
-        assert_eq!(p2.recommended_mtp_k, 2);
+        assert_eq!(p2.recommended_mtp_k, 5);
         let done2 = sched.commit_step(&p2, &[(s1, 22, true)]);
         assert_eq!(done2, vec![2]);
         assert_eq!(sched.active_slots(), 0);

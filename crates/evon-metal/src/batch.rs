@@ -4,8 +4,8 @@
 /// Maximum token batch width supported by `evon_batch.metal`.
 pub const BATCH_MAX: usize = 32;
 
-/// Maximum speculative-verify rollback snapshots retained per forward pass (`K <= 2`).
-pub const SNAP_MAX: usize = 2;
+/// Maximum speculative-verify rollback snapshots retained per forward pass (`K <= 5`).
+pub const SNAP_MAX: usize = 5;
 
 /// Maximum number of logits slots evaluated in a single heterogeneous multi-slot forward pass.
 pub const MAX_LOGITS_SLOTS: usize = 8;
@@ -30,7 +30,7 @@ pub enum BatchLogitsMode {
     None,
     /// Compute logits only for token `n_tok - 1`, written to `logits_batch[0]`.
     LastOnly,
-    /// Compute logits for every token `0..n_tok` (`n_tok <= 3`), written to `logits_batch[0..n_tok]`.
+    /// Compute logits for every token `0..n_tok` (`n_tok <= MAX_LOGITS_SLOTS`), written to `logits_batch[0..n_tok]`.
     All,
 }
 
@@ -284,6 +284,11 @@ mod macos {
         pub mm_q4_k_nr2_b3: ComputePipelineState,
         pub mm_q4_k_nr2_true_b2: ComputePipelineState,
         pub mm_q4_k_nr2_true_b3: ComputePipelineState,
+        pub mm_q4_k_nr2_true_b4: ComputePipelineState,
+        pub mm_q4_k_nr2_true_b5: ComputePipelineState,
+        pub mm_q4_k_nr2_true_b6: ComputePipelineState,
+        pub mm_q4_k_nr2_true_b7: ComputePipelineState,
+        pub mm_q4_k_nr2_true_b8: ComputePipelineState,
         pub mm_q4_k_tile_b2: ComputePipelineState,
         pub mm_q4_k_tile_b3: ComputePipelineState,
         pub mm_q4_k_tile_b4: ComputePipelineState,
@@ -429,6 +434,11 @@ mod macos {
                 mm_q4_k_nr2_b3: p("kernel_evon_mm_q4_k_pre_b3")?,
                 mm_q4_k_nr2_true_b2: p("kernel_evon_mm_q4_k_nr2_b2")?,
                 mm_q4_k_nr2_true_b3: p("kernel_evon_mm_q4_k_nr2_b3")?,
+                mm_q4_k_nr2_true_b4: p("kernel_evon_mm_q4_k_nr2_b4")?,
+                mm_q4_k_nr2_true_b5: p("kernel_evon_mm_q4_k_nr2_b5")?,
+                mm_q4_k_nr2_true_b6: p("kernel_evon_mm_q4_k_nr2_b6")?,
+                mm_q4_k_nr2_true_b7: p("kernel_evon_mm_q4_k_nr2_b7")?,
+                mm_q4_k_nr2_true_b8: p("kernel_evon_mm_q4_k_nr2_b8")?,
                 mm_q4_k_tile_b2: p("kernel_evon_mm_q4_k_tile_b2")?,
                 mm_q4_k_tile_b3: p("kernel_evon_mm_q4_k_tile_b3")?,
                 mm_q4_k_tile_b4: p("kernel_evon_mm_q4_k_tile_b4")?,
@@ -866,9 +876,33 @@ mod macos {
                         1u64,
                         128u64,
                     ),
-                    4..=8 => (
-                        &self.mm_q4_k_mma32_b8,
-                        u64::from(n.div_ceil(32)),
+                    4 => (
+                        &self.mm_q4_k_nr2_true_b4,
+                        u64::from(n.div_ceil(8)),
+                        1u64,
+                        128u64,
+                    ),
+                    5 => (
+                        &self.mm_q4_k_nr2_true_b5,
+                        u64::from(n.div_ceil(8)),
+                        1u64,
+                        128u64,
+                    ),
+                    6 => (
+                        &self.mm_q4_k_nr2_true_b6,
+                        u64::from(n.div_ceil(8)),
+                        1u64,
+                        128u64,
+                    ),
+                    7 => (
+                        &self.mm_q4_k_nr2_true_b7,
+                        u64::from(n.div_ceil(8)),
+                        1u64,
+                        128u64,
+                    ),
+                    8 => (
+                        &self.mm_q4_k_nr2_true_b8,
+                        u64::from(n.div_ceil(8)),
                         1u64,
                         128u64,
                     ),
@@ -1786,8 +1820,8 @@ mod macos {
                 sel_state: zero_shared(device, b * 256 * 4),
                 h_in_batch: zero_shared(device, b * 8192 * 4),
                 h_out_batch: zero_shared(device, b * 8192 * 4),
-                argmax_part: zero_shared(device, 4 * 64 * 8),
-                argmax_out: zero_shared(device, 4 * 4),
+                argmax_part: zero_shared(device, (MAX_LOGITS_SLOTS as u64) * 64 * 8),
+                argmax_out: zero_shared(device, (MAX_LOGITS_SLOTS as u64) * 4),
                 idx_k_ring_snap: zero_shared(device, (SNAP_MAX * 4 * 128 * 4) as u64),
                 n_pools_max,
             }
@@ -1837,7 +1871,7 @@ mod macos {
         /// Reads GPU-computed argmax token ID for MTP slot `slot`.
         #[must_use]
         pub fn read_argmax_slot(&self, slot: usize) -> u32 {
-            assert!(slot < 4);
+            assert!(slot < MAX_LOGITS_SLOTS);
             unsafe { *self.argmax_out.contents().cast::<u32>().add(slot) }
         }
 
@@ -2057,7 +2091,7 @@ mod macos {
             assert!((1..=BATCH_MAX).contains(&n_tok));
             assert!(n_snaps <= SNAP_MAX && n_snaps <= n_tok);
             if logits_mode == BatchLogitsMode::All {
-                assert!(n_tok <= 3);
+                assert!(n_tok <= MAX_LOGITS_SLOTS);
             }
             let bt = ctx.batch();
             let qsa_ple = ctx.qsa_ple();
@@ -9321,6 +9355,90 @@ mod tests {
                     "gdn_v3 NOT bit-exact n_tok={n_tok}: {e_co:.3e}/{e_st:.3e}/{e_go:.3e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn q4k_nr2_b4_to_b8_matches_f32_b4_ieee_fp32() {
+        let Ok(ctx) = EvonMetalContext::new() else {
+            return;
+        };
+        let bt = ctx.batch();
+        let dev = ctx.device();
+        let opts = MTLResourceOptions::StorageModeShared;
+        let k = 2048usize;
+        let n = 259usize;
+        let nb = k / 256;
+        let mut w = vec![0u8; n * nb * 144];
+        for (i, b) in w.iter_mut().enumerate() {
+            *b = ((i * 31 + 17 * 17) & 0xFF) as u8;
+        }
+        for off in (0..w.len()).step_by(144) {
+            w[off] = 0x00;
+            w[off + 1] = 0x2C;
+            w[off + 2] = 0x00;
+            w[off + 3] = 0x28;
+        }
+        let x: Vec<f32> = (0..8 * k)
+            .map(|i| (i as f32 * 0.017).sin() * 0.25)
+            .collect();
+        let bw = dev.new_buffer_with_data(w.as_ptr().cast(), w.len() as u64, opts);
+        let bx = dev.new_buffer_with_data(x.as_ptr().cast(), (x.len() * 4) as u64, opts);
+        for (nt, pso) in [
+            (4usize, &bt.mm_q4_k_nr2_true_b4),
+            (5, &bt.mm_q4_k_nr2_true_b5),
+            (6, &bt.mm_q4_k_nr2_true_b6),
+            (7, &bt.mm_q4_k_nr2_true_b7),
+            (8, &bt.mm_q4_k_nr2_true_b8),
+        ] {
+            let args = EvbMmArgs {
+                n_tok: nt as u32,
+                k: k as u32,
+                n: n as u32,
+                _pad: 0,
+            };
+            let yr = dev.new_buffer((nt * n * 4) as u64, opts);
+            let yn = dev.new_buffer((nt * n * 4) as u64, opts);
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&bt.mm_q4_k_f32);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbMmArgs>() as u64,
+                (&args as *const EvbMmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&bw), 0);
+            enc.set_buffer(2, Some(&bx), 0);
+            enc.set_buffer(3, Some(&yr), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new(n.div_ceil(4) as u64, nt.div_ceil(4) as u64, 1),
+                MTLSize::new(128, 1, 1),
+            );
+            enc.set_compute_pipeline_state(pso);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbMmArgs>() as u64,
+                (&args as *const EvbMmArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&bw), 0);
+            enc.set_buffer(2, Some(&bx), 0);
+            enc.set_buffer(3, Some(&yn), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new(n.div_ceil(8) as u64, 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let sr = unsafe { std::slice::from_raw_parts(yr.contents().cast::<f32>(), nt * n) };
+            let sn = unsafe { std::slice::from_raw_parts(yn.contents().cast::<f32>(), nt * n) };
+            let ref_max = sr.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            let ma = max_abs(sr, sn);
+            let norm_err = ma / ref_max;
+            assert!(
+                norm_err < 5e-7,
+                "nr2_b{nt} diverged from f32_b4: max_abs={ma:.3e} norm_err={norm_err:.3e}"
+            );
         }
     }
 }

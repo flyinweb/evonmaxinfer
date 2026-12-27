@@ -364,6 +364,13 @@ fn main() {
     let mut sum_drafted = 0usize;
     let mut sum_accepted = 0usize;
 
+    let eval_k: usize = std::env::var("EVON_MTP_K")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
+    let eval_adaptive = std::env::var("EVON_MTP_ADAPTIVE")
+        .map(|s| s != "0")
+        .unwrap_or(true);
     for task in &tasks {
         let ids = engine.tokenizer.encode(&task.prompt, true);
         let opts = GenerateOptions {
@@ -372,8 +379,8 @@ fn main() {
             top_p: 1.0,
             top_k: 0,
             presence_penalty: 0.0,
-            mtp_draft_k: 2,
-            adaptive_mtp: true,
+            mtp_draft_k: eval_k,
+            adaptive_mtp: eval_adaptive,
             reasoning_budget: task.reasoning_budget,
             seed: Some(42),
         };
@@ -633,8 +640,8 @@ fn main() {
         top_p: 1.0,
         top_k: 0,
         presence_penalty: 0.0,
-        mtp_draft_k: 2,
-        adaptive_mtp: true,
+        mtp_draft_k: eval_k,
+        adaptive_mtp: eval_adaptive,
         reasoning_budget: None,
         seed: Some(42),
     };
@@ -714,7 +721,7 @@ fn main() {
         "stage": stage_name,
         "kv_mode": "HadamardQ4_0",
         "max_ctx": 8192,
-        "mtp_mode": "adaptive_k2",
+        "mtp_mode": format!("{}{}", if eval_adaptive { "adaptive_k" } else { "fixed_k" }, eval_k),
         "passed": passed,
         "total": total_tasks,
         "avg_decode_tok_s": avg_dec,

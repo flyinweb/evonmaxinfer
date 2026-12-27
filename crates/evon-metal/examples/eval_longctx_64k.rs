@@ -128,7 +128,7 @@ fn main() {
         top_p: 1.0,
         top_k: 0,
         presence_penalty: 0.0,
-        mtp_draft_k: 2,
+        mtp_draft_k: 5,
         adaptive_mtp: true,
         reasoning_budget: None,
         seed: Some(42),
