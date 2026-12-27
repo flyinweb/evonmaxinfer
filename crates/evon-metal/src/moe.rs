@@ -5211,9 +5211,11 @@ pub fn iq1_b01_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
 pub fn moe_dn_ng(n_tok: usize) -> u64 {
     match n_tok {
         1 => 128,
-        2..=4 => 96,
+        2 => 76,
+        3 => 48,
+        4 => 96,
         5..=8 => 48,
-        _ => 38,
+        _ => 48,
     }
 }
 
@@ -5238,10 +5240,8 @@ pub fn iq2_algsgn_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)
 /// MoE `down` config (`B=3` wins `-0.115 ms`). Returns `None` for other `B` where `tg_cur` wins.
 #[must_use]
 pub fn iq2_algsgn_dn_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
-    match (n_tok, dtype) {
-        (3, 16 | 17) => Some(("h4_r16", 96)),
-        _ => None,
-    }
+    let _ = (n_tok, dtype);
+    None
 }
 
 /// Stage 2C-4R: Optimal zero-LUT-init `constant EVON_IQ1S_GRID_GPU` MoE `gate+up+SiLU` config

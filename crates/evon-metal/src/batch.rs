@@ -303,6 +303,7 @@ mod macos {
         pub mm_q4_k_mma32_hw_b32: ComputePipelineState,
         pub mm_q4_k_mma32_2x2_b32: ComputePipelineState,
         pub mm_q4_k_mma32_2x2_k64_b32: ComputePipelineState,
+        pub mm_q4_k_mma32_nox_k64_b32: ComputePipelineState,
         pub mm_q4_k_mma16_b32: ComputePipelineState,
         pub mm_q4_k_mma16_k64_b32: ComputePipelineState,
         pub mm_q4_k_mma32_2x2_db_b32: ComputePipelineState,
@@ -480,6 +481,7 @@ mod macos {
                 mm_q4_k_mma32_hw_b32: p("kernel_evon_mm_q4_k_mma32_hw_b32")?,
                 mm_q4_k_mma32_2x2_b32: p("kernel_evon_mm_q4_k_mma32_2x2_b32")?,
                 mm_q4_k_mma32_2x2_k64_b32: p("kernel_evon_mm_q4_k_mma32_2x2_k64_b32")?,
+                mm_q4_k_mma32_nox_k64_b32: p("kernel_evon_mm_q4_k_mma32_nox_k64_b32")?,
                 mm_q4_k_mma16_b32: p("kernel_evon_mm_q4_k_mma16_b32")?,
                 mm_q4_k_mma16_k64_b32: p("kernel_evon_mm_q4_k_mma16_k64_b32")?,
                 mm_q4_k_mma32_2x2_db_b32: p("kernel_evon_mm_q4_k_mma32_2x2_db_b32")?,
@@ -891,17 +893,35 @@ mod macos {
                         1u64,
                         128u64,
                     ),
-                    2..=8 => (
-                        &self.mm_q4_k_nr2h[(n_tok - 2) as usize],
-                        u64::from(n.div_ceil(8)),
-                        1u64,
-                        128u64,
-                    ),
+                    2..=8 => {
+                        if n > 4096 && n_tok >= 7 {
+                            (
+                                &self.mm_q4_k_mma32_b8,
+                                u64::from(n.div_ceil(32)),
+                                1u64,
+                                128u64,
+                            )
+                        } else {
+                            (
+                                &self.mm_q4_k_nr2h[(n_tok - 2) as usize],
+                                u64::from(n.div_ceil(8)),
+                                1u64,
+                                128u64,
+                            )
+                        }
+                    }
                     _ => {
                         if n <= 4096 {
                             (
                                 &self.mm_q4_k_mma16_b32,
                                 u64::from(n.div_ceil(16)),
+                                1u64,
+                                128u64,
+                            )
+                        } else if n_tok == 32 {
+                            (
+                                &self.mm_q4_k_mma32_nox_k64_b32,
+                                u64::from(n.div_ceil(32)),
                                 1u64,
                                 128u64,
                             )
@@ -944,23 +964,12 @@ mod macos {
                         1u64,
                         128u64,
                     ),
-                    _ => {
-                        if n <= 4096 {
-                            (
-                                &self.mm_q5_k_mma16_b32,
-                                u64::from(n.div_ceil(16)),
-                                1u64,
-                                128u64,
-                            )
-                        } else {
-                            (
-                                &self.mm_q5_k_mma32_2x2_b32,
-                                u64::from(n.div_ceil(32)),
-                                1u64,
-                                128u64,
-                            )
-                        }
-                    }
+                    _ => (
+                        &self.mm_q5_k_mma16_b32,
+                        u64::from(n.div_ceil(16)),
+                        1u64,
+                        128u64,
+                    ),
                 }
             } else if std::ptr::eq(pso, &self.mm_bf16_f32) && n_tok >= 9 {
                 (
@@ -3274,7 +3283,7 @@ mod macos {
                         nt,
                         dn_ng,
                     );
-                } else if n_tok <= 4 {
+                } else if n_tok == 1 || (3..=4).contains(&n_tok) {
                     moe.encode_down_merge_batch(
                         enc,
                         &dn_args,
@@ -5476,7 +5485,7 @@ mod macos {
                     nt,
                     dn_ng,
                 );
-            } else if n_tok <= 4 {
+            } else if n_tok == 1 || (3..=4).contains(&n_tok) {
                 moe.encode_down_merge_batch(
                     enc,
                     &dn_args,
@@ -9707,5 +9716,93 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stage2c5c_q4k_nox_k64_bit_exact() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let bt = ctx.batch();
+        let dev = ctx.device();
+        let opts = MTLResourceOptions::StorageModeShared;
+        let mut seed = 0x5C5C_2026_1227_0001u64;
+        let mut rng = || -> u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let (k, n, nt) = (2048u32, 4128u32, 32u32);
+        let wbytes = (n as usize) * (k as usize / 256) * 144;
+        let bw = dev.new_buffer(wbytes as u64, opts);
+        let wp = bw.contents().cast::<u32>();
+        for i in 0..(wbytes / 4) {
+            unsafe { *wp.add(i) = rng() };
+        }
+        let wbp = bw.contents().cast::<u8>();
+        for r in 0..(n as usize) {
+            for ib in 0..(k as usize / 256) {
+                let off = (r * (k as usize / 256) + ib) * 144;
+                unsafe {
+                    *wbp.add(off) = 0x00;
+                    *wbp.add(off + 1) = 0x18;
+                    *wbp.add(off + 2) = 0x00;
+                    *wbp.add(off + 3) = 0x14;
+                }
+            }
+        }
+        let xv: Vec<f32> = (0..(nt * k) as usize)
+            .map(|_| ((rng() & 0xFFFF) as f32 / 65535.0) - 0.5)
+            .collect();
+        let bx = dev.new_buffer_with_data(xv.as_ptr().cast(), (xv.len() * 4) as u64, opts);
+        let yr = dev.new_buffer((nt * n * 4) as u64, opts);
+        let yn = dev.new_buffer((nt * n * 4) as u64, opts);
+        let args = EvbMmArgs {
+            n_tok: nt,
+            k,
+            n,
+            _pad: 0,
+        };
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&bt.mm_q4_k_mma32_2x2_b32);
+        enc.set_bytes(
+            0,
+            mem::size_of::<EvbMmArgs>() as u64,
+            (&args as *const EvbMmArgs).cast(),
+        );
+        enc.set_buffer(1, Some(&bw), 0);
+        enc.set_buffer(2, Some(&bx), 0);
+        enc.set_buffer(3, Some(&yr), 0);
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(n.div_ceil(32)), 1, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        bt.encode_mm(
+            enc,
+            &bt.mm_q4_k_f32,
+            false,
+            nt,
+            k,
+            n,
+            (&bw, 0),
+            (&bx, 0),
+            (&yn, 0),
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let sr =
+            unsafe { std::slice::from_raw_parts(yr.contents().cast::<f32>(), (nt * n) as usize) };
+        let sn =
+            unsafe { std::slice::from_raw_parts(yn.contents().cast::<f32>(), (nt * n) as usize) };
+        let ma = sr
+            .iter()
+            .zip(sn.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            ma, 0.0,
+            "q4k mma32_nox_k64_b32 must be 0.0e0 bit-exact vs mma32_2x2_b32"
+        );
     }
 }
