@@ -390,6 +390,38 @@ pub struct MoePipelines {
     pub dn_iq2_xxs_r32: ComputePipelineState,
     /// Stage 2C-4O: 32-row/TG `IQ2_XS` `down + weighted sum + EVFM merge`.
     pub dn_iq2_xs_r32: ComputePipelineState,
+    /// Stage 2C-4P: Extended `t64` direct MoE GU pipelines (`r32`, `sel`, `t256`).
+    pub gu_iq2_xxs_t64_r32: ComputePipelineState,
+    /// Stage 2C-4P: `IQ2_XXS` `t64_t256` direct MoE GU.
+    pub gu_iq2_xxs_t64_t256: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_S` `t64_r32` direct MoE GU.
+    pub gu_iq1_s_t64_r32: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_M` `t64_r32` direct MoE GU.
+    pub gu_iq1_m_t64_r32: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_S` `t64_sel` direct MoE GU.
+    pub gu_iq1_s_t64_sel: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_M` `t64_sel` direct MoE GU.
+    pub gu_iq1_m_t64_sel: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_S` `t64_t256` direct MoE GU.
+    pub gu_iq1_s_t64_t256: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_M` `t64_t256` direct MoE GU.
+    pub gu_iq1_m_t64_t256: ComputePipelineState,
+    /// Stage 2C-4P: `IQ2_XXS` `t64_r32` routed MoE GU.
+    pub gu_iq2_xxs_routed_t64_r32: ComputePipelineState,
+    /// Stage 2C-4P: `IQ2_XXS` `t64_t256` routed MoE GU.
+    pub gu_iq2_xxs_routed_t64_t256: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_S` `t64_r32` routed MoE GU.
+    pub gu_iq1_s_routed_t64_r32: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_M` `t64_r32` routed MoE GU.
+    pub gu_iq1_m_routed_t64_r32: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_S` `t64_sel` routed MoE GU.
+    pub gu_iq1_s_routed_t64_sel: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_M` `t64_sel` routed MoE GU.
+    pub gu_iq1_m_routed_t64_sel: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_S` `t64_t256` routed MoE GU.
+    pub gu_iq1_s_routed_t64_t256: ComputePipelineState,
+    /// Stage 2C-4P: `IQ1_M` `t64_t256` routed MoE GU.
+    pub gu_iq1_m_routed_t64_t256: ComputePipelineState,
     /// Deterministic atomic-free expert-grouping sort for batched MoE prefill.
     pub moe_group_sort: ComputePipelineState,
     /// Fused 8-simdgroup parallel top-8 router + deterministic group sort.
@@ -504,6 +536,25 @@ impl MoePipelines {
             gu_iq1_m_routed_t64: make(lib_moe, "kernel_evon_moe_gu_iq1_m_routed_t64")?,
             dn_iq2_xxs_r32: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_r32")?,
             dn_iq2_xs_r32: make(lib_moe, "kernel_evon_moe_dn_iq2_xs_r32")?,
+            gu_iq2_xxs_t64_r32: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_t64_r32")?,
+            gu_iq2_xxs_t64_t256: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_t64_t256")?,
+            gu_iq1_s_t64_r32: make(lib_moe, "kernel_evon_moe_gu_iq1_s_t64_r32")?,
+            gu_iq1_m_t64_r32: make(lib_moe, "kernel_evon_moe_gu_iq1_m_t64_r32")?,
+            gu_iq1_s_t64_sel: make(lib_moe, "kernel_evon_moe_gu_iq1_s_t64_sel")?,
+            gu_iq1_m_t64_sel: make(lib_moe, "kernel_evon_moe_gu_iq1_m_t64_sel")?,
+            gu_iq1_s_t64_t256: make(lib_moe, "kernel_evon_moe_gu_iq1_s_t64_t256")?,
+            gu_iq1_m_t64_t256: make(lib_moe, "kernel_evon_moe_gu_iq1_m_t64_t256")?,
+            gu_iq2_xxs_routed_t64_r32: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_routed_t64_r32")?,
+            gu_iq2_xxs_routed_t64_t256: make(
+                lib_moe,
+                "kernel_evon_moe_gu_iq2_xxs_routed_t64_t256",
+            )?,
+            gu_iq1_s_routed_t64_r32: make(lib_moe, "kernel_evon_moe_gu_iq1_s_routed_t64_r32")?,
+            gu_iq1_m_routed_t64_r32: make(lib_moe, "kernel_evon_moe_gu_iq1_m_routed_t64_r32")?,
+            gu_iq1_s_routed_t64_sel: make(lib_moe, "kernel_evon_moe_gu_iq1_s_routed_t64_sel")?,
+            gu_iq1_m_routed_t64_sel: make(lib_moe, "kernel_evon_moe_gu_iq1_m_routed_t64_sel")?,
+            gu_iq1_s_routed_t64_t256: make(lib_moe, "kernel_evon_moe_gu_iq1_s_routed_t64_t256")?,
+            gu_iq1_m_routed_t64_t256: make(lib_moe, "kernel_evon_moe_gu_iq1_m_routed_t64_t256")?,
             moe_group_sort: make(lib_moe, "kernel_evon_moe_group_sort")?,
             moe_route_and_group_sort_batch: make(
                 lib_moe,
@@ -1051,6 +1102,102 @@ impl MoePipelines {
         enc.set_buffer(4, Some(exp_ids.0), exp_ids.1);
         enc.set_buffer(5, Some(moe_mid.0), moe_mid.1);
         enc.set_buffer(6, Some(&self.iq1_grid_h4_buf), 0);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs, u64::from(n_tok), 1),
+            MTLSize::new(tpg, 1, 1),
+        );
+    }
+
+    /// Stage 2C-4P: Encodes extended `t64` direct MoE GU (`variant`: `"base"`, `"r32"`, `"sel"`, `"t256"`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gate_up_silu_t64_ex_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        variant: &str,
+        args: &MoeGateUpArgs,
+        w_gate: (&BufferRef, u64),
+        w_up: (&BufferRef, u64),
+        mixed: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        moe_mid: (&BufferRef, u64),
+        n_tok: u32,
+        n_tgs: u64,
+    ) {
+        let (pipe, tpg) = match (args.dtype, variant) {
+            (16, "r32") => (&self.gu_iq2_xxs_t64_r32, 128u64),
+            (16, "t256") => (&self.gu_iq2_xxs_t64_t256, 256u64),
+            (16, _) => (&self.gu_iq2_xxs_t64, 128u64),
+            (19, "r32") => (&self.gu_iq1_s_t64_r32, 128u64),
+            (19, "sel") => (&self.gu_iq1_s_t64_sel, 128u64),
+            (19, "t256") => (&self.gu_iq1_s_t64_t256, 256u64),
+            (19, _) => (&self.gu_iq1_s_t64, 128u64),
+            (29, "r32") => (&self.gu_iq1_m_t64_r32, 128u64),
+            (29, "sel") => (&self.gu_iq1_m_t64_sel, 128u64),
+            (29, "t256") => (&self.gu_iq1_m_t64_t256, 256u64),
+            (29, _) => (&self.gu_iq1_m_t64, 128u64),
+            other => panic!("unsupported gu_t64_ex {other:?}"),
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeGateUpArgs>() as u64,
+            (args as *const MoeGateUpArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_gate.0), w_gate.1);
+        enc.set_buffer(2, Some(w_up.0), w_up.1);
+        enc.set_buffer(3, Some(mixed.0), mixed.1);
+        enc.set_buffer(4, Some(exp_ids.0), exp_ids.1);
+        enc.set_buffer(5, Some(moe_mid.0), moe_mid.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n_tgs, u64::from(n_tok), 1),
+            MTLSize::new(tpg, 1, 1),
+        );
+    }
+
+    /// Stage 2C-4P: Encodes extended `t64` inline-routed MoE GU (`variant`: `"base"`, `"r32"`, `"sel"`, `"t256"`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gate_up_silu_routed_t64_ex_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        variant: &str,
+        args: &MoeGateUpRoutedArgs,
+        w_gate: (&BufferRef, u64),
+        w_up: (&BufferRef, u64),
+        mixed: (&BufferRef, u64),
+        router_logits: (&BufferRef, u64),
+        exp_ids_out: (&BufferRef, u64),
+        exp_w_out: (&BufferRef, u64),
+        moe_mid_out: (&BufferRef, u64),
+        n_tok: u32,
+        n_tgs: u64,
+    ) {
+        let (pipe, tpg) = match (args.dtype, variant) {
+            (16, "r32") => (&self.gu_iq2_xxs_routed_t64_r32, 128u64),
+            (16, "t256") => (&self.gu_iq2_xxs_routed_t64_t256, 256u64),
+            (16, _) => (&self.gu_iq2_xxs_routed_t64, 128u64),
+            (19, "r32") => (&self.gu_iq1_s_routed_t64_r32, 128u64),
+            (19, "sel") => (&self.gu_iq1_s_routed_t64_sel, 128u64),
+            (19, "t256") => (&self.gu_iq1_s_routed_t64_t256, 256u64),
+            (19, _) => (&self.gu_iq1_s_routed_t64, 128u64),
+            (29, "r32") => (&self.gu_iq1_m_routed_t64_r32, 128u64),
+            (29, "sel") => (&self.gu_iq1_m_routed_t64_sel, 128u64),
+            (29, "t256") => (&self.gu_iq1_m_routed_t64_t256, 256u64),
+            (29, _) => (&self.gu_iq1_m_routed_t64, 128u64),
+            other => panic!("unsupported gu_routed_t64_ex {other:?}"),
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeGateUpRoutedArgs>() as u64,
+            (args as *const MoeGateUpRoutedArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_gate.0), w_gate.1);
+        enc.set_buffer(2, Some(w_up.0), w_up.1);
+        enc.set_buffer(3, Some(mixed.0), mixed.1);
+        enc.set_buffer(4, Some(router_logits.0), router_logits.1);
+        enc.set_buffer(5, Some(exp_ids_out.0), exp_ids_out.1);
+        enc.set_buffer(6, Some(exp_w_out.0), exp_w_out.1);
+        enc.set_buffer(7, Some(moe_mid_out.0), moe_mid_out.1);
         enc.dispatch_thread_groups(
             MTLSize::new(n_tgs, u64::from(n_tok), 1),
             MTLSize::new(tpg, 1, 1),
@@ -3458,6 +3605,184 @@ mod tests {
                     e < 1e-6,
                     "moe_dn_r32 dt={dt_id} n_tok={n_tok} max_abs={e:.3e}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn stage2c4p_moe_t64_variants_match_reference() {
+        let ctx = crate::EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let m = ctx.moe();
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+        let k = 2048usize;
+        let n_ff = 512usize;
+        let top_k = 8usize;
+        let n_expert = 16usize;
+
+        for (dt_id, blk_bytes) in [(16u32, 66usize), (19u32, 50usize), (29u32, 56usize)] {
+            let exp_bytes = n_ff * (k / 256) * blk_bytes;
+            let mut wg = vec![0u8; n_expert * exp_bytes];
+            let mut wu = vec![0u8; n_expert * exp_bytes];
+            for i in 0..wg.len() {
+                wg[i] = ((i * 53 + dt_id as usize * 17 + 7) % 256) as u8;
+                wu[i] = ((i * 41 + dt_id as usize * 29 + 3) % 256) as u8;
+            }
+            for e in 0..n_expert {
+                for r in 0..n_ff {
+                    for ib in 0..(k / 256) {
+                        let off = e * exp_bytes + (r * (k / 256) + ib) * blk_bytes;
+                        let dm = 0x2400u16.to_le_bytes();
+                        if dt_id == 29 {
+                            wg[off + 49] = (wg[off + 49] & 0x0F) | 0x20;
+                            wg[off + 51] = (wg[off + 51] & 0x0F) | 0x40;
+                            wg[off + 53] &= 0x0F;
+                            wg[off + 55] = (wg[off + 55] & 0x0F) | 0x20;
+                            wu[off + 49] = (wu[off + 49] & 0x0F) | 0x20;
+                            wu[off + 51] = (wu[off + 51] & 0x0F) | 0x40;
+                            wu[off + 53] &= 0x0F;
+                            wu[off + 55] = (wu[off + 55] & 0x0F) | 0x20;
+                        } else {
+                            wg[off..off + 2].copy_from_slice(&dm);
+                            wu[off..off + 2].copy_from_slice(&dm);
+                        }
+                    }
+                }
+            }
+            let bwg = dev.new_buffer_with_data(wg.as_ptr().cast(), wg.len() as u64, opts);
+            let bwu = dev.new_buffer_with_data(wu.as_ptr().cast(), wu.len() as u64, opts);
+            for n_tok in [1usize, 8usize] {
+                let x: Vec<f32> = (0..n_tok * k)
+                    .map(|i| (i as f32 * 0.013 + dt_id as f32).sin() * 0.25)
+                    .collect();
+                let logits: Vec<f32> = (0..n_tok * n_expert)
+                    .map(|i| (i as f32 * 0.37 + 0.1).cos())
+                    .collect();
+                let mut ids = vec![0u32; n_tok * 16];
+                for b in 0..n_tok {
+                    for s in 0..top_k {
+                        ids[b * 16 + s] = ((b * 3 + s * 2) % n_expert) as u32;
+                    }
+                }
+                let bx = dev.new_buffer_with_data(x.as_ptr().cast(), (x.len() * 4) as u64, opts);
+                let blog = dev.new_buffer_with_data(
+                    logits.as_ptr().cast(),
+                    (logits.len() * 4) as u64,
+                    opts,
+                );
+                let bids =
+                    dev.new_buffer_with_data(ids.as_ptr().cast(), (ids.len() * 4) as u64, opts);
+                let out_len = n_tok * top_k * n_ff;
+                let gu_args = MoeGateUpArgs {
+                    k: k as u32,
+                    n_ff: n_ff as u32,
+                    top_k: top_k as u32,
+                    dtype: dt_id,
+                    expert_bytes: exp_bytes as u64,
+                };
+                let gur_args = MoeGateUpRoutedArgs {
+                    k: k as u32,
+                    n_ff: n_ff as u32,
+                    top_k: top_k as u32,
+                    dtype: dt_id,
+                    n_expert: n_expert as u32,
+                    _pad0: 0,
+                    expert_bytes: exp_bytes as u64,
+                };
+                let b_ref = dev.new_buffer((out_len * 4) as u64, opts);
+                let b_rref = dev.new_buffer((out_len * 4) as u64, opts);
+                let b_ir = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+                let b_wr = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                m.encode_gate_up_silu_t64_batch(
+                    enc,
+                    &gu_args,
+                    (&bwg, 0),
+                    (&bwu, 0),
+                    (&bx, 0),
+                    (&bids, 0),
+                    (&b_ref, 0),
+                    n_tok as u32,
+                    64,
+                );
+                m.encode_gate_up_silu_routed_t64_batch(
+                    enc,
+                    &gur_args,
+                    (&bwg, 0),
+                    (&bwu, 0),
+                    (&bx, 0),
+                    (&blog, 0),
+                    (&b_ir, 0),
+                    (&b_wr, 0),
+                    (&b_rref, 0),
+                    n_tok as u32,
+                    64,
+                );
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                let sr =
+                    unsafe { std::slice::from_raw_parts(b_ref.contents().cast::<f32>(), out_len) };
+                let srr =
+                    unsafe { std::slice::from_raw_parts(b_rref.contents().cast::<f32>(), out_len) };
+                for variant in ["r32", "sel", "t256"] {
+                    let b_v = dev.new_buffer((out_len * 4) as u64, opts);
+                    let b_rv = dev.new_buffer((out_len * 4) as u64, opts);
+                    let b_iv = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+                    let b_wv = dev.new_buffer((n_tok * 16 * 4) as u64, opts);
+                    let cb = ctx.queue().new_command_buffer();
+                    let enc = cb.new_compute_command_encoder();
+                    m.encode_gate_up_silu_t64_ex_batch(
+                        enc,
+                        variant,
+                        &gu_args,
+                        (&bwg, 0),
+                        (&bwu, 0),
+                        (&bx, 0),
+                        (&bids, 0),
+                        (&b_v, 0),
+                        n_tok as u32,
+                        32,
+                    );
+                    m.encode_gate_up_silu_routed_t64_ex_batch(
+                        enc,
+                        variant,
+                        &gur_args,
+                        (&bwg, 0),
+                        (&bwu, 0),
+                        (&bx, 0),
+                        (&blog, 0),
+                        (&b_iv, 0),
+                        (&b_wv, 0),
+                        (&b_rv, 0),
+                        n_tok as u32,
+                        32,
+                    );
+                    enc.end_encoding();
+                    cb.commit();
+                    cb.wait_until_completed();
+                    let sv = unsafe {
+                        std::slice::from_raw_parts(b_v.contents().cast::<f32>(), out_len)
+                    };
+                    let srv = unsafe {
+                        std::slice::from_raw_parts(b_rv.contents().cast::<f32>(), out_len)
+                    };
+                    let e1 = sr
+                        .iter()
+                        .zip(sv.iter())
+                        .map(|(&a, &b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    let e2 = srr
+                        .iter()
+                        .zip(srv.iter())
+                        .map(|(&a, &b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        e1 < 1e-4 && e2 < 1e-4,
+                        "moe_t64_{variant} dt={dt_id} n_tok={n_tok} err={e1:.3e}/{e2:.3e}"
+                    );
+                }
             }
         }
     }

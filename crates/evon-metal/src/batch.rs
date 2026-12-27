@@ -180,9 +180,13 @@ mod macos {
     }
 
     #[inline]
-    pub fn qsa_grouped_n_splits(_n_tok: usize, max_n_sel: u32) -> u32 {
+    pub fn qsa_grouped_n_splits(n_tok: usize, max_n_sel: u32) -> u32 {
         if max_n_sel > 512 {
-            16
+            if n_tok >= 16 {
+                8
+            } else {
+                16
+            }
         } else if max_n_sel > 128 {
             8
         } else if max_n_sel > 32 {
@@ -245,6 +249,7 @@ mod macos {
         pub hc_down_q8_0_b1: ComputePipelineState,
         pub hc_down_q8_0_b2: ComputePipelineState,
         pub hc_down_q8_0_b3: ComputePipelineState,
+        pub hc_down_q8_0_b4: ComputePipelineState,
         pub hc_down_q8_0_tile_b2: ComputePipelineState,
         pub hc_down_q8_0_tile_b3: ComputePipelineState,
         pub hc_down_q8_0_tile_b4: ComputePipelineState,
@@ -339,6 +344,8 @@ mod macos {
         pub gdn_conv_ssm_evdn_v2_t256: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v2_t512: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v2_t1024: ComputePipelineState,
+        pub gdn_conv_ssm_evdn_v3_t512: ComputePipelineState,
+        pub gdn_conv_ssm_evdn_v3_t1024: ComputePipelineState,
         pub gdn_evdn_batch: ComputePipelineState,
         pub gdn_evdn_ssm_out_b1: ComputePipelineState,
         pub gdn_evdn_ssm_out_b2: ComputePipelineState,
@@ -385,6 +392,7 @@ mod macos {
                 hc_down_q8_0_b1: p("kernel_evon_hc_down_q8_0_batch_b1")?,
                 hc_down_q8_0_b2: p("kernel_evon_hc_down_q8_0_batch_b2")?,
                 hc_down_q8_0_b3: p("kernel_evon_hc_down_q8_0_batch_b3")?,
+                hc_down_q8_0_b4: p("kernel_evon_hc_down_q8_0_batch_b4")?,
                 hc_down_q8_0_tile_b2: p("kernel_evon_hc_down_q8_0_tile_b2")?,
                 hc_down_q8_0_tile_b3: p("kernel_evon_hc_down_q8_0_tile_b3")?,
                 hc_down_q8_0_tile_b4: p("kernel_evon_hc_down_q8_0_tile_b4")?,
@@ -479,6 +487,8 @@ mod macos {
                 gdn_conv_ssm_evdn_v2_t256: p("kernel_evon_gdn_conv_ssm_evdn_v2_t256")?,
                 gdn_conv_ssm_evdn_v2_t512: p("kernel_evon_gdn_conv_ssm_evdn_v2_t512")?,
                 gdn_conv_ssm_evdn_v2_t1024: p("kernel_evon_gdn_conv_ssm_evdn_v2_t1024")?,
+                gdn_conv_ssm_evdn_v3_t512: p("kernel_evon_gdn_conv_ssm_evdn_v3_t512")?,
+                gdn_conv_ssm_evdn_v3_t1024: p("kernel_evon_gdn_conv_ssm_evdn_v3_t1024")?,
                 gdn_evdn_batch: p("kernel_evon_gdn_evdn_batch")?,
                 gdn_evdn_ssm_out_b1: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b1")?,
                 gdn_evdn_ssm_out_b2: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b2")?,
@@ -734,24 +744,9 @@ mod macos {
             } else {
                 match args.n_tok {
                     1 => (&self.hc_down_q8_0_b1, u64::from(total_n), 1u64, 256u64),
-                    2 => (
-                        &self.hc_down_q8_0_tile_b2,
-                        u64::from(total_n.div_ceil(4)),
-                        1u64,
-                        256u64,
-                    ),
-                    3 => (
-                        &self.hc_down_q8_0_tile_b3,
-                        u64::from(total_n.div_ceil(4)),
-                        1u64,
-                        256u64,
-                    ),
-                    4 => (
-                        &self.hc_down_q8_0_tile_b4,
-                        u64::from(total_n.div_ceil(4)),
-                        1u64,
-                        256u64,
-                    ),
+                    2 => (&self.hc_down_q8_0_b2, u64::from(total_n), 1u64, 256u64),
+                    3 => (&self.hc_down_q8_0_b3, u64::from(total_n), 1u64, 256u64),
+                    4 => (&self.hc_down_q8_0_b4, u64::from(total_n), 1u64, 256u64),
                     5..=8 => (
                         &self.hc_down_q8_0_tile4_2d_b32,
                         u64::from(total_n.div_ceil(4)),
@@ -2824,7 +2819,37 @@ mod macos {
                             _pad0: 0,
                         };
                         if let Some(pt) = pt_buf {
-                            qsa_ple.encode_qsa_gqa_grouped_paged_v2(
+                            if max_n_sel > 512 {
+                                qsa_ple.encode_qsa_gqa_grouped_paged_mma(
+                                    enc,
+                                    &attn_args,
+                                    (&batch.q, 0),
+                                    (&batch.gate, 0),
+                                    (kv_k_buf, qs * kv_layer_bytes),
+                                    (kv_v_buf, qs * kv_layer_bytes),
+                                    (&batch.sel_idxs, 0),
+                                    (&batch.part_o, 0),
+                                    (&batch.part_ml, 0),
+                                    (&batch.attn_gated, 0),
+                                    (pt, 0),
+                                );
+                            } else {
+                                qsa_ple.encode_qsa_gqa_grouped_paged_v2(
+                                    enc,
+                                    &attn_args,
+                                    (&batch.q, 0),
+                                    (&batch.gate, 0),
+                                    (kv_k_buf, qs * kv_layer_bytes),
+                                    (kv_v_buf, qs * kv_layer_bytes),
+                                    (&batch.sel_idxs, 0),
+                                    (&batch.part_o, 0),
+                                    (&batch.part_ml, 0),
+                                    (&batch.attn_gated, 0),
+                                    (pt, 0),
+                                );
+                            }
+                        } else if max_n_sel > 512 {
+                            qsa_ple.encode_qsa_gqa_grouped_mma(
                                 enc,
                                 &attn_args,
                                 (&batch.q, 0),
@@ -2835,7 +2860,6 @@ mod macos {
                                 (&batch.part_o, 0),
                                 (&batch.part_ml, 0),
                                 (&batch.attn_gated, 0),
-                                (pt, 0),
                             );
                         } else {
                             qsa_ple.encode_qsa_gqa_grouped_v2(
@@ -2968,9 +2992,16 @@ mod macos {
                         (&batch.shexp_gate, 0),
                         (&batch.blk_out, 0),
                     );
-                    let gu_ng = if n_tok == 3 { 32u64 } else { 64u64 };
-                    moe.encode_gate_up_silu_routed_t64_batch(
+                    let (gu_var, gu_ng) = match n_tok {
+                        1 => ("t256", 64u64),
+                        2 => ("t256", 32u64),
+                        3 => ("t256", 64u64),
+                        4 => ("r32", 32u64),
+                        _ => ("base", 128u64),
+                    };
+                    moe.encode_gate_up_silu_routed_t64_ex_batch(
                         enc,
+                        gu_var,
                         &MoeGateUpRoutedArgs {
                             k: 2048,
                             n_ff: desc.n_ff_exp,
@@ -2995,7 +3026,7 @@ mod macos {
                         &[&batch.moe_mid, &batch.exp_ids, &batch.exp_w, &batch.blk_out],
                     );
                 } else {
-                    // Stage 2C-4O: exact-FP32 zero-k-loop hoisted-y4 t64 direct (64x128).
+                    // Stage 2C-4P: exact-FP32 zero-k-loop hoisted-y4 t64_r32 direct (64x128).
                     bt.encode_moe_route_top8_batch(
                         enc,
                         &EvbRouteTop8Args {
@@ -3019,8 +3050,9 @@ mod macos {
                         (&batch.blk_out, 0),
                     );
 
-                    moe.encode_gate_up_silu_t64_batch(
+                    moe.encode_gate_up_silu_t64_ex_batch(
                         enc,
+                        "r32",
                         &MoeGateUpArgs {
                             k: 2048,
                             n_ff: desc.n_ff_exp,
@@ -3039,27 +3071,44 @@ mod macos {
                     bm(enc, &[&batch.moe_mid, &batch.exp_w, &batch.blk_out]);
                 }
 
-                let dn_ng = if n_tok <= 8 { 64u64 } else { 32u64 };
-                moe.encode_down_merge_r32_batch(
-                    enc,
-                    &MoeDownMergeArgs {
-                        k: desc.n_ff_exp,
-                        n: 2048,
-                        top_k: top_k_exp,
-                        dtype: desc.moe_down_dtype,
-                        has_shexp: 1,
-                        _pad: 0,
-                        expert_bytes: desc.moe_down_exp_bytes,
-                    },
-                    (weights, desc.ffn_down_exps_off),
-                    (&batch.moe_mid, 0),
-                    (&batch.exp_ids, 0),
-                    (&batch.exp_w, 0),
-                    (&batch.blk_out, 0),
-                    (&batch.blk_out, 0),
-                    nt,
-                    dn_ng,
-                );
+                let dn_args = MoeDownMergeArgs {
+                    k: desc.n_ff_exp,
+                    n: 2048,
+                    top_k: top_k_exp,
+                    dtype: desc.moe_down_dtype,
+                    has_shexp: 1,
+                    _pad: 0,
+                    expert_bytes: desc.moe_down_exp_bytes,
+                };
+                if n_tok <= 4 {
+                    moe.encode_down_merge_batch(
+                        enc,
+                        &dn_args,
+                        (weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.blk_out, 0),
+                        (&batch.blk_out, 0),
+                        nt,
+                        128,
+                        128,
+                    );
+                } else {
+                    let dn_ng = if n_tok <= 8 { 64u64 } else { 32u64 };
+                    moe.encode_down_merge_r32_batch(
+                        enc,
+                        &dn_args,
+                        (weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.blk_out, 0),
+                        (&batch.blk_out, 0),
+                        nt,
+                        dn_ng,
+                    );
+                }
                 b1(enc, &batch.blk_out);
             }
 
@@ -3699,35 +3748,51 @@ mod macos {
                 );
             } else {
                 let n_splits = qsa_grouped_n_splits(n_tok, max_n_sel);
-                qsa_ple.encode_qsa_gqa_grouped_v2(
-                    enc,
-                    &QsaAttnBatchArgs {
-                        max_ctx: self.max_ctx as u32,
-                        n_head: 16,
-                        n_head_kv: 2,
-                        head_dim: 256,
-                        seq_pos0: mtp_pos,
-                        kpool,
-                        n_top_pool,
-                        n_tok: nt,
-                        n_splits,
-                        kv_mode: self.kv_mode as u32,
-                        kq_scale: 1.0 / 16.0,
-                        q_stride: 4096,
-                        sel_stride: 2080,
-                        part_o_stride: 65_536,
-                        part_ml_stride: 512,
-                        _pad0: 0,
-                    },
-                    (&mb.q, 0),
-                    (&mb.gate, 0),
-                    (&self.kv_k, 0),
-                    (&self.kv_v, 0),
-                    (&mb.sel_idxs, 0),
-                    (&mb.part_o, 0),
-                    (&mb.part_ml, 0),
-                    (&mb.attn_gated, 0),
-                );
+                let attn_args = QsaAttnBatchArgs {
+                    max_ctx: self.max_ctx as u32,
+                    n_head: 16,
+                    n_head_kv: 2,
+                    head_dim: 256,
+                    seq_pos0: mtp_pos,
+                    kpool,
+                    n_top_pool,
+                    n_tok: nt,
+                    n_splits,
+                    kv_mode: self.kv_mode as u32,
+                    kq_scale: 1.0 / 16.0,
+                    q_stride: 4096,
+                    sel_stride: 2080,
+                    part_o_stride: 65_536,
+                    part_ml_stride: 512,
+                    _pad0: 0,
+                };
+                if max_n_sel > 512 {
+                    qsa_ple.encode_qsa_gqa_grouped_mma(
+                        enc,
+                        &attn_args,
+                        (&mb.q, 0),
+                        (&mb.gate, 0),
+                        (&self.kv_k, 0),
+                        (&self.kv_v, 0),
+                        (&mb.sel_idxs, 0),
+                        (&mb.part_o, 0),
+                        (&mb.part_ml, 0),
+                        (&mb.attn_gated, 0),
+                    );
+                } else {
+                    qsa_ple.encode_qsa_gqa_grouped_v2(
+                        enc,
+                        &attn_args,
+                        (&mb.q, 0),
+                        (&mb.gate, 0),
+                        (&self.kv_k, 0),
+                        (&self.kv_v, 0),
+                        (&mb.sel_idxs, 0),
+                        (&mb.part_o, 0),
+                        (&mb.part_ml, 0),
+                        (&mb.attn_gated, 0),
+                    );
+                }
             }
             b1(enc, &mb.attn_gated);
 
@@ -4791,7 +4856,7 @@ mod macos {
                             );
                         }
                     } else {
-                        let n_splits = qsa_grouped_n_splits(n_tok, max_n_sel);
+                        let n_splits = qsa_grouped_n_splits(run.len, max_n_sel);
                         let attn_args = QsaAttnBatchArgs {
                             max_ctx: kv_stride_ctx,
                             n_head: 16,
@@ -4811,7 +4876,37 @@ mod macos {
                             _pad0: 0,
                         };
                         if paged_kv.is_some() {
-                            qsa_ple.encode_qsa_gqa_grouped_paged_v2(
+                            if max_n_sel > 512 {
+                                qsa_ple.encode_qsa_gqa_grouped_paged_mma(
+                                    enc,
+                                    &attn_args,
+                                    (&batch.q, off * 4096 * 4),
+                                    (&batch.gate, off * 4096 * 4),
+                                    (kv_k_buf, qs * kv_layer_bytes),
+                                    (kv_v_buf, qs * kv_layer_bytes),
+                                    (&batch.sel_idxs, off * 2080 * 4),
+                                    (&batch.part_o, off * 65_536 * 4),
+                                    (&batch.part_ml, off * 512 * 4),
+                                    (&batch.attn_gated, off * 4096 * 4),
+                                    (&slot.page_table, 0),
+                                );
+                            } else {
+                                qsa_ple.encode_qsa_gqa_grouped_paged_v2(
+                                    enc,
+                                    &attn_args,
+                                    (&batch.q, off * 4096 * 4),
+                                    (&batch.gate, off * 4096 * 4),
+                                    (kv_k_buf, qs * kv_layer_bytes),
+                                    (kv_v_buf, qs * kv_layer_bytes),
+                                    (&batch.sel_idxs, off * 2080 * 4),
+                                    (&batch.part_o, off * 65_536 * 4),
+                                    (&batch.part_ml, off * 512 * 4),
+                                    (&batch.attn_gated, off * 4096 * 4),
+                                    (&slot.page_table, 0),
+                                );
+                            }
+                        } else if max_n_sel > 512 {
+                            qsa_ple.encode_qsa_gqa_grouped_mma(
                                 enc,
                                 &attn_args,
                                 (&batch.q, off * 4096 * 4),
@@ -4822,7 +4917,6 @@ mod macos {
                                 (&batch.part_o, off * 65_536 * 4),
                                 (&batch.part_ml, off * 512 * 4),
                                 (&batch.attn_gated, off * 4096 * 4),
-                                (&slot.page_table, 0),
                             );
                         } else {
                             qsa_ple.encode_qsa_gqa_grouped_v2(
@@ -4954,9 +5048,16 @@ mod macos {
                     (&batch.shexp_gate, 0),
                     (&batch.blk_out, 0),
                 );
-                let gu_ng = if n_tok == 3 { 32u64 } else { 64u64 };
-                moe.encode_gate_up_silu_routed_t64_batch(
+                let (gu_var, gu_ng) = match n_tok {
+                    1 => ("t256", 64u64),
+                    2 => ("t256", 32u64),
+                    3 => ("t256", 64u64),
+                    4 => ("r32", 32u64),
+                    _ => ("base", 128u64),
+                };
+                moe.encode_gate_up_silu_routed_t64_ex_batch(
                     enc,
+                    gu_var,
                     &MoeGateUpRoutedArgs {
                         k: 2048,
                         n_ff: desc.n_ff_exp,
@@ -5004,8 +5105,9 @@ mod macos {
                     (&batch.blk_out, 0),
                 );
 
-                moe.encode_gate_up_silu_t64_batch(
+                moe.encode_gate_up_silu_t64_ex_batch(
                     enc,
+                    "r32",
                     &MoeGateUpArgs {
                         k: 2048,
                         n_ff: desc.n_ff_exp,
@@ -5024,27 +5126,44 @@ mod macos {
                 bm(enc, &[&batch.moe_mid, &batch.exp_w, &batch.blk_out]);
             }
 
-            let dn_ng = if n_tok <= 8 { 64u64 } else { 32u64 };
-            moe.encode_down_merge_r32_batch(
-                enc,
-                &MoeDownMergeArgs {
-                    k: desc.n_ff_exp,
-                    n: 2048,
-                    top_k: top_k_exp,
-                    dtype: desc.moe_down_dtype,
-                    has_shexp: 1,
-                    _pad: 0,
-                    expert_bytes: desc.moe_down_exp_bytes,
-                },
-                (weights, desc.ffn_down_exps_off),
-                (&batch.moe_mid, 0),
-                (&batch.exp_ids, 0),
-                (&batch.exp_w, 0),
-                (&batch.blk_out, 0),
-                (&batch.blk_out, 0),
-                nt,
-                dn_ng,
-            );
+            let dn_args = MoeDownMergeArgs {
+                k: desc.n_ff_exp,
+                n: 2048,
+                top_k: top_k_exp,
+                dtype: desc.moe_down_dtype,
+                has_shexp: 1,
+                _pad: 0,
+                expert_bytes: desc.moe_down_exp_bytes,
+            };
+            if n_tok <= 4 {
+                moe.encode_down_merge_batch(
+                    enc,
+                    &dn_args,
+                    (weights, desc.ffn_down_exps_off),
+                    (&batch.moe_mid, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.exp_w, 0),
+                    (&batch.blk_out, 0),
+                    (&batch.blk_out, 0),
+                    nt,
+                    128,
+                    128,
+                );
+            } else {
+                let dn_ng = if n_tok <= 8 { 64u64 } else { 32u64 };
+                moe.encode_down_merge_r32_batch(
+                    enc,
+                    &dn_args,
+                    (weights, desc.ffn_down_exps_off),
+                    (&batch.moe_mid, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.exp_w, 0),
+                    (&batch.blk_out, 0),
+                    (&batch.blk_out, 0),
+                    nt,
+                    dn_ng,
+                );
+            }
             b1(enc, &batch.blk_out);
         }
 
@@ -8454,6 +8573,172 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stage2c4p_gdn_v3_t512_matches_v1() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        let opts = MTLResourceOptions::StorageModeShared;
+        println!(
+            "gdn_v3 max_tpg: v3_t512={} v3_t1024={}",
+            bt.gdn_conv_ssm_evdn_v3_t512
+                .max_total_threads_per_threadgroup(),
+            bt.gdn_conv_ssm_evdn_v3_t1024
+                .max_total_threads_per_threadgroup(),
+        );
+        if bt
+            .gdn_conv_ssm_evdn_v3_t512
+            .max_total_threads_per_threadgroup()
+            < 512
+        {
+            println!("NOTE: v3_t512 max_tpg < 512 — skipping v3_t512 dispatch");
+            return;
+        }
+        let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let n_k = 16usize;
+        let n_v = 32usize;
+        let hd = 128usize;
+        let conv_dim = 2 * n_k * hd + n_v * hd;
+        let qkvz_stride = conv_dim + n_v * hd;
+        let conv_w: Vec<f32> = (0..conv_dim * 4)
+            .map(|i| (i as f32 * 0.011).sin() * 0.2)
+            .collect();
+        let ssm_dt: Vec<f32> = (0..n_v).map(|i| (i as f32 * 0.21).cos() * 0.3).collect();
+        let ssm_a: Vec<f32> = (0..n_v).map(|i| -0.05 - (i as f32 * 0.004)).collect();
+        let ssm_norm: Vec<f32> = (0..hd)
+            .map(|i| 0.8 + (i as f32 * 0.03).sin() * 0.2)
+            .collect();
+        let conv_in: Vec<f32> = (0..3 * conv_dim)
+            .map(|i| (i as f32 * 0.007).cos() * 0.1)
+            .collect();
+        let state_init: Vec<f32> = (0..n_v * 16_384)
+            .map(|i| (i as f32 * 0.003).sin() * 0.05)
+            .collect();
+        let b_cw =
+            dev.new_buffer_with_data(conv_w.as_ptr().cast(), (conv_w.len() * 4) as u64, opts);
+        let b_dt =
+            dev.new_buffer_with_data(ssm_dt.as_ptr().cast(), (ssm_dt.len() * 4) as u64, opts);
+        let b_sa = dev.new_buffer_with_data(ssm_a.as_ptr().cast(), (ssm_a.len() * 4) as u64, opts);
+        let b_sn =
+            dev.new_buffer_with_data(ssm_norm.as_ptr().cast(), (ssm_norm.len() * 4) as u64, opts);
+        let b_ci =
+            dev.new_buffer_with_data(conv_in.as_ptr().cast(), (conv_in.len() * 4) as u64, opts);
+        for (n_tok, n_snaps) in [(1usize, 0usize), (8, 4), (32, 4)] {
+            let qkvz: Vec<f32> = (0..n_tok * qkvz_stride)
+                .map(|i| (i as f32 * 0.009).sin() * 0.2)
+                .collect();
+            let ba: Vec<f32> = (0..n_tok * 2 * n_v)
+                .map(|i| (i as f32 * 0.07).cos() * 0.3)
+                .collect();
+            let b_qz =
+                dev.new_buffer_with_data(qkvz.as_ptr().cast(), (qkvz.len() * 4) as u64, opts);
+            let b_ba = dev.new_buffer_with_data(ba.as_ptr().cast(), (ba.len() * 4) as u64, opts);
+            let args = EvbGdnConvSsmArgs {
+                n_tok: n_tok as u32,
+                n_k_heads: n_k as u32,
+                n_v_heads: n_v as u32,
+                head_dim: hd as u32,
+                qkvz_stride: qkvz_stride as u32,
+                n_snaps: n_snaps as u32,
+                conv_snap_stride: (3 * conv_dim) as u32,
+                ssm_snap_stride: (n_v * 16_384) as u32,
+                layer_conv_off: 0,
+                layer_ssm_off: 0,
+                eps: 1e-6,
+                _pad0: 0,
+            };
+            let snap_c_len = n_snaps.max(1) * 3 * conv_dim;
+            let snap_s_len = n_snaps.max(1) * n_v * 16_384;
+            let run_one = |pso: &metal::ComputePipelineState| {
+                let b_co = dev.new_buffer((3 * conv_dim * 4) as u64, opts);
+                let b_st = dev.new_buffer_with_data(
+                    state_init.as_ptr().cast(),
+                    (state_init.len() * 4) as u64,
+                    opts,
+                );
+                let b_go = dev.new_buffer((n_tok * n_v * hd * 4) as u64, opts);
+                let b_cs = dev.new_buffer((snap_c_len * 4) as u64, opts);
+                let b_ss = dev.new_buffer((snap_s_len * 4) as u64, opts);
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                enc.set_compute_pipeline_state(pso);
+                enc.set_bytes(
+                    0,
+                    mem::size_of::<EvbGdnConvSsmArgs>() as u64,
+                    (&args as *const EvbGdnConvSsmArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&b_qz), 0);
+                enc.set_buffer(2, Some(&b_ba), 0);
+                enc.set_buffer(3, Some(&b_ci), 0);
+                enc.set_buffer(4, Some(&b_co), 0);
+                enc.set_buffer(5, Some(&b_cw), 0);
+                enc.set_buffer(6, Some(&b_dt), 0);
+                enc.set_buffer(7, Some(&b_sa), 0);
+                enc.set_buffer(8, Some(&b_sn), 0);
+                enc.set_buffer(9, Some(&b_st), 0);
+                enc.set_buffer(10, Some(&b_go), 0);
+                enc.set_buffer(11, Some(&b_cs), 0);
+                enc.set_buffer(12, Some(&b_ss), 0);
+                enc.dispatch_thread_groups(MTLSize::new(n_v as u64, 1, 1), MTLSize::new(512, 1, 1));
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                (b_co, b_st, b_go, b_cs, b_ss)
+            };
+            let (rco, rst, rgo, rcs, rss) = run_one(&bt.gdn_conv_ssm_evdn_t512);
+            let (nco, nst, ngo, ncs, nss) = run_one(&bt.gdn_conv_ssm_evdn_v3_t512);
+            unsafe {
+                let e_co = max_abs(
+                    std::slice::from_raw_parts(rco.contents().cast::<f32>(), 3 * conv_dim),
+                    std::slice::from_raw_parts(nco.contents().cast::<f32>(), 3 * conv_dim),
+                );
+                let e_st = max_abs(
+                    std::slice::from_raw_parts(rst.contents().cast::<f32>(), n_v * 16_384),
+                    std::slice::from_raw_parts(nst.contents().cast::<f32>(), n_v * 16_384),
+                );
+                let e_go = max_abs(
+                    std::slice::from_raw_parts(rgo.contents().cast::<f32>(), n_tok * n_v * hd),
+                    std::slice::from_raw_parts(ngo.contents().cast::<f32>(), n_tok * n_v * hd),
+                );
+                assert!(
+                    e_co < 1e-6 && e_st < 1e-6 && e_go < 1e-6,
+                    "gdn_v3 n_tok={n_tok} err={e_co:.3e}/{e_st:.3e}/{e_go:.3e}"
+                );
+                if n_snaps > 0 {
+                    let e_cs = max_abs(
+                        std::slice::from_raw_parts(
+                            rcs.contents().cast::<f32>(),
+                            n_snaps * 3 * conv_dim,
+                        ),
+                        std::slice::from_raw_parts(
+                            ncs.contents().cast::<f32>(),
+                            n_snaps * 3 * conv_dim,
+                        ),
+                    );
+                    let e_ss = max_abs(
+                        std::slice::from_raw_parts(
+                            rss.contents().cast::<f32>(),
+                            n_snaps * n_v * 16_384,
+                        ),
+                        std::slice::from_raw_parts(
+                            nss.contents().cast::<f32>(),
+                            n_snaps * n_v * 16_384,
+                        ),
+                    );
+                    assert!(
+                        e_cs < 1e-6 && e_ss < 1e-6,
+                        "gdn_v3 snaps n_tok={n_tok} err={e_cs:.3e}/{e_ss:.3e}"
+                    );
                 }
             }
         }

@@ -4940,3 +4940,323 @@ kernel void kernel_evon_qsa_gqa_grouped_paged_v2(
         tg_q, tg_scores, tg_pc, tg_m, tg_l, tg_resc, tg_had,
         tg_id, tid2.x, sg, lane);
 }
+
+// ===========================================================================
+// Stage 2C-4P: Exact-FP32 Hardware-MMA QSA Grouped GQA (BK=32, linear+paged)
+// Drop-in replacement for v2 when n_splits >= 2, head_dim == 256, gqa == 8.
+// Uses simdgroup_matrix<float, 8, 8> for BOTH Q*K^T and P*V (4x fewer barriers!).
+// Grid: (n_head_kv * n_splits, n_tok, 1) x (128, 1, 1) | ~17.8 KiB SRAM
+// ===========================================================================
+template <bool PAGED>
+inline void evq_gqa_grouped_mma_body(
+        constant EvonQsaAttnBatchArgs &args,
+        device const float *q_all,
+        device const uchar *kv_k_cache,
+        device const uchar *kv_v_cache,
+        device const int   *sel_all,
+        device float *part_o_all,
+        device float *part_ml_all,
+        device const uint *page_table,
+        threadgroup float *tg_q,
+        threadgroup float *tg_kv,
+        threadgroup float *tg_scores,
+        threadgroup int   *tg_pc,
+        threadgroup float *tg_m,
+        threadgroup float *tg_l,
+        threadgroup float *tg_resc,
+        uint2 tg_id,
+        uint tid,
+        uint sg,
+        uint lane) {
+    const uint b = tg_id.y;
+    if (b >= args.n_tok) return;
+    const uint hd = args.head_dim; // 256
+    const uint n_splits = args.n_splits;
+    const uint kh = tg_id.x / n_splits;
+    const uint sp = tg_id.x % n_splits;
+    const uint gqa = args.n_head / args.n_head_kv; // 8
+    const ulong kv_elem_bytes = (args.kv_mode == 1u) ? 144ul : ulong(hd) * 2ul;
+
+    const uint n_kv = args.seq_pos0 + b + 1u;
+    const uint n_pool = n_kv / args.kpool;
+    const bool dense_sel = (n_pool <= args.n_top_pool);
+    const uint tail_len = n_kv - n_pool * args.kpool;
+    const uint n_sel_raw = min(args.n_top_pool, n_pool) * args.kpool + tail_len;
+    const uint n_sel_padded = ((n_sel_raw + 31u) / 32u) * 32u;
+
+    device const float *q_b = q_all + ulong(b) * ulong(args.q_stride);
+    device const int *sel_b = sel_all + ulong(b) * ulong(args.sel_stride);
+
+    const uint h0 = kh * gqa;
+    #pragma unroll
+    for (uint g = 0u; g < 8u; ++g) {
+        tg_q[g * 260u + tid] = q_b[(h0 + g) * 256u + tid];
+        tg_q[g * 260u + tid + 128u] = q_b[(h0 + g) * 256u + tid + 128u];
+    }
+
+    simdgroup_matrix<float, 8, 8> acc_o[8];
+    #pragma unroll
+    for (uint c = 0u; c < 8u; ++c) {
+        acc_o[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    if (tid < 8u) {
+        tg_m[tid] = -INFINITY;
+        tg_l[tid] = 0.0f;
+        tg_resc[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const uchar *k_head = kv_k_cache + ulong(kh) * ulong(args.max_ctx) * kv_elem_bytes;
+    device const uchar *v_head = kv_v_cache + ulong(kh) * ulong(args.max_ctx) * kv_elem_bytes;
+    threadgroup float *my_kv = tg_kv + sg * (8u * 68u);
+
+    const uint j = lane >> 2u;    // 0..7 KV pos
+    const uint sub = lane & 3u;   // 0..3
+
+    for (uint s_base = sp * 32u; s_base < n_sel_padded; s_base += n_splits * 32u) {
+        // 1. Load 8 KV positions per simdgroup (32 total)
+        if (lane < 8u) {
+            const uint s_idx = s_base + sg * 8u + lane;
+            const int c = (s_idx < n_sel_padded)
+                ? (dense_sel ? ((s_idx < n_kv) ? int(s_idx) : -1) : sel_b[s_idx])
+                : -1;
+            tg_pc[sg * 8u + lane] = (c >= 0) ? (PAGED ? int(evq_paged_pos(page_table, uint(c))) : c) : -1;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. Phase 1: Q * K^T = [8 x 256] * [256 x 8] per SG (ZERO threadgroup_barrier!)
+        simdgroup_matrix<float, 8, 8> acc_s = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        const int pc_k = tg_pc[sg * 8u + j];
+        for (uint qb = 0u; qb < 8u; ++qb) {
+            if (pc_k >= 0) {
+                if (args.kv_mode == 1u) {
+                    device const uchar *blk = k_head + ulong(uint(pc_k)) * 144ul + qb * 18u;
+                    const float d = evq_half_load(blk);
+                    const uchar4 q4 = uchar4(*(device const packed_uchar4 *)(blk + 2u + (sub << 2u)));
+                    const float4 v_lo = (float4(q4 & uchar(0x0Fu)) - 8.0f) * d;
+                    const float4 v_hi = (float4(q4 >> 4u) - 8.0f) * d;
+                    const uint k0_off = sub << 2u;
+                    const uint k1_off = 16u + (sub << 2u);
+                    my_kv[(k0_off + 0u) * 12u + j] = v_lo.x;
+                    my_kv[(k0_off + 1u) * 12u + j] = v_lo.y;
+                    my_kv[(k0_off + 2u) * 12u + j] = v_lo.z;
+                    my_kv[(k0_off + 3u) * 12u + j] = v_lo.w;
+                    my_kv[(k1_off + 0u) * 12u + j] = v_hi.x;
+                    my_kv[(k1_off + 1u) * 12u + j] = v_hi.y;
+                    my_kv[(k1_off + 2u) * 12u + j] = v_hi.z;
+                    my_kv[(k1_off + 3u) * 12u + j] = v_hi.w;
+                } else {
+                    device const half4 *kh4 = (device const half4 *)(k_head + ulong(uint(pc_k)) * 512ul) + qb * 8u + sub * 2u;
+                    const float4 k0 = float4(kh4[0]);
+                    const float4 k1 = float4(kh4[1]);
+                    const uint k0_off = sub << 3u;
+                    my_kv[(k0_off + 0u) * 12u + j] = k0.x;
+                    my_kv[(k0_off + 1u) * 12u + j] = k0.y;
+                    my_kv[(k0_off + 2u) * 12u + j] = k0.z;
+                    my_kv[(k0_off + 3u) * 12u + j] = k0.w;
+                    my_kv[(k0_off + 4u) * 12u + j] = k1.x;
+                    my_kv[(k0_off + 5u) * 12u + j] = k1.y;
+                    my_kv[(k0_off + 6u) * 12u + j] = k1.z;
+                    my_kv[(k0_off + 7u) * 12u + j] = k1.w;
+                }
+            } else {
+                const uint k0_off = (args.kv_mode == 1u) ? (sub << 2u) : (sub << 3u);
+                if (args.kv_mode == 1u) {
+                    #pragma unroll
+                    for (uint u = 0u; u < 4u; ++u) {
+                        my_kv[(k0_off + u) * 12u + j] = 0.0f;
+                        my_kv[(16u + k0_off + u) * 12u + j] = 0.0f;
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint u = 0u; u < 8u; ++u) my_kv[(k0_off + u) * 12u + j] = 0.0f;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                simdgroup_matrix<float, 8, 8> mq, mk;
+                simdgroup_load(mq, tg_q + (qb * 32u + ks), 260u);
+                simdgroup_load(mk, my_kv + ks * 12u, 12u);
+                simdgroup_multiply_accumulate(acc_s, mq, mk, acc_s);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        simdgroup_store(acc_s, tg_scores + sg * 8u, 32u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Phase 2: Online softmax over 32 KV positions (2 heads per SG)
+        const int pc_l = tg_pc[lane];
+        #pragma unroll
+        for (uint hg = 0u; hg < 2u; ++hg) {
+            const uint g = sg * 2u + hg;
+            const float sc = (pc_l >= 0) ? (tg_scores[g * 32u + lane] * args.kq_scale) : -INFINITY;
+            const float local_max = simd_max(sc);
+            if (local_max > -INFINITY) {
+                const float old_m = tg_m[g];
+                const float new_m = max(old_m, local_max);
+                const float resc = (old_m > -INFINITY) ? exp(old_m - new_m) : 0.0f;
+                const float p = (pc_l >= 0) ? exp(sc - new_m) : 0.0f;
+                const float p_sum = simd_sum(p);
+                tg_scores[g * 32u + lane] = p;
+                if (lane == 0u) {
+                    tg_resc[g] = resc;
+                    tg_m[g] = new_m;
+                    tg_l[g] = tg_l[g] * resc + p_sum;
+                }
+            } else {
+                tg_scores[g * 32u + lane] = 0.0f;
+                if (lane == 0u) tg_resc[g] = 1.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. Phase 3: Rescale acc_o[0..8] + P * V = [8 x 32] * [32 x 64] per SG
+        if (s_base > sp * 32u) {
+            bool need_resc = false;
+            #pragma unroll
+            for (uint g = 0u; g < 8u; ++g) {
+                if (tg_resc[g] != 1.0f) need_resc = true;
+            }
+            if (need_resc) {
+                #pragma unroll
+                for (uint c = 0u; c < 8u; ++c) simdgroup_store(acc_o[c], my_kv + c * 8u, 64u);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint idx = lane; idx < 512u; idx += 32u) {
+                    my_kv[idx] *= tg_resc[idx >> 6u];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint c = 0u; c < 8u; ++c) simdgroup_load(acc_o[c], my_kv + c * 8u, 64u);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        for (uint kb = 0u; kb < 4u; ++kb) {
+            bool any_valid = false;
+            #pragma unroll
+            for (uint u = 0u; u < 8u; ++u) {
+                if (tg_pc[kb * 8u + u] >= 0) any_valid = true;
+            }
+            if (!any_valid) continue;
+
+            const int pc_v = tg_pc[kb * 8u + j];
+            if (pc_v >= 0) {
+                if (args.kv_mode == 1u) {
+                    device const uchar *vc = v_head + ulong(uint(pc_v)) * 144ul;
+                    #pragma unroll
+                    for (uint qb_i = 0u; qb_i < 2u; ++qb_i) {
+                        device const uchar *blk = vc + (sg * 2u + qb_i) * 18u;
+                        const uint col_base = qb_i * 32u;
+                        const float d = evq_half_load(blk);
+                        const uchar4 q4 = uchar4(*(device const packed_uchar4 *)(blk + 2u + (sub << 2u)));
+                        *(threadgroup float4 *)(my_kv + j * 68u + col_base + (sub << 2u)) = (float4(q4 & uchar(0x0Fu)) - 8.0f) * d;
+                        *(threadgroup float4 *)(my_kv + j * 68u + col_base + 16u + (sub << 2u)) = (float4(q4 >> 4u) - 8.0f) * d;
+                    }
+                } else {
+                    device const half4 *vh4 = (device const half4 *)(v_head + ulong(uint(pc_v)) * 512ul) + sg * 16u + sub * 4u;
+                    #pragma unroll
+                    for (uint u = 0u; u < 4u; ++u) {
+                        *(threadgroup float4 *)(my_kv + j * 68u + sub * 16u + u * 4u) = float4(vh4[u]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (uint u = 0u; u < 4u; ++u) {
+                    *(threadgroup float4 *)(my_kv + j * 68u + sub * 16u + u * 4u) = float4(0.0f);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_matrix<float, 8, 8> mp;
+            simdgroup_load(mp, tg_scores + kb * 8u, 32u);
+            #pragma unroll
+            for (uint c = 0u; c < 8u; ++c) {
+                simdgroup_matrix<float, 8, 8> mv;
+                simdgroup_load(mv, my_kv + c * 8u, 68u);
+                simdgroup_multiply_accumulate(acc_o[c], mp, mv, acc_o[c]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (s_base + n_splits * 32u < n_sel_padded) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // 5. Epilogue: write partial O and (m, l) compatible with kernel_evon_qsa_gqa_reduce_batch
+    #pragma unroll
+    for (uint c = 0u; c < 8u; ++c) {
+        simdgroup_store(acc_o[c], my_kv + c * 8u, 64u);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float *po_b = part_o_all + ulong(b) * ulong(args.part_o_stride);
+    device float *ml_b = part_ml_all + ulong(b) * ulong(args.part_ml_stride);
+    for (uint idx = lane; idx < 512u; idx += 32u) {
+        const uint g = idx >> 6u;
+        const uint col = idx & 63u;
+        const uint p_idx = (h0 + g) * n_splits + sp;
+        po_b[ulong(p_idx) * 256ul + sg * 64u + col] = my_kv[idx];
+    }
+    if (sg == 0u && lane < 8u) {
+        const uint p_idx = (h0 + lane) * n_splits + sp;
+        ml_b[ulong(p_idx) * 2u + 0u] = tg_m[lane];
+        ml_b[ulong(p_idx) * 2u + 1u] = tg_l[lane];
+    }
+}
+
+kernel void kernel_evon_qsa_gqa_grouped_mma(
+        constant EvonQsaAttnBatchArgs &args [[buffer(0)]],
+        device const float *q_all           [[buffer(1)]],
+        device const float *gate_all        [[buffer(2)]],
+        device const uchar *kv_k_cache      [[buffer(3)]],
+        device const uchar *kv_v_cache      [[buffer(4)]],
+        device const int   *sel_all         [[buffer(5)]],
+        device float *part_o_all            [[buffer(6)]],
+        device float *part_ml_all           [[buffer(7)]],
+        uint2 tg_id [[threadgroup_position_in_grid]],
+        uint2 tid2  [[thread_position_in_threadgroup]],
+        uint sg     [[simdgroup_index_in_threadgroup]],
+        uint lane   [[thread_index_in_simdgroup]]) {
+    (void)gate_all;
+    threadgroup float tg_q[8u * 260u];
+    threadgroup float tg_kv[4u * 8u * 68u];
+    threadgroup float tg_scores[8u * 32u];
+    threadgroup int   tg_pc[32];
+    threadgroup float tg_m[8];
+    threadgroup float tg_l[8];
+    threadgroup float tg_resc[8];
+    evq_gqa_grouped_mma_body<false>(
+        args, q_all, kv_k_cache, kv_v_cache, sel_all, part_o_all, part_ml_all, nullptr,
+        tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc,
+        tg_id, tid2.x, sg, lane);
+}
+
+kernel void kernel_evon_qsa_gqa_grouped_paged_mma(
+        constant EvonQsaAttnBatchArgs &args [[buffer(0)]],
+        device const float *q_all           [[buffer(1)]],
+        device const float *gate_all        [[buffer(2)]],
+        device const uchar *kv_k_cache      [[buffer(3)]],
+        device const uchar *kv_v_cache      [[buffer(4)]],
+        device const int   *sel_all         [[buffer(5)]],
+        device float *part_o_all            [[buffer(6)]],
+        device float *part_ml_all           [[buffer(7)]],
+        device const uint *page_table       [[buffer(8)]],
+        uint2 tg_id [[threadgroup_position_in_grid]],
+        uint2 tid2  [[thread_position_in_threadgroup]],
+        uint sg     [[simdgroup_index_in_threadgroup]],
+        uint lane   [[thread_index_in_simdgroup]]) {
+    (void)gate_all;
+    threadgroup float tg_q[8u * 260u];
+    threadgroup float tg_kv[4u * 8u * 68u];
+    threadgroup float tg_scores[8u * 32u];
+    threadgroup int   tg_pc[32];
+    threadgroup float tg_m[8];
+    threadgroup float tg_l[8];
+    threadgroup float tg_resc[8];
+    evq_gqa_grouped_mma_body<true>(
+        args, q_all, kv_k_cache, kv_v_cache, sel_all, part_o_all, part_ml_all, page_table,
+        tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc,
+        tg_id, tid2.x, sg, lane);
+}

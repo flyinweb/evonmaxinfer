@@ -830,44 +830,52 @@ fn main() {
                 let max_n_pool = max_n_kv / kpool;
                 let max_tail = max_n_kv - max_n_pool * kpool;
                 let max_n_sel = (n_top_pool.min(max_n_pool) * kpool + max_tail).div_ceil(32) * 32;
-                let n_splits = if max_n_sel > 512 {
-                    16u32
-                } else if max_n_sel > 128 {
-                    8u32
-                } else if max_n_sel > 32 {
-                    4u32
-                } else {
-                    1u32
+                let n_splits = qsa_grouped_n_splits(n_tok, max_n_sel);
+                let attn_args = QsaAttnBatchArgs {
+                    max_ctx: max_ctx as u32,
+                    n_head: 16,
+                    n_head_kv: 2,
+                    head_dim: 256,
+                    seq_pos0: seq_pos,
+                    kpool,
+                    n_top_pool,
+                    n_tok: nt,
+                    n_splits,
+                    kv_mode: QsaKvMode::HadamardQ4_0 as u32,
+                    kq_scale: 1.0 / 16.0,
+                    q_stride: 4096,
+                    sel_stride: 2080,
+                    part_o_stride: 65_536,
+                    part_ml_stride: 512,
+                    _pad0: 0,
                 };
-                qsa_ple.encode_qsa_gqa_grouped_v2(
-                    enc,
-                    &QsaAttnBatchArgs {
-                        max_ctx: max_ctx as u32,
-                        n_head: 16,
-                        n_head_kv: 2,
-                        head_dim: 256,
-                        seq_pos0: seq_pos,
-                        kpool,
-                        n_top_pool,
-                        n_tok: nt,
-                        n_splits,
-                        kv_mode: QsaKvMode::HadamardQ4_0 as u32,
-                        kq_scale: 1.0 / 16.0,
-                        q_stride: 4096,
-                        sel_stride: 2080,
-                        part_o_stride: 65_536,
-                        part_ml_stride: 512,
-                        _pad0: 0,
-                    },
-                    (&batch.q, 0),
-                    (&batch.gate, 0),
-                    (&state.kv_k, qs * kv_layer_bytes),
-                    (&state.kv_v, qs * kv_layer_bytes),
-                    (&batch.sel_idxs, 0),
-                    (&batch.part_o, 0),
-                    (&batch.part_ml, 0),
-                    (&batch.attn_gated, 0),
-                );
+                if max_n_sel > 512 {
+                    qsa_ple.encode_qsa_gqa_grouped_mma(
+                        enc,
+                        &attn_args,
+                        (&batch.q, 0),
+                        (&batch.gate, 0),
+                        (&state.kv_k, qs * kv_layer_bytes),
+                        (&state.kv_v, qs * kv_layer_bytes),
+                        (&batch.sel_idxs, 0),
+                        (&batch.part_o, 0),
+                        (&batch.part_ml, 0),
+                        (&batch.attn_gated, 0),
+                    );
+                } else {
+                    qsa_ple.encode_qsa_gqa_grouped_v2(
+                        enc,
+                        &attn_args,
+                        (&batch.q, 0),
+                        (&batch.gate, 0),
+                        (&state.kv_k, qs * kv_layer_bytes),
+                        (&state.kv_v, qs * kv_layer_bytes),
+                        (&batch.sel_idxs, 0),
+                        (&batch.part_o, 0),
+                        (&batch.part_ml, 0),
+                        (&batch.attn_gated, 0),
+                    );
+                }
             }
         });
 
@@ -974,9 +982,16 @@ fn main() {
         let moe_gu_ms = bench_cb(&ctx, 10, |enc| {
             for desc in &layer_descs {
                 if nt <= 8 {
-                    let gu_ng = if nt == 3 { 32u64 } else { 64u64 };
-                    moe.encode_gate_up_silu_routed_t64_batch(
+                    let (gu_var, gu_ng) = match nt {
+                        1 => ("t256", 64u64),
+                        2 => ("t256", 32u64),
+                        3 => ("t256", 64u64),
+                        4 => ("r32", 32u64),
+                        _ => ("base", 128u64),
+                    };
+                    moe.encode_gate_up_silu_routed_t64_ex_batch(
                         enc,
+                        gu_var,
                         &MoeGateUpRoutedArgs {
                             k: 2048,
                             n_ff: desc.n_ff_exp,
@@ -997,8 +1012,9 @@ fn main() {
                         gu_ng,
                     );
                 } else {
-                    moe.encode_gate_up_silu_t64_batch(
+                    moe.encode_gate_up_silu_t64_ex_batch(
                         enc,
+                        "r32",
                         &MoeGateUpArgs {
                             k: 2048,
                             n_ff: desc.n_ff_exp,
@@ -1018,7 +1034,6 @@ fn main() {
             }
         });
 
-        let dn_ng = if nt <= 8 { 64u64 } else { 32u64 };
         let moe_dn_ms = bench_cb(&ctx, 10, |enc| {
             for desc in &layer_descs {
                 let dn_args = MoeDownMergeArgs {
@@ -1030,18 +1045,35 @@ fn main() {
                     _pad: 0,
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
-                moe.encode_down_merge_r32_batch(
-                    enc,
-                    &dn_args,
-                    (&weights, desc.ffn_down_exps_off),
-                    (&batch.moe_mid, 0),
-                    (&batch.exp_ids, 0),
-                    (&batch.exp_w, 0),
-                    (&batch.blk_out, 0),
-                    (&batch.blk_out, 0),
-                    nt,
-                    dn_ng,
-                );
+                if nt <= 4 {
+                    moe.encode_down_merge_batch(
+                        enc,
+                        &dn_args,
+                        (&weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.blk_out, 0),
+                        (&batch.blk_out, 0),
+                        nt,
+                        128,
+                        128,
+                    );
+                } else {
+                    let dn_ng = if nt <= 8 { 64u64 } else { 32u64 };
+                    moe.encode_down_merge_r32_batch(
+                        enc,
+                        &dn_args,
+                        (&weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.blk_out, 0),
+                        (&batch.blk_out, 0),
+                        nt,
+                        dn_ng,
+                    );
+                }
             }
         });
 
@@ -5462,6 +5494,333 @@ fn main() {
                         enc.set_buffer(12, Some(&batch.ssm_snap), 0);
                         enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(tpg, 1, 1));
                         enc.memory_barrier_with_resources(&[&batch.gdn_out]);
+                    }
+                });
+                line.push_str(&format!("{nm}={ms:.3} "));
+            }
+            println!("{line}");
+        }
+        return;
+    }
+    if std::env::var("EVON_AB_4P").as_deref() == Ok("1") {
+        use std::mem;
+        println!("\n=== Stage 2C-4P Per-Layer-Barrier A/B Sweeps ===");
+
+        // A/B 1: qsa_core (10x) v2 vs MMA across p64 & p4096, B=1, 8, 32
+        println!("\n--- A/B 1: qsa_gqa_grouped v2 vs MMA WITH per-layer barrier ---");
+        let kv_layer_bytes = 2u64 * (max_ctx as u64) * state.kv_elem_bytes;
+        let n_top_pool = top_k_budget / kpool;
+        for seq_pos in [64u32, 4096u32] {
+            for nt in [1u32, 8u32, 32u32] {
+                let max_n_kv = seq_pos + nt;
+                let max_n_pool = max_n_kv / kpool;
+                let max_tail = max_n_kv - max_n_pool * kpool;
+                let max_n_sel = (n_top_pool.min(max_n_pool) * kpool + max_tail).div_ceil(32) * 32;
+                let mut line = format!("  p={seq_pos:4} B={nt:2} sel={max_n_sel:4}: ");
+                for n_splits in [2u32, 4, 8, 16] {
+                    let aa = QsaAttnBatchArgs {
+                        max_ctx: max_ctx as u32,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        seq_pos0: seq_pos,
+                        kpool,
+                        n_top_pool,
+                        n_tok: nt,
+                        n_splits,
+                        kv_mode: QsaKvMode::HadamardQ4_0 as u32,
+                        kq_scale: 1.0 / 16.0,
+                        q_stride: 4096,
+                        sel_stride: 2080,
+                        part_o_stride: 65_536,
+                        part_ml_stride: 512,
+                        _pad0: 0,
+                    };
+                    let mv2 = bench_cb(&ctx, 10, |enc| {
+                        for q in &qsa_layers {
+                            let qs = q.qsa_slot as u64;
+                            qsa_ple.encode_qsa_gqa_grouped_v2(
+                                enc,
+                                &aa,
+                                (&batch.q, 0),
+                                (&batch.gate, 0),
+                                (&state.kv_k, qs * kv_layer_bytes),
+                                (&state.kv_v, qs * kv_layer_bytes),
+                                (&batch.sel_idxs, 0),
+                                (&batch.part_o, 0),
+                                (&batch.part_ml, 0),
+                                (&batch.attn_gated, 0),
+                            );
+                            enc.memory_barrier_with_resources(&[&batch.attn_gated]);
+                        }
+                    });
+                    let mmma = bench_cb(&ctx, 10, |enc| {
+                        for q in &qsa_layers {
+                            let qs = q.qsa_slot as u64;
+                            qsa_ple.encode_qsa_gqa_grouped_mma(
+                                enc,
+                                &aa,
+                                (&batch.q, 0),
+                                (&batch.gate, 0),
+                                (&state.kv_k, qs * kv_layer_bytes),
+                                (&state.kv_v, qs * kv_layer_bytes),
+                                (&batch.sel_idxs, 0),
+                                (&batch.part_o, 0),
+                                (&batch.part_ml, 0),
+                                (&batch.attn_gated, 0),
+                            );
+                            enc.memory_barrier_with_resources(&[&batch.attn_gated]);
+                        }
+                    });
+                    line.push_str(&format!("sp{n_splits}={mv2:.3}/{mmma:.3} "));
+                }
+                println!("{line}");
+            }
+        }
+
+        // A/B 2: moe_gu (40x) t64 variants across B = 1, 2, 3, 4, 8, 32
+        println!("\n--- A/B 2: moe_gu (40x) t64 / r32 / sel / t256 WITH per-layer barrier ---");
+        for nt in [1u32, 2, 3, 4, 8, 32] {
+            let mut line = format!("  B={nt:2}: ");
+            let run_v = |variant: &str, gu_ng: u64| {
+                bench_cb(&ctx, 5, |enc| {
+                    for desc in &layer_descs {
+                        if nt <= 8 {
+                            moe.encode_gate_up_silu_routed_t64_ex_batch(
+                                enc,
+                                variant,
+                                &MoeGateUpRoutedArgs {
+                                    k: 2048,
+                                    n_ff: desc.n_ff_exp,
+                                    top_k: top_k_exp,
+                                    dtype: desc.moe_gate_dtype,
+                                    n_expert,
+                                    _pad0: 0,
+                                    expert_bytes: desc.moe_gate_exp_bytes,
+                                },
+                                (&weights, desc.ffn_gate_exps_off),
+                                (&weights, desc.ffn_up_exps_off),
+                                (&batch.mixed, 0),
+                                (&batch.router_logits, 0),
+                                (&batch.exp_ids, 0),
+                                (&batch.exp_w, 0),
+                                (&batch.moe_mid, 0),
+                                nt,
+                                gu_ng,
+                            );
+                        } else {
+                            moe.encode_gate_up_silu_t64_ex_batch(
+                                enc,
+                                variant,
+                                &MoeGateUpArgs {
+                                    k: 2048,
+                                    n_ff: desc.n_ff_exp,
+                                    top_k: top_k_exp,
+                                    dtype: desc.moe_gate_dtype,
+                                    expert_bytes: desc.moe_gate_exp_bytes,
+                                },
+                                (&weights, desc.ffn_gate_exps_off),
+                                (&weights, desc.ffn_up_exps_off),
+                                (&batch.mixed, 0),
+                                (&batch.exp_ids, 0),
+                                (&batch.moe_mid, 0),
+                                nt,
+                                gu_ng,
+                            );
+                        }
+                        enc.memory_barrier_with_resources(&[&batch.moe_mid]);
+                    }
+                })
+            };
+            for ng in [32u64, 64, 128] {
+                line.push_str(&format!("b_{ng}={:.3} ", run_v("base", ng)));
+            }
+            for ng in [32u64, 64, 128] {
+                line.push_str(&format!("r32_{ng}={:.3} ", run_v("r32", ng)));
+            }
+            for ng in [64u64, 128] {
+                line.push_str(&format!("sel_{ng}={:.3} ", run_v("sel", ng)));
+            }
+            for ng in [16u64, 32, 64, 128] {
+                line.push_str(&format!("t256_{ng}={:.3} ", run_v("t256", ng)));
+            }
+            println!("{line}");
+        }
+
+        // A/B 3: moe_dn (40x) r16 vs r32 across dn_ng=32,64,128
+        println!("\n--- A/B 3: moe_dn (40x) r16 vs r32 WITH per-layer barrier ---");
+        for nt in [1u32, 2, 3, 4, 8, 32] {
+            let mut line = format!("  B={nt:2}: ");
+            for ng in [32u64, 64, 128] {
+                let m16 = bench_cb(&ctx, 5, |enc| {
+                    for desc in &layer_descs {
+                        moe.encode_down_merge_batch(
+                            enc,
+                            &MoeDownMergeArgs {
+                                k: desc.n_ff_exp,
+                                n: 2048,
+                                top_k: top_k_exp,
+                                dtype: desc.moe_down_dtype,
+                                has_shexp: 1,
+                                _pad: 0,
+                                expert_bytes: desc.moe_down_exp_bytes,
+                            },
+                            (&weights, desc.ffn_down_exps_off),
+                            (&batch.moe_mid, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.exp_w, 0),
+                            (&batch.blk_out, 0),
+                            (&batch.blk_out, 0),
+                            nt,
+                            ng,
+                            128,
+                        );
+                        enc.memory_barrier_with_resources(&[&batch.blk_out]);
+                    }
+                });
+                let m32 = bench_cb(&ctx, 5, |enc| {
+                    for desc in &layer_descs {
+                        moe.encode_down_merge_r32_batch(
+                            enc,
+                            &MoeDownMergeArgs {
+                                k: desc.n_ff_exp,
+                                n: 2048,
+                                top_k: top_k_exp,
+                                dtype: desc.moe_down_dtype,
+                                has_shexp: 1,
+                                _pad: 0,
+                                expert_bytes: desc.moe_down_exp_bytes,
+                            },
+                            (&weights, desc.ffn_down_exps_off),
+                            (&batch.moe_mid, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.exp_w, 0),
+                            (&batch.blk_out, 0),
+                            (&batch.blk_out, 0),
+                            nt,
+                            ng,
+                        );
+                        enc.memory_barrier_with_resources(&[&batch.blk_out]);
+                    }
+                });
+                line.push_str(&format!("r16_{ng}={m16:.3}/r32_{ng}={m32:.3} "));
+            }
+            println!("{line}");
+        }
+
+        // A/B 4: gdn_recur (30x) v1_t512 vs v3_t512
+        println!("\n--- A/B 4: gdn_recur (30x) v1_t512 vs v3_t512 WITH per-layer barrier ---");
+        println!(
+            "  max_tpg: v1_t512={} v3_t512={} v3_t1024={}",
+            bt.gdn_conv_ssm_evdn_t512
+                .max_total_threads_per_threadgroup(),
+            bt.gdn_conv_ssm_evdn_v3_t512
+                .max_total_threads_per_threadgroup(),
+            bt.gdn_conv_ssm_evdn_v3_t1024
+                .max_total_threads_per_threadgroup(),
+        );
+        let conv_layer_bytes = (3 * 8192 * 4) as u64;
+        let ssm_layer_bytes = (32 * 16_384 * 4) as u64;
+        for nt in [2u32, 3, 4, 8, 32] {
+            let ga = EvbGdnConvSsmArgs {
+                n_tok: nt,
+                n_k_heads: 16,
+                n_v_heads: 32,
+                head_dim: 128,
+                qkvz_stride: 12_288,
+                n_snaps: 0,
+                conv_snap_stride: 0,
+                ssm_snap_stride: 0,
+                layer_conv_off: 0,
+                layer_ssm_off: 0,
+                eps: rms_eps,
+                _pad0: 0,
+            };
+            let mut line = format!("  B={nt:2}: ");
+            for (nm, pso) in [
+                ("v1_t512", &bt.gdn_conv_ssm_evdn_t512),
+                ("v3_t512", &bt.gdn_conv_ssm_evdn_v3_t512),
+            ] {
+                let ms = bench_cb(&ctx, 10, |enc| {
+                    for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
+                        let gs = desc.gdn_slot as u64;
+                        enc.set_compute_pipeline_state(pso);
+                        enc.set_bytes(
+                            0,
+                            mem::size_of::<EvbGdnConvSsmArgs>() as u64,
+                            (&ga as *const EvbGdnConvSsmArgs).cast(),
+                        );
+                        enc.set_buffer(1, Some(&batch.qkvz), 0);
+                        enc.set_buffer(2, Some(&batch.ba), 0);
+                        enc.set_buffer(3, Some(&state.conv_a), gs * conv_layer_bytes);
+                        enc.set_buffer(4, Some(&state.conv_b), gs * conv_layer_bytes);
+                        enc.set_buffer(5, Some(&weights), desc.ssm_conv1d_off);
+                        enc.set_buffer(6, Some(&weights), desc.ssm_dt_off);
+                        enc.set_buffer(7, Some(&weights), desc.ssm_a_off);
+                        enc.set_buffer(8, Some(&weights), desc.ssm_norm_off);
+                        enc.set_buffer(9, Some(&state.ssm_state), gs * ssm_layer_bytes);
+                        enc.set_buffer(10, Some(&batch.gdn_out), 0);
+                        enc.set_buffer(11, Some(&batch.conv_snap), 0);
+                        enc.set_buffer(12, Some(&batch.ssm_snap), 0);
+                        enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(512, 1, 1));
+                        enc.memory_barrier_with_resources(&[&batch.gdn_out]);
+                    }
+                });
+                line.push_str(&format!("{nm}={ms:.3} "));
+            }
+            println!("{line}");
+        }
+
+        // A/B 5: hc_down (80x) B=2,3,4 occupancy sweep
+        println!("\n--- A/B 5: hc_down (80x) B=2,3,4 WITH per-layer barrier ---");
+        for nt in [2u32, 3, 4] {
+            let a_hcd = EvbHcDownArgs {
+                n_tok: nt,
+                hc_dim: 8192,
+                n_lo: 256,
+                hc_mult: 4,
+                has_inject: 1,
+                inv_hc: 0.25,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let mut line = format!("  B={nt}: ");
+            let cands: Vec<(&str, &metal::ComputePipelineState, u64, u64)> = match nt {
+                2 => vec![
+                    ("tile_b2(65)", &bt.hc_down_q8_0_tile_b2, 65, 1),
+                    ("b2(260)", &bt.hc_down_q8_0_b2, 260, 1),
+                    ("tile4_2d(65)", &bt.hc_down_q8_0_tile4_2d_b32, 65, 1),
+                ],
+                3 => vec![
+                    ("tile_b3(65)", &bt.hc_down_q8_0_tile_b3, 65, 1),
+                    ("b3(260)", &bt.hc_down_q8_0_b3, 260, 1),
+                    ("tile4_2d(65)", &bt.hc_down_q8_0_tile4_2d_b32, 65, 1),
+                ],
+                _ => vec![
+                    ("tile_b4(65)", &bt.hc_down_q8_0_tile_b4, 65, 1),
+                    ("tile4_2d(65)", &bt.hc_down_q8_0_tile4_2d_b32, 65, 1),
+                ],
+            };
+            for (nm, pso, gx, gy) in cands {
+                let ms = bench_cb(&ctx, 10, |enc| {
+                    for desc in &layer_descs {
+                        for off in [desc.hc_attn_down_off, desc.hc_ffn_down_off] {
+                            enc.set_compute_pipeline_state(pso);
+                            enc.set_bytes(
+                                0,
+                                mem::size_of::<EvbHcDownArgs>() as u64,
+                                (&a_hcd as *const EvbHcDownArgs).cast(),
+                            );
+                            enc.set_buffer(1, Some(&weights), off);
+                            enc.set_buffer(2, Some(&batch.xn), 0);
+                            enc.set_buffer(3, Some(&batch.lo), 0);
+                            enc.set_buffer(4, Some(&batch.inj), 0);
+                            enc.dispatch_thread_groups(
+                                MTLSize::new(gx, gy, 1),
+                                MTLSize::new(256, 1, 1),
+                            );
+                            enc.memory_barrier_with_resources(&[&batch.lo, &batch.inj]);
+                        }
                     }
                 });
                 line.push_str(&format!("{nm}={ms:.3} "));
