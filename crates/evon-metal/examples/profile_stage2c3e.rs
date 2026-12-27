@@ -998,10 +998,12 @@ fn main() {
                         _pad0: 0,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    if nt == 1 && (desc.moe_gate_dtype == 19 || desc.moe_gate_dtype == 29) {
+                    if let Some((c_var, c_ng)) =
+                        evon_metal::moe::iq1_const_gu_cfg(nt as usize, desc.moe_gate_dtype)
+                    {
                         moe.encode_gate_up_silu_routed_t64_const_batch(
                             enc,
-                            "t256",
+                            c_var,
                             &gu_rargs,
                             (&weights, desc.ffn_gate_exps_off),
                             (&weights, desc.ffn_up_exps_off),
@@ -1011,7 +1013,7 @@ fn main() {
                             (&batch.exp_w, 0),
                             (&batch.moe_mid, 0),
                             nt,
-                            64,
+                            c_ng,
                         );
                     } else {
                         moe.encode_gate_up_silu_routed_t64_ex_batch(
@@ -1037,10 +1039,12 @@ fn main() {
                         dtype: desc.moe_gate_dtype,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    if desc.moe_gate_dtype == 19 || desc.moe_gate_dtype == 29 {
+                    if let Some((c_var, c_ng)) =
+                        evon_metal::moe::iq1_const_gu_cfg(nt as usize, desc.moe_gate_dtype)
+                    {
                         moe.encode_gate_up_silu_t64_const_batch(
                             enc,
-                            "t64",
+                            c_var,
                             &gu_args,
                             (&weights, desc.ffn_gate_exps_off),
                             (&weights, desc.ffn_up_exps_off),
@@ -1048,7 +1052,7 @@ fn main() {
                             (&batch.exp_ids, 0),
                             (&batch.moe_mid, 0),
                             nt,
-                            128,
+                            c_ng,
                         );
                     } else {
                         moe.encode_gate_up_silu_t64_ex_batch(
@@ -5867,114 +5871,56 @@ fn main() {
         }
         return;
     }
-    if std::env::var("EVON_AB_4Q").as_deref() == Ok("1") {
-        println!("\n=== Stage 2C-4Q Zero-LUT-Init MoE (GU + DN) Per-Layer-Barrier Sweeps ===");
+    if std::env::var("EVON_AB_4R").as_deref() == Ok("1") {
+        println!(
+            "\n=== Stage 2C-4R Metal `constant` IQ1 + IQ2_XXS/XS Per-Dtype Sweeps (B=1..32) ==="
+        );
 
-        // A/B 1: moe_gu (40x) current Stage 2C-4P vs const/h4/dev variants
-        println!("\n--- A/B 1: moe_gu (40x) zero-LUT-init WITH per-layer barrier ---");
-        for nt in [1u32, 2, 3, 4, 8, 32] {
-            let (cur_var, cur_ng) = match nt {
-                1 => ("t256", 64u64),
-                2 => ("t256", 32u64),
-                3 => ("t256", 64u64),
-                4 => ("r32", 32u64),
-                8 => ("base", 128u64),
-                _ => ("r32", 64u64),
-            };
-            let cur_ms = bench_cb(&ctx, 10, |enc| {
-                for desc in &layer_descs {
-                    moe.encode_gate_up_silu_t64_ex_batch(
-                        enc,
-                        cur_var,
-                        &MoeGateUpArgs {
-                            k: 2048,
-                            n_ff: desc.n_ff_exp,
-                            top_k: top_k_exp,
-                            dtype: desc.moe_gate_dtype,
-                            expert_bytes: desc.moe_gate_exp_bytes,
-                        },
-                        (&weights, desc.ffn_gate_exps_off),
-                        (&weights, desc.ffn_up_exps_off),
-                        (&batch.mixed, 0),
-                        (&batch.exp_ids, 0),
-                        (&batch.moe_mid, 0),
-                        nt,
-                        cur_ng,
-                    );
-                    enc.memory_barrier_with_resources(&[&batch.moe_mid]);
-                }
-            });
-            println!("  B={nt:2} cur({cur_var}_{cur_ng})={cur_ms:.3} ms:");
-            for var in ["r16", "r32", "t256", "t64", "h4_r32", "h4_t256"] {
-                let mut line = format!("    {var:8}: ");
-                for ng in [32u64, 64, 128, 256] {
-                    if var == "t256" && ng == 256 && nt >= 32 {
-                        continue;
+        println!("\n--- A/B 1: moe_gu IQ1_S (16L) & IQ1_M (8L) tg vs const ---");
+        for (dname, dt_id) in [("IQ1_S", 19u32), ("IQ1_M", 29u32)] {
+            let layers: Vec<_> = layer_descs
+                .iter()
+                .filter(|d| d.moe_gate_dtype == dt_id)
+                .collect();
+            println!("\n[{dname} ({}L)]", layers.len());
+            for nt in [1u32, 2, 3, 4, 8, 32] {
+                let (cur_var, cur_ng) = match nt {
+                    1 => ("t256", 64u64),
+                    2 => ("t256", 32u64),
+                    3 => ("t256", 64u64),
+                    4 => ("r32", 32u64),
+                    8 => ("base", 128u64),
+                    _ => ("r32", 64u64),
+                };
+                let cur_ms = bench_cb(&ctx, 10, |enc| {
+                    for desc in &layers {
+                        moe.encode_gate_up_silu_t64_ex_batch(
+                            enc,
+                            cur_var,
+                            &MoeGateUpArgs {
+                                k: 2048,
+                                n_ff: desc.n_ff_exp,
+                                top_k: top_k_exp,
+                                dtype: desc.moe_gate_dtype,
+                                expert_bytes: desc.moe_gate_exp_bytes,
+                            },
+                            (&weights, desc.ffn_gate_exps_off),
+                            (&weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.moe_mid, 0),
+                            nt,
+                            cur_ng,
+                        );
+                        enc.memory_barrier_with_resources(&[&batch.moe_mid]);
                     }
-                    let ms = bench_cb(&ctx, 10, |enc| {
-                        for desc in &layer_descs {
-                            moe.encode_gate_up_silu_t64_const_batch(
-                                enc,
-                                var,
-                                &MoeGateUpArgs {
-                                    k: 2048,
-                                    n_ff: desc.n_ff_exp,
-                                    top_k: top_k_exp,
-                                    dtype: desc.moe_gate_dtype,
-                                    expert_bytes: desc.moe_gate_exp_bytes,
-                                },
-                                (&weights, desc.ffn_gate_exps_off),
-                                (&weights, desc.ffn_up_exps_off),
-                                (&batch.mixed, 0),
-                                (&batch.exp_ids, 0),
-                                (&batch.moe_mid, 0),
-                                nt,
-                                ng,
-                            );
-                            enc.memory_barrier_with_resources(&[&batch.moe_mid]);
-                        }
-                    });
-                    line.push_str(&format!("ng{ng:3}={ms:.3} "));
-                }
-                println!("{line}");
-            }
-            if nt == 1 || nt == 32 {
-                // Per-dtype breakdown on best zero-LUT-init variants vs cur
-                for (dname, dt_id) in [("IQ1_S", 19u32), ("IQ1_M", 29u32), ("IQ2_XXS", 16u32)] {
-                    let mut line = format!("    [{dname:7}] ");
-                    let ms_c = bench_cb(&ctx, 10, |enc| {
-                        for desc in layer_descs.iter().filter(|d| d.moe_gate_dtype == dt_id) {
-                            moe.encode_gate_up_silu_t64_ex_batch(
-                                enc,
-                                cur_var,
-                                &MoeGateUpArgs {
-                                    k: 2048,
-                                    n_ff: desc.n_ff_exp,
-                                    top_k: top_k_exp,
-                                    dtype: desc.moe_gate_dtype,
-                                    expert_bytes: desc.moe_gate_exp_bytes,
-                                },
-                                (&weights, desc.ffn_gate_exps_off),
-                                (&weights, desc.ffn_up_exps_off),
-                                (&batch.mixed, 0),
-                                (&batch.exp_ids, 0),
-                                (&batch.moe_mid, 0),
-                                nt,
-                                cur_ng,
-                            );
-                            enc.memory_barrier_with_resources(&[&batch.moe_mid]);
-                        }
-                    });
-                    line.push_str(&format!("cur={ms_c:.3} "));
-                    for (var, ng) in [
-                        ("r32", 64u64),
-                        ("t64", 128u64),
-                        ("t256", 64u64),
-                        ("h4_r32", 64u64),
-                        ("h4_t256", 64u64),
-                    ] {
+                });
+                let mut best = (cur_ms, format!("tg_{cur_var}_{cur_ng}"));
+                let mut line = format!("  B={nt:2} tg={cur_ms:.3} |");
+                for var in ["t256", "r16", "r32", "t64"] {
+                    for ng in [32u64, 64, 128] {
                         let ms = bench_cb(&ctx, 10, |enc| {
-                            for desc in layer_descs.iter().filter(|d| d.moe_gate_dtype == dt_id) {
+                            for desc in &layers {
                                 moe.encode_gate_up_silu_t64_const_batch(
                                     enc,
                                     var,
@@ -5996,105 +5942,23 @@ fn main() {
                                 enc.memory_barrier_with_resources(&[&batch.moe_mid]);
                             }
                         });
-                        line.push_str(&format!("{var}({ng})={ms:.3} "));
+                        if ms < best.0 {
+                            best = (ms, format!("c_{var}_{ng}"));
+                        }
+                        if ng == 64 || (var == "t64" && ng == 128) || (var == "t256" && ng == 32) {
+                            line.push_str(&format!(" {var}_{ng}={ms:.3}"));
+                        }
                     }
-                    println!("{line}");
                 }
+                println!(
+                    "{line}  --> BEST={} ({:.3}, {:+.3})",
+                    best.1,
+                    best.0,
+                    best.0 - cur_ms
+                );
             }
         }
 
-        // A/B 2: moe_dn (40x) current Stage 2C-4P vs dev_r16/r32/r64
-        println!("\n--- A/B 2: moe_dn (40x) zero-LUT-init WITH per-layer barrier ---");
-        for nt in [1u32, 2, 3, 4, 8, 32] {
-            let cur_ms = bench_cb(&ctx, 10, |enc| {
-                for desc in &layer_descs {
-                    let da = MoeDownMergeArgs {
-                        k: desc.n_ff_exp,
-                        n: 2048,
-                        top_k: top_k_exp,
-                        dtype: desc.moe_down_dtype,
-                        has_shexp: 1,
-                        _pad: 0,
-                        expert_bytes: desc.moe_down_exp_bytes,
-                    };
-                    if nt <= 4 {
-                        moe.encode_down_merge_batch(
-                            enc,
-                            &da,
-                            (&weights, desc.ffn_down_exps_off),
-                            (&batch.moe_mid, 0),
-                            (&batch.exp_ids, 0),
-                            (&batch.exp_w, 0),
-                            (&batch.blk_out, 0),
-                            (&batch.blk_out, 0),
-                            nt,
-                            128,
-                            128,
-                        );
-                    } else {
-                        moe.encode_down_merge_r32_batch(
-                            enc,
-                            &da,
-                            (&weights, desc.ffn_down_exps_off),
-                            (&batch.moe_mid, 0),
-                            (&batch.exp_ids, 0),
-                            (&batch.exp_w, 0),
-                            (&batch.blk_out, 0),
-                            (&batch.blk_out, 0),
-                            nt,
-                            if nt <= 8 { 64 } else { 32 },
-                        );
-                    }
-                    enc.memory_barrier_with_resources(&[&batch.blk_out]);
-                }
-            });
-            let mut line = format!("  B={nt:2} cur={cur_ms:.3} | ");
-            for var in ["r16", "r32", "r64"] {
-                let mut best = f64::INFINITY;
-                let mut best_ng = 0u64;
-                for ng in [16u64, 32, 64, 128] {
-                    if var == "r64" && ng > 32 {
-                        continue;
-                    }
-                    if var == "r32" && ng > 64 {
-                        continue;
-                    }
-                    let ms = bench_cb(&ctx, 10, |enc| {
-                        for desc in &layer_descs {
-                            moe.encode_down_merge_dev_batch(
-                                enc,
-                                var,
-                                &MoeDownMergeArgs {
-                                    k: desc.n_ff_exp,
-                                    n: 2048,
-                                    top_k: top_k_exp,
-                                    dtype: desc.moe_down_dtype,
-                                    has_shexp: 1,
-                                    _pad: 0,
-                                    expert_bytes: desc.moe_down_exp_bytes,
-                                },
-                                (&weights, desc.ffn_down_exps_off),
-                                (&batch.moe_mid, 0),
-                                (&batch.exp_ids, 0),
-                                (&batch.exp_w, 0),
-                                (&batch.blk_out, 0),
-                                (&batch.blk_out, 0),
-                                nt,
-                                ng,
-                            );
-                            enc.memory_barrier_with_resources(&[&batch.blk_out]);
-                        }
-                    });
-                    if ms < best {
-                        best = ms;
-                        best_ng = ng;
-                    }
-                    line.push_str(&format!("{var}_{ng}={ms:.3} "));
-                }
-                line.push_str(&format!("[*{var}@{best_ng}={best:.3}] "));
-            }
-            println!("{line}");
-        }
         return;
     }
     if std::env::var("EVON_SKIP_SWEEPS").as_deref() == Ok("1") {
