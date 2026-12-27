@@ -559,28 +559,53 @@ fn main() {
 
         let gdn_qkvz_ba_ms = bench_cb(&ctx, 10, |enc| {
             for desc in layer_descs.iter().filter(|d| d.is_recr != 0) {
-                bt.encode_mm(
-                    enc,
-                    &bt.mm_q4_k_f32,
-                    false,
-                    nt,
-                    2048,
-                    12_288,
-                    (&weights, desc.attn_qkv_gate_off),
-                    (&batch.mixed, 0),
-                    (&batch.qkvz, 0),
-                );
-                bt.encode_mm(
-                    enc,
-                    &bt.mm_q8_0_f32,
-                    false,
-                    nt,
-                    2048,
-                    64,
-                    (&weights, desc.ssm_beta_alpha_off),
-                    (&batch.mixed, 0),
-                    (&batch.ba, 0),
-                );
+                if nt <= 3 {
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q8_0_f32,
+                        false,
+                        nt,
+                        2048,
+                        64,
+                        (&weights, desc.ssm_beta_alpha_off),
+                        (&batch.mixed, 0),
+                        (&batch.ba, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q4_k_f32,
+                        false,
+                        nt,
+                        2048,
+                        12_288,
+                        (&weights, desc.attn_qkv_gate_off),
+                        (&batch.mixed, 0),
+                        (&batch.qkvz, 0),
+                    );
+                } else {
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q4_k_f32,
+                        false,
+                        nt,
+                        2048,
+                        12_288,
+                        (&weights, desc.attn_qkv_gate_off),
+                        (&batch.mixed, 0),
+                        (&batch.qkvz, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q8_0_f32,
+                        false,
+                        nt,
+                        2048,
+                        64,
+                        (&weights, desc.ssm_beta_alpha_off),
+                        (&batch.mixed, 0),
+                        (&batch.ba, 0),
+                    );
+                }
             }
         });
 
@@ -1015,6 +1040,23 @@ fn main() {
                             nt,
                             c_ng,
                         );
+                    } else if let Some((a_var, a_ng)) =
+                        evon_metal::moe::iq2_algsgn_gu_cfg(nt as usize, desc.moe_gate_dtype)
+                    {
+                        moe.encode_gate_up_silu_routed_iq2_algsgn_batch(
+                            enc,
+                            a_var,
+                            &gu_rargs,
+                            (&weights, desc.ffn_gate_exps_off),
+                            (&weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.router_logits, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.exp_w, 0),
+                            (&batch.moe_mid, 0),
+                            nt,
+                            a_ng,
+                        );
                     } else {
                         moe.encode_gate_up_silu_routed_t64_ex_batch(
                             enc,
@@ -1054,6 +1096,21 @@ fn main() {
                             nt,
                             c_ng,
                         );
+                    } else if let Some((a_var, a_ng)) =
+                        evon_metal::moe::iq2_algsgn_gu_cfg(nt as usize, desc.moe_gate_dtype)
+                    {
+                        moe.encode_gate_up_silu_iq2_algsgn_batch(
+                            enc,
+                            a_var,
+                            &gu_args,
+                            (&weights, desc.ffn_gate_exps_off),
+                            (&weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.moe_mid, 0),
+                            nt,
+                            a_ng,
+                        );
                     } else {
                         moe.encode_gate_up_silu_t64_ex_batch(
                             enc,
@@ -1083,7 +1140,23 @@ fn main() {
                     _pad: 0,
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
-                if nt <= 4 {
+                if let Some((a_var, a_ng)) =
+                    evon_metal::moe::iq2_algsgn_dn_cfg(nt as usize, desc.moe_down_dtype)
+                {
+                    moe.encode_down_merge_algsgn_batch(
+                        enc,
+                        a_var,
+                        &dn_args,
+                        (&weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.blk_out, 0),
+                        (&batch.blk_out, 0),
+                        nt,
+                        a_ng,
+                    );
+                } else if nt <= 4 {
                     moe.encode_down_merge_batch(
                         enc,
                         &dn_args,
@@ -5868,6 +5941,275 @@ fn main() {
                 line.push_str(&format!("{nm}={ms:.3} "));
             }
             println!("{line}");
+        }
+        return;
+    }
+    if std::env::var("EVON_AB_4S").as_deref() == Ok("1") {
+        println!("\n=== Stage 2C-4S Zero-SRAM Algebraic KSIGNS + gdn_qkvz+ba Sweeps (B=1..32) ===");
+
+        println!("\n--- A/B 1: moe_gu IQ2_XXS (16L) tg vs h4_algsgn vs u64_algsgn ---");
+        {
+            let layers: Vec<_> = layer_descs
+                .iter()
+                .filter(|d| d.moe_gate_dtype == 16)
+                .collect();
+            for nt in [1u32, 2, 3, 4, 8, 32] {
+                let (cur_var, cur_ng) = match nt {
+                    1 => ("t256", 64u64),
+                    2 => ("t256", 32u64),
+                    3 => ("t256", 64u64),
+                    4 => ("r32", 32u64),
+                    8 => ("base", 128u64),
+                    _ => ("r32", 64u64),
+                };
+                let cur_ms = bench_cb(&ctx, 10, |enc| {
+                    for desc in &layers {
+                        moe.encode_gate_up_silu_t64_ex_batch(
+                            enc,
+                            cur_var,
+                            &MoeGateUpArgs {
+                                k: 2048,
+                                n_ff: desc.n_ff_exp,
+                                top_k: top_k_exp,
+                                dtype: desc.moe_gate_dtype,
+                                expert_bytes: desc.moe_gate_exp_bytes,
+                            },
+                            (&weights, desc.ffn_gate_exps_off),
+                            (&weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.moe_mid, 0),
+                            nt,
+                            cur_ng,
+                        );
+                        enc.memory_barrier_with_resources(&[&batch.moe_mid]);
+                    }
+                });
+                let mut best = (cur_ms, format!("tg_{cur_var}_{cur_ng}"));
+                println!("  B={nt:2} tg({cur_var}_{cur_ng})={cur_ms:.3} ms:");
+                for fam in ["h4", "u64"] {
+                    let mut line = format!("    {fam:4}:");
+                    for var in ["t256", "r16", "r32", "t64"] {
+                        for ng in [32u64, 64, 128] {
+                            let v = format!("{fam}_{var}");
+                            let ms = bench_cb(&ctx, 10, |enc| {
+                                for desc in &layers {
+                                    moe.encode_gate_up_silu_iq2_algsgn_batch(
+                                        enc,
+                                        &v,
+                                        &MoeGateUpArgs {
+                                            k: 2048,
+                                            n_ff: desc.n_ff_exp,
+                                            top_k: top_k_exp,
+                                            dtype: desc.moe_gate_dtype,
+                                            expert_bytes: desc.moe_gate_exp_bytes,
+                                        },
+                                        (&weights, desc.ffn_gate_exps_off),
+                                        (&weights, desc.ffn_up_exps_off),
+                                        (&batch.mixed, 0),
+                                        (&batch.exp_ids, 0),
+                                        (&batch.moe_mid, 0),
+                                        nt,
+                                        ng,
+                                    );
+                                    enc.memory_barrier_with_resources(&[&batch.moe_mid]);
+                                }
+                            });
+                            if ms < best.0 {
+                                best = (ms, format!("{v}_{ng}"));
+                            }
+                            if ng == 64
+                                || (var == "t64" && ng == 128)
+                                || (var == "t256" && ng == 32)
+                            {
+                                line.push_str(&format!(" {var}_{ng}={ms:.3}"));
+                            }
+                        }
+                    }
+                    println!("{line}");
+                }
+                println!(
+                    "    --> BEST={} ({:.3}, {:+.3})",
+                    best.1,
+                    best.0,
+                    best.0 - cur_ms
+                );
+            }
+        }
+
+        println!(
+            "\n--- A/B 2: moe_dn IQ2_XXS (32L) & IQ2_XS (8L) tg vs h4_algsgn vs u64_algsgn ---"
+        );
+        for (dname, dt_id) in [("IQ2_XXS", 16u32), ("IQ2_XS", 17u32)] {
+            let layers: Vec<_> = layer_descs
+                .iter()
+                .filter(|d| d.moe_down_dtype == dt_id)
+                .collect();
+            if layers.is_empty() {
+                continue;
+            }
+            println!("\n[dn {dname} ({}L)]", layers.len());
+            for nt in [1u32, 2, 3, 4, 8, 32] {
+                let cur_ms = bench_cb(&ctx, 10, |enc| {
+                    for desc in &layers {
+                        let args = MoeDownMergeArgs {
+                            k: desc.n_ff_exp,
+                            n: 2048,
+                            top_k: top_k_exp,
+                            dtype: desc.moe_down_dtype,
+                            has_shexp: 1,
+                            _pad: 0,
+                            expert_bytes: desc.moe_down_exp_bytes,
+                        };
+                        if nt <= 4 {
+                            moe.encode_down_merge_batch(
+                                enc,
+                                &args,
+                                (&weights, desc.ffn_down_exps_off),
+                                (&batch.moe_mid, 0),
+                                (&batch.exp_ids, 0),
+                                (&batch.exp_w, 0),
+                                (&batch.blk_out, 0),
+                                (&batch.blk_out, 0),
+                                nt,
+                                128,
+                                128,
+                            );
+                        } else {
+                            moe.encode_down_merge_r32_batch(
+                                enc,
+                                &args,
+                                (&weights, desc.ffn_down_exps_off),
+                                (&batch.moe_mid, 0),
+                                (&batch.exp_ids, 0),
+                                (&batch.exp_w, 0),
+                                (&batch.blk_out, 0),
+                                (&batch.blk_out, 0),
+                                nt,
+                                64,
+                            );
+                        }
+                        enc.memory_barrier_with_resources(&[&batch.blk_out]);
+                    }
+                });
+                let mut best = (cur_ms, "tg_cur".to_string());
+                println!("  B={nt:2} tg_cur={cur_ms:.3} ms:");
+                for fam in ["h4", "u64"] {
+                    let mut line = format!("    {fam:4}:");
+                    for var in ["r16", "r32", "r64"] {
+                        for ng in [32u64, 64, 128] {
+                            if var == "r64" && ng == 128 {
+                                continue;
+                            }
+                            let v = format!("{fam}_{var}");
+                            let ms = bench_cb(&ctx, 10, |enc| {
+                                for desc in &layers {
+                                    let args = MoeDownMergeArgs {
+                                        k: desc.n_ff_exp,
+                                        n: 2048,
+                                        top_k: top_k_exp,
+                                        dtype: desc.moe_down_dtype,
+                                        has_shexp: 1,
+                                        _pad: 0,
+                                        expert_bytes: desc.moe_down_exp_bytes,
+                                    };
+                                    moe.encode_down_merge_algsgn_batch(
+                                        enc,
+                                        &v,
+                                        &args,
+                                        (&weights, desc.ffn_down_exps_off),
+                                        (&batch.moe_mid, 0),
+                                        (&batch.exp_ids, 0),
+                                        (&batch.exp_w, 0),
+                                        (&batch.blk_out, 0),
+                                        (&batch.blk_out, 0),
+                                        nt,
+                                        ng,
+                                    );
+                                    enc.memory_barrier_with_resources(&[&batch.blk_out]);
+                                }
+                            });
+                            if ms < best.0 {
+                                best = (ms, format!("{v}_{ng}"));
+                            }
+                            if ng == 64 || (var == "r16" && ng == 128) || (var == "r64" && ng == 32)
+                            {
+                                line.push_str(&format!(" {var}_{ng}={ms:.3}"));
+                            }
+                        }
+                    }
+                    println!("{line}");
+                }
+                println!(
+                    "    --> BEST={} ({:.3}, {:+.3})",
+                    best.1,
+                    best.0,
+                    best.0 - cur_ms
+                );
+            }
+        }
+
+        println!("\n--- A/B 3: gdn_qkvz+ba (30L) dispatch order & Q4_K MMA variant ---");
+        let gdn_layers: Vec<_> = layer_descs.iter().filter(|d| d.is_recr != 0).collect();
+        for nt in [1u32, 2, 3, 4, 8, 32] {
+            let ms_qb = bench_cb(&ctx, 10, |enc| {
+                for desc in &gdn_layers {
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q4_k_f32,
+                        false,
+                        nt,
+                        2048,
+                        12_288,
+                        (&weights, desc.attn_qkv_gate_off),
+                        (&batch.mixed, 0),
+                        (&batch.qkvz, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q8_0_f32,
+                        false,
+                        nt,
+                        2048,
+                        64,
+                        (&weights, desc.ssm_beta_alpha_off),
+                        (&batch.mixed, 0),
+                        (&batch.ba, 0),
+                    );
+                    enc.memory_barrier_with_resources(&[&batch.qkvz, &batch.ba]);
+                }
+            });
+            let ms_bq = bench_cb(&ctx, 10, |enc| {
+                for desc in &gdn_layers {
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q8_0_f32,
+                        false,
+                        nt,
+                        2048,
+                        64,
+                        (&weights, desc.ssm_beta_alpha_off),
+                        (&batch.mixed, 0),
+                        (&batch.ba, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q4_k_f32,
+                        false,
+                        nt,
+                        2048,
+                        12_288,
+                        (&weights, desc.attn_qkv_gate_off),
+                        (&batch.mixed, 0),
+                        (&batch.qkvz, 0),
+                    );
+                    enc.memory_barrier_with_resources(&[&batch.qkvz, &batch.ba]);
+                }
+            });
+            println!(
+                "  B={nt:2} qkvz->ba={ms_qb:.3} | ba->qkvz={ms_bq:.3} (delta={:+.3})",
+                ms_bq - ms_qb
+            );
         }
         return;
     }

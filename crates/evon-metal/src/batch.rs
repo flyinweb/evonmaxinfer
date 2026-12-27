@@ -2312,28 +2312,54 @@ mod macos {
                         );
                         b1(enc, &batch.blk_out);
                     } else {
-                        bt.encode_mm(
-                            enc,
-                            &bt.mm_q4_k_f32,
-                            false,
-                            nt,
-                            2048,
-                            12_288,
-                            (weights, desc.attn_qkv_gate_off),
-                            (&batch.mixed, 0),
-                            (&batch.qkvz, 0),
-                        );
-                        bt.encode_mm(
-                            enc,
-                            &bt.mm_q8_0_f32,
-                            false,
-                            nt,
-                            2048,
-                            64,
-                            (weights, desc.ssm_beta_alpha_off),
-                            (&batch.mixed, 0),
-                            (&batch.ba, 0),
-                        );
+                        if n_tok <= 3 {
+                            // Stage 2C-4S: launch small gdn_ba before gdn_qkvz so it overlaps wave 1 (-0.141/-0.179 ms at B=2/3).
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_q8_0_f32,
+                                false,
+                                nt,
+                                2048,
+                                64,
+                                (weights, desc.ssm_beta_alpha_off),
+                                (&batch.mixed, 0),
+                                (&batch.ba, 0),
+                            );
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_q4_k_f32,
+                                false,
+                                nt,
+                                2048,
+                                12_288,
+                                (weights, desc.attn_qkv_gate_off),
+                                (&batch.mixed, 0),
+                                (&batch.qkvz, 0),
+                            );
+                        } else {
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_q4_k_f32,
+                                false,
+                                nt,
+                                2048,
+                                12_288,
+                                (weights, desc.attn_qkv_gate_off),
+                                (&batch.mixed, 0),
+                                (&batch.qkvz, 0),
+                            );
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_q8_0_f32,
+                                false,
+                                nt,
+                                2048,
+                                64,
+                                (weights, desc.ssm_beta_alpha_off),
+                                (&batch.mixed, 0),
+                                (&batch.ba, 0),
+                            );
+                        }
                         b2(enc, &batch.qkvz, &batch.ba);
 
                         bt.encode_gdn_conv_ssm_evdn_batch(
@@ -3025,6 +3051,23 @@ mod macos {
                             nt,
                             c_ng,
                         );
+                    } else if let Some((a_var, a_ng)) =
+                        crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
+                    {
+                        moe.encode_gate_up_silu_routed_iq2_algsgn_batch(
+                            enc,
+                            a_var,
+                            &gu_rargs,
+                            (weights, desc.ffn_gate_exps_off),
+                            (weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.router_logits, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.exp_w, 0),
+                            (&batch.moe_mid, 0),
+                            nt,
+                            a_ng,
+                        );
                     } else {
                         moe.encode_gate_up_silu_routed_t64_ex_batch(
                             enc,
@@ -3092,6 +3135,21 @@ mod macos {
                             nt,
                             c_ng,
                         );
+                    } else if let Some((a_var, a_ng)) =
+                        crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
+                    {
+                        moe.encode_gate_up_silu_iq2_algsgn_batch(
+                            enc,
+                            a_var,
+                            &gu_args,
+                            (weights, desc.ffn_gate_exps_off),
+                            (weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.moe_mid, 0),
+                            nt,
+                            a_ng,
+                        );
                     } else {
                         moe.encode_gate_up_silu_t64_ex_batch(
                             enc,
@@ -3118,7 +3176,23 @@ mod macos {
                     _pad: 0,
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
-                if n_tok <= 4 {
+                if let Some((a_var, a_ng)) =
+                    crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype)
+                {
+                    moe.encode_down_merge_algsgn_batch(
+                        enc,
+                        a_var,
+                        &dn_args,
+                        (weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.blk_out, 0),
+                        (&batch.blk_out, 0),
+                        nt,
+                        a_ng,
+                    );
+                } else if n_tok <= 4 {
                     moe.encode_down_merge_batch(
                         enc,
                         &dn_args,
@@ -4438,28 +4512,54 @@ mod macos {
                 let cv_bytes = u64::from(layer_conv_floats) * 4;
                 let st_bytes = u64::from(layer_ssm_floats) * 4;
 
-                bt.encode_mm(
-                    enc,
-                    &bt.mm_q4_k_f32,
-                    false,
-                    nt,
-                    2048,
-                    12_288,
-                    (weights, desc.attn_qkv_gate_off),
-                    (&batch.mixed, 0),
-                    (&batch.qkvz, 0),
-                );
-                bt.encode_mm(
-                    enc,
-                    &bt.mm_q8_0_f32,
-                    false,
-                    nt,
-                    2048,
-                    64,
-                    (weights, desc.ssm_beta_alpha_off),
-                    (&batch.mixed, 0),
-                    (&batch.ba, 0),
-                );
+                if n_tok <= 3 {
+                    // Stage 2C-4S: launch small gdn_ba before gdn_qkvz so it overlaps wave 1 (-0.141/-0.179 ms at B=2/3).
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q8_0_f32,
+                        false,
+                        nt,
+                        2048,
+                        64,
+                        (weights, desc.ssm_beta_alpha_off),
+                        (&batch.mixed, 0),
+                        (&batch.ba, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q4_k_f32,
+                        false,
+                        nt,
+                        2048,
+                        12_288,
+                        (weights, desc.attn_qkv_gate_off),
+                        (&batch.mixed, 0),
+                        (&batch.qkvz, 0),
+                    );
+                } else {
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q4_k_f32,
+                        false,
+                        nt,
+                        2048,
+                        12_288,
+                        (weights, desc.attn_qkv_gate_off),
+                        (&batch.mixed, 0),
+                        (&batch.qkvz, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q8_0_f32,
+                        false,
+                        nt,
+                        2048,
+                        64,
+                        (weights, desc.ssm_beta_alpha_off),
+                        (&batch.mixed, 0),
+                        (&batch.ba, 0),
+                    );
+                }
                 b2(enc, &batch.qkvz, &batch.ba);
 
                 // Stage 2C-4E: fused parallel Conv1D + register-resident SSM for all runs
@@ -5119,6 +5219,23 @@ mod macos {
                         nt,
                         c_ng,
                     );
+                } else if let Some((a_var, a_ng)) =
+                    crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
+                {
+                    moe.encode_gate_up_silu_routed_iq2_algsgn_batch(
+                        enc,
+                        a_var,
+                        &gu_rargs,
+                        (weights, desc.ffn_gate_exps_off),
+                        (weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, 0),
+                        (&batch.router_logits, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.moe_mid, 0),
+                        nt,
+                        a_ng,
+                    );
                 } else {
                     moe.encode_gate_up_silu_routed_t64_ex_batch(
                         enc,
@@ -5185,6 +5302,21 @@ mod macos {
                         nt,
                         c_ng,
                     );
+                } else if let Some((a_var, a_ng)) =
+                    crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
+                {
+                    moe.encode_gate_up_silu_iq2_algsgn_batch(
+                        enc,
+                        a_var,
+                        &gu_args,
+                        (weights, desc.ffn_gate_exps_off),
+                        (weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.moe_mid, 0),
+                        nt,
+                        a_ng,
+                    );
                 } else {
                     moe.encode_gate_up_silu_t64_ex_batch(
                         enc,
@@ -5211,7 +5343,21 @@ mod macos {
                 _pad: 0,
                 expert_bytes: desc.moe_down_exp_bytes,
             };
-            if n_tok <= 4 {
+            if let Some((a_var, a_ng)) = crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype) {
+                moe.encode_down_merge_algsgn_batch(
+                    enc,
+                    a_var,
+                    &dn_args,
+                    (weights, desc.ffn_down_exps_off),
+                    (&batch.moe_mid, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.exp_w, 0),
+                    (&batch.blk_out, 0),
+                    (&batch.blk_out, 0),
+                    nt,
+                    a_ng,
+                );
+            } else if n_tok <= 4 {
                 moe.encode_down_merge_batch(
                     enc,
                     &dn_args,
