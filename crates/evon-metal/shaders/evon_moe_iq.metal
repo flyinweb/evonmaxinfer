@@ -7798,3 +7798,64 @@ template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_p81h_r32")]] kernel void ke
 template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_p81h_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_p81h_t<32u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
 template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_p81h_t256")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_p81h_t<16u, 4u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
 template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_p81h_t256")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_p81h_t<16u, 4u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
+
+// ===========================================================================
+// Stage 2C-5E: Exact-FP32 (0.000e0) 64-row/TG IQ2_XXS MoE DN.
+// At B=17..32 with ng=32 (32*64=2048 exact 1-pass coverage, 0 loop-back
+// barrier, fewer LUT inits & better L1 x reuse): 13.426 vs 13.998 ms (-4.1%).
+// ===========================================================================
+template <uint RPT>
+kernel void kernel_evon_moe_dn_iq2_xxs_r_t(
+        constant EvonMoeDownMergeArgs &args [[buffer(0)]],
+        device const uchar *w_down [[buffer(1)]], device const float *moe_mid [[buffer(2)]],
+        device const uint *exp_ids [[buffer(3)]], device const float *exp_w [[buffer(4)]],
+        device const float *shexp_in [[buffer(5)]], device float *blk_out [[buffer(6)]],
+        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup ushort4 tg_grid_h[512];
+    threadgroup ushort4 tg_sgn_h[256];
+    threadgroup float tg_part[RPT * 8u];
+    eviq_init_iq2_h4_lut<256u>(EVON_IQ2XXS_GRID, tg_grid_h, tg_sgn_h, tid, tpg2.x);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint b = tg_id.y;
+    const uint k = args.k;
+    const uint n = args.n;
+    const uint half_id = lane >> 4u;
+    const uint hlane = lane & 15u;
+    const uint slot = ((sg & 3u) << 1u) + half_id;
+    const ulong row_bytes = ulong(k >> 8u) * 66ul;
+    device const uchar *w_exp = w_down + ulong(exp_ids[ulong(b) * 16ul + slot]) * args.expert_bytes;
+    const float ew = exp_w[ulong(b) * 16ul + slot];
+    float4 y4[8];
+    const ulong boff = ulong(hlane >> 3u) * 66ul;
+    const uint sub = hlane & 7u;
+    device const float4 *y4p = (device const float4 *)(moe_mid + ulong(b) * ulong(args.top_k * k) + slot * k + (hlane << 5u));
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) y4[i] = y4p[i];
+    const uint step = n_tgs.x * RPT;
+    for (uint row0 = tg_id.x * RPT; row0 < n; row0 += step) {
+        #pragma unroll
+        for (uint r = 0u; r < RPT; ++r) {
+            const uint row = row0 + r;
+            if (row < n) {
+                const float val = eviq_iq2_xxs_sub32_h4(w_exp + ulong(row) * row_bytes + boff, sub, y4, tg_grid_h, tg_sgn_h);
+                const float tot = eviq_half_sum(val);
+                if (hlane == 0u) tg_part[r * 8u + slot] = tot * ew;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < RPT) {
+            const uint row = row0 + tid;
+            if (row < n) {
+                const uint base = tid * 8u;
+                float s = (tg_part[base + 0u] + tg_part[base + 1u]) + (tg_part[base + 2u] + tg_part[base + 3u])
+                        + (tg_part[base + 4u] + tg_part[base + 5u]) + (tg_part[base + 6u] + tg_part[base + 7u]);
+                if (args.has_shexp != 0u) s += shexp_in[ulong(b) * ulong(n) + row];
+                blk_out[ulong(b) * ulong(n) + row] = s;
+            }
+        }
+        if (row0 + step < n) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+template [[host_name("kernel_evon_moe_dn_iq2_xxs_r64")]] kernel void kernel_evon_moe_dn_iq2_xxs_r_t<64u>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, uint2, uint2, uint, uint2, uint, uint);

@@ -421,6 +421,8 @@ pub struct MoePipelines {
     pub dn_iq2_xs: ComputePipelineState,
     /// Stage 2C-4O: 32-row/TG `IQ2_XXS` `down + weighted sum + EVFM merge`.
     pub dn_iq2_xxs_r32: ComputePipelineState,
+    /// Stage 2C-5E: Exact-FP32 64-row/TG `IQ2_XXS` `down + weighted sum + EVFM merge`.
+    pub dn_iq2_xxs_r64: ComputePipelineState,
     /// Stage 2C-4O: 32-row/TG `IQ2_XS` `down + weighted sum + EVFM merge`.
     pub dn_iq2_xs_r32: ComputePipelineState,
     /// Expert-grouped `IQ2_XXS` `down` writing per-`(tok, slot)` partial rows.
@@ -683,6 +685,7 @@ impl MoePipelines {
             dn_iq2_xxs: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs")?,
             dn_iq2_xs: make(lib_moe, "kernel_evon_moe_dn_iq2_xs")?,
             dn_iq2_xxs_r32: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_r32")?,
+            dn_iq2_xxs_r64: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_r64")?,
             dn_iq2_xs_r32: make(lib_moe, "kernel_evon_moe_dn_iq2_xs_r32")?,
             dn_iq2_xxs_grouped: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_grouped")?,
             gu_iq1_s_t64_const_r16: make(lib_moe, "kernel_evon_moe_gu_iq1_s_t64_const_r16")?,
@@ -1670,6 +1673,7 @@ impl MoePipelines {
         n_tgs: u64,
     ) {
         let pipe = match args.dtype {
+            16 if n_tok >= 17 => &self.dn_iq2_xxs_r64,
             16 => &self.dn_iq2_xxs_r32,
             17 => &self.dn_iq2_xs_r32,
             _ => {
@@ -5186,6 +5190,114 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn stage2c5e_dn_iq2_xxs_r64_bit_exact() {
+        let ctx = crate::EvonMetalContext::new().expect("Metal context");
+        let moe = ctx.moe();
+        let dev = ctx.device();
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+        let mut seed = 0x5E5E_2C5E_ABCD_1234u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let dk = 512usize;
+        let dn = 2048usize;
+        let top_k = 8usize;
+        let n_expert = 16usize;
+        let nt = 18usize;
+        let d_exp_bytes = dn * (dk / 256) * 66usize;
+        let d_nbytes = n_expert * d_exp_bytes;
+        let b_wd = dev.new_buffer(d_nbytes as u64, opts);
+        let wp = b_wd.contents().cast::<u32>();
+        for i in 0..(d_nbytes / 4) {
+            unsafe {
+                *wp.add(i) = next_u32();
+            }
+        }
+        let wbp = b_wd.contents().cast::<u8>();
+        for e in 0..n_expert {
+            for r in 0..dn {
+                for b in 0..(dk / 256) {
+                    let off = e * d_exp_bytes + (r * (dk / 256) + b) * 66usize;
+                    unsafe {
+                        *wbp.add(off) = 0x00;
+                        *wbp.add(off + 1) = 0x24;
+                    }
+                }
+            }
+        }
+        let dn_args = MoeDownMergeArgs {
+            k: dk as u32,
+            n: dn as u32,
+            top_k: top_k as u32,
+            dtype: 16,
+            has_shexp: 1,
+            _pad: 0,
+            expert_bytes: d_exp_bytes as u64,
+        };
+        let mid: Vec<f32> = (0..nt * top_k * dk)
+            .map(|_| ((next_u32() & 0xFFFF) as f32 / 65535.0) - 0.5)
+            .collect();
+        let shexp: Vec<f32> = (0..nt * dn)
+            .map(|_| ((next_u32() & 0xFFFF) as f32 / 65535.0) - 0.5)
+            .collect();
+        let mut eids = vec![0u32; nt * 16];
+        let mut ews = vec![0.0f32; nt * 16];
+        for t in 0..nt {
+            for s in 0..top_k {
+                eids[t * 16 + s] = (next_u32() as usize % n_expert) as u32;
+                ews[t * 16 + s] = ((next_u32() & 0xFFFF) as f32 / 65535.0) + 0.05;
+            }
+        }
+        let b_mid = dev.new_buffer_with_data(mid.as_ptr().cast(), (mid.len() * 4) as u64, opts);
+        let b_sh = dev.new_buffer_with_data(shexp.as_ptr().cast(), (shexp.len() * 4) as u64, opts);
+        let b_ids = dev.new_buffer_with_data(eids.as_ptr().cast(), (eids.len() * 4) as u64, opts);
+        let b_ew = dev.new_buffer_with_data(ews.as_ptr().cast(), (ews.len() * 4) as u64, opts);
+        let b_dref = dev.new_buffer((nt * dn * 4) as u64, opts);
+        let b_dgot = dev.new_buffer((nt * dn * 4) as u64, opts);
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&moe.dn_iq2_xxs_r32);
+        enc.set_bytes(
+            0,
+            mem::size_of::<MoeDownMergeArgs>() as u64,
+            (&dn_args as *const MoeDownMergeArgs).cast(),
+        );
+        enc.set_buffer(1, Some(&b_wd), 0);
+        enc.set_buffer(2, Some(&b_mid), 0);
+        enc.set_buffer(3, Some(&b_ids), 0);
+        enc.set_buffer(4, Some(&b_ew), 0);
+        enc.set_buffer(5, Some(&b_sh), 0);
+        enc.set_buffer(6, Some(&b_dref), 0);
+        enc.dispatch_thread_groups(MTLSize::new(48, nt as u64, 1), MTLSize::new(128, 1, 1));
+        moe.encode_down_merge_r32_batch(
+            enc,
+            &dn_args,
+            (&b_wd, 0),
+            (&b_mid, 0),
+            (&b_ids, 0),
+            (&b_ew, 0),
+            (&b_sh, 0),
+            (&b_dgot, 0),
+            nt as u32,
+            32,
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let sr = unsafe { std::slice::from_raw_parts(b_dref.contents().cast::<f32>(), nt * dn) };
+        let sg = unsafe { std::slice::from_raw_parts(b_dgot.contents().cast::<f32>(), nt * dn) };
+        let max_abs = sr
+            .iter()
+            .zip(sg.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(max_abs, 0.0, "dn_iq2_xxs_r64 max_abs={max_abs:.3e}");
+    }
 }
 
 /// Stage 2C-5B: Optimal exact 2-bank `half4` P81 LUT (`p81h`, `0.000e0` bit-exact)
@@ -5206,7 +5318,8 @@ pub fn iq1_b01_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
     }
 }
 
-/// Stage 2C-4T: 38-core M2 Max wave-aligned `moe_dn` threadgroup count (`0.000e0` bit-exact).
+/// Stage 2C-4T/5E: 38-core M2 Max wave-aligned `moe_dn` threadgroup count (`0.000e0` bit-exact).
+/// At `B>=17`, `ng=32` pairs with `dn_iq2_xxs_r64` for exact 1-pass `2048`-row coverage (zero loop-back barrier).
 #[must_use]
 pub fn moe_dn_ng(n_tok: usize) -> u64 {
     match n_tok {
@@ -5214,8 +5327,8 @@ pub fn moe_dn_ng(n_tok: usize) -> u64 {
         2 => 76,
         3 => 48,
         4 => 96,
-        5..=8 => 48,
-        _ => 48,
+        5..=16 => 48,
+        _ => 32,
     }
 }
 
