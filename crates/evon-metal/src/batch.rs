@@ -297,12 +297,14 @@ mod macos {
         pub mm_q4_k_mma16_b32: ComputePipelineState,
         pub mm_q4_k_mma16_k64_b32: ComputePipelineState,
         pub mm_q4_k_mma32_2x2_db_b32: ComputePipelineState,
+        pub mm_q4_k_mma32_2x2_db16k_b32: ComputePipelineState,
         pub mm_q4_k_mma64_nt_b32: ComputePipelineState,
         pub mm_q5_k_mma32_2x2_b32: ComputePipelineState,
         pub mm_q5_k_mma32_2x2_k64_b32: ComputePipelineState,
         pub mm_q5_k_mma16_b32: ComputePipelineState,
         pub mm_q5_k_mma16_k64_b32: ComputePipelineState,
         pub mm_q5_k_mma32_2x2_db_b32: ComputePipelineState,
+        pub mm_q5_k_mma32_2x2_db16k_b32: ComputePipelineState,
         pub hc_up_mix_q4_k_mma32_2x2_b32: ComputePipelineState,
         pub hc_up_mix_q4_k_mma32_2x2_db_b32: ComputePipelineState,
         pub hc_up_mix_q4_k_mma32_b8: ComputePipelineState,
@@ -440,12 +442,14 @@ mod macos {
                 mm_q4_k_mma16_b32: p("kernel_evon_mm_q4_k_mma16_b32")?,
                 mm_q4_k_mma16_k64_b32: p("kernel_evon_mm_q4_k_mma16_k64_b32")?,
                 mm_q4_k_mma32_2x2_db_b32: p("kernel_evon_mm_q4_k_mma32_2x2_db_b32")?,
+                mm_q4_k_mma32_2x2_db16k_b32: p("kernel_evon_mm_q4_k_mma32_2x2_db16k_b32")?,
                 mm_q4_k_mma64_nt_b32: p("kernel_evon_mm_q4_k_mma64_nt_b32")?,
                 mm_q5_k_mma32_2x2_b32: p("kernel_evon_mm_q5_k_mma32_2x2_b32")?,
                 mm_q5_k_mma32_2x2_k64_b32: p("kernel_evon_mm_q5_k_mma32_2x2_k64_b32")?,
                 mm_q5_k_mma16_b32: p("kernel_evon_mm_q5_k_mma16_b32")?,
                 mm_q5_k_mma16_k64_b32: p("kernel_evon_mm_q5_k_mma16_k64_b32")?,
                 mm_q5_k_mma32_2x2_db_b32: p("kernel_evon_mm_q5_k_mma32_2x2_db_b32")?,
+                mm_q5_k_mma32_2x2_db16k_b32: p("kernel_evon_mm_q5_k_mma32_2x2_db16k_b32")?,
                 hc_up_mix_q4_k_mma32_2x2_b32: p("kernel_evon_hc_up_mix_q4_k_mma32_2x2_b32")?,
                 hc_up_mix_q4_k_mma32_2x2_db_b32: p("kernel_evon_hc_up_mix_q4_k_mma32_2x2_db_b32")?,
                 hc_up_mix_q4_k_mma32_b8: p("kernel_evon_hc_up_mix_q4_k_mma32_b8")?,
@@ -2999,34 +3003,52 @@ mod macos {
                         4 => ("r32", 32u64),
                         _ => ("base", 128u64),
                     };
-                    moe.encode_gate_up_silu_routed_t64_ex_batch(
-                        enc,
-                        gu_var,
-                        &MoeGateUpRoutedArgs {
-                            k: 2048,
-                            n_ff: desc.n_ff_exp,
-                            top_k: top_k_exp,
-                            dtype: desc.moe_gate_dtype,
-                            n_expert,
-                            _pad0: 0,
-                            expert_bytes: desc.moe_gate_exp_bytes,
-                        },
-                        (weights, desc.ffn_gate_exps_off),
-                        (weights, desc.ffn_up_exps_off),
-                        (&batch.mixed, 0),
-                        (&batch.router_logits, 0),
-                        (&batch.exp_ids, 0),
-                        (&batch.exp_w, 0),
-                        (&batch.moe_mid, 0),
-                        nt,
-                        gu_ng,
-                    );
+                    let gu_rargs = MoeGateUpRoutedArgs {
+                        k: 2048,
+                        n_ff: desc.n_ff_exp,
+                        top_k: top_k_exp,
+                        dtype: desc.moe_gate_dtype,
+                        n_expert,
+                        _pad0: 0,
+                        expert_bytes: desc.moe_gate_exp_bytes,
+                    };
+                    if n_tok == 1 && (desc.moe_gate_dtype == 19 || desc.moe_gate_dtype == 29) {
+                        moe.encode_gate_up_silu_routed_t64_const_batch(
+                            enc,
+                            "t256",
+                            &gu_rargs,
+                            (weights, desc.ffn_gate_exps_off),
+                            (weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.router_logits, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.exp_w, 0),
+                            (&batch.moe_mid, 0),
+                            nt,
+                            64,
+                        );
+                    } else {
+                        moe.encode_gate_up_silu_routed_t64_ex_batch(
+                            enc,
+                            gu_var,
+                            &gu_rargs,
+                            (weights, desc.ffn_gate_exps_off),
+                            (weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.router_logits, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.exp_w, 0),
+                            (&batch.moe_mid, 0),
+                            nt,
+                            gu_ng,
+                        );
+                    }
                     bm(
                         enc,
                         &[&batch.moe_mid, &batch.exp_ids, &batch.exp_w, &batch.blk_out],
                     );
                 } else {
-                    // Stage 2C-4P: exact-FP32 zero-k-loop hoisted-y4 t64_r32 direct (64x128).
+                    // Stage 2C-4P/4Q: zero-LUT-init const t64 (512B SRAM) for IQ1_S/IQ1_M, t64_r32 for IQ2_XXS.
                     bt.encode_moe_route_top8_batch(
                         enc,
                         &EvbRouteTop8Args {
@@ -3050,24 +3072,40 @@ mod macos {
                         (&batch.blk_out, 0),
                     );
 
-                    moe.encode_gate_up_silu_t64_ex_batch(
-                        enc,
-                        "r32",
-                        &MoeGateUpArgs {
-                            k: 2048,
-                            n_ff: desc.n_ff_exp,
-                            top_k: top_k_exp,
-                            dtype: desc.moe_gate_dtype,
-                            expert_bytes: desc.moe_gate_exp_bytes,
-                        },
-                        (weights, desc.ffn_gate_exps_off),
-                        (weights, desc.ffn_up_exps_off),
-                        (&batch.mixed, 0),
-                        (&batch.exp_ids, 0),
-                        (&batch.moe_mid, 0),
-                        nt,
-                        64,
-                    );
+                    let gu_args = MoeGateUpArgs {
+                        k: 2048,
+                        n_ff: desc.n_ff_exp,
+                        top_k: top_k_exp,
+                        dtype: desc.moe_gate_dtype,
+                        expert_bytes: desc.moe_gate_exp_bytes,
+                    };
+                    if desc.moe_gate_dtype == 19 || desc.moe_gate_dtype == 29 {
+                        moe.encode_gate_up_silu_t64_const_batch(
+                            enc,
+                            "t64",
+                            &gu_args,
+                            (weights, desc.ffn_gate_exps_off),
+                            (weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.moe_mid, 0),
+                            nt,
+                            128,
+                        );
+                    } else {
+                        moe.encode_gate_up_silu_t64_ex_batch(
+                            enc,
+                            "r32",
+                            &gu_args,
+                            (weights, desc.ffn_gate_exps_off),
+                            (weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.moe_mid, 0),
+                            nt,
+                            64,
+                        );
+                    }
                     bm(enc, &[&batch.moe_mid, &batch.exp_w, &batch.blk_out]);
                 }
 
@@ -5055,28 +5093,46 @@ mod macos {
                     4 => ("r32", 32u64),
                     _ => ("base", 128u64),
                 };
-                moe.encode_gate_up_silu_routed_t64_ex_batch(
-                    enc,
-                    gu_var,
-                    &MoeGateUpRoutedArgs {
-                        k: 2048,
-                        n_ff: desc.n_ff_exp,
-                        top_k: top_k_exp,
-                        dtype: desc.moe_gate_dtype,
-                        n_expert,
-                        _pad0: 0,
-                        expert_bytes: desc.moe_gate_exp_bytes,
-                    },
-                    (weights, desc.ffn_gate_exps_off),
-                    (weights, desc.ffn_up_exps_off),
-                    (&batch.mixed, 0),
-                    (&batch.router_logits, 0),
-                    (&batch.exp_ids, 0),
-                    (&batch.exp_w, 0),
-                    (&batch.moe_mid, 0),
-                    nt,
-                    gu_ng,
-                );
+                let gu_rargs = MoeGateUpRoutedArgs {
+                    k: 2048,
+                    n_ff: desc.n_ff_exp,
+                    top_k: top_k_exp,
+                    dtype: desc.moe_gate_dtype,
+                    n_expert,
+                    _pad0: 0,
+                    expert_bytes: desc.moe_gate_exp_bytes,
+                };
+                if n_tok == 1 && (desc.moe_gate_dtype == 19 || desc.moe_gate_dtype == 29) {
+                    moe.encode_gate_up_silu_routed_t64_const_batch(
+                        enc,
+                        "t256",
+                        &gu_rargs,
+                        (weights, desc.ffn_gate_exps_off),
+                        (weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, 0),
+                        (&batch.router_logits, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.moe_mid, 0),
+                        nt,
+                        64,
+                    );
+                } else {
+                    moe.encode_gate_up_silu_routed_t64_ex_batch(
+                        enc,
+                        gu_var,
+                        &gu_rargs,
+                        (weights, desc.ffn_gate_exps_off),
+                        (weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, 0),
+                        (&batch.router_logits, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        (&batch.moe_mid, 0),
+                        nt,
+                        gu_ng,
+                    );
+                }
                 bm(
                     enc,
                     &[&batch.moe_mid, &batch.exp_ids, &batch.exp_w, &batch.blk_out],
@@ -5105,24 +5161,40 @@ mod macos {
                     (&batch.blk_out, 0),
                 );
 
-                moe.encode_gate_up_silu_t64_ex_batch(
-                    enc,
-                    "r32",
-                    &MoeGateUpArgs {
-                        k: 2048,
-                        n_ff: desc.n_ff_exp,
-                        top_k: top_k_exp,
-                        dtype: desc.moe_gate_dtype,
-                        expert_bytes: desc.moe_gate_exp_bytes,
-                    },
-                    (weights, desc.ffn_gate_exps_off),
-                    (weights, desc.ffn_up_exps_off),
-                    (&batch.mixed, 0),
-                    (&batch.exp_ids, 0),
-                    (&batch.moe_mid, 0),
-                    nt,
-                    64,
-                );
+                let gu_args = MoeGateUpArgs {
+                    k: 2048,
+                    n_ff: desc.n_ff_exp,
+                    top_k: top_k_exp,
+                    dtype: desc.moe_gate_dtype,
+                    expert_bytes: desc.moe_gate_exp_bytes,
+                };
+                if desc.moe_gate_dtype == 19 || desc.moe_gate_dtype == 29 {
+                    moe.encode_gate_up_silu_t64_const_batch(
+                        enc,
+                        "t64",
+                        &gu_args,
+                        (weights, desc.ffn_gate_exps_off),
+                        (weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.moe_mid, 0),
+                        nt,
+                        128,
+                    );
+                } else {
+                    moe.encode_gate_up_silu_t64_ex_batch(
+                        enc,
+                        "r32",
+                        &gu_args,
+                        (weights, desc.ffn_gate_exps_off),
+                        (weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.moe_mid, 0),
+                        nt,
+                        64,
+                    );
+                }
                 bm(enc, &[&batch.moe_mid, &batch.exp_w, &batch.blk_out]);
             }
 
@@ -8740,6 +8812,95 @@ mod tests {
                         "gdn_v3 snaps n_tok={n_tok} err={e_cs:.3e}/{e_ss:.3e}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn stage2c4q_mm_q4k_q5k_mma32_db16k_matches_base() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        let opts = MTLResourceOptions::StorageModeShared;
+        let n_tok = 32u32;
+        let k = 2048u32;
+        let n = 128u32;
+        let nb = (k / 256) as usize;
+        let x: Vec<f32> = (0..(n_tok * k) as usize)
+            .map(|i| (i as f32 * 0.013).sin() * 0.25)
+            .collect();
+        let b_x = dev.new_buffer_with_data(x.as_ptr().cast(), (x.len() * 4) as u64, opts);
+        let args = EvbMmArgs {
+            n_tok,
+            k,
+            n,
+            _pad: 0,
+        };
+        for (is_q5, blk_bytes, p_ref, p_db) in [
+            (
+                false,
+                144usize,
+                &bt.mm_q4_k_mma32_2x2_b32,
+                &bt.mm_q4_k_mma32_2x2_db16k_b32,
+            ),
+            (
+                true,
+                176usize,
+                &bt.mm_q5_k_mma32_2x2_b32,
+                &bt.mm_q5_k_mma32_2x2_db16k_b32,
+            ),
+        ] {
+            let mut w = vec![0u8; n as usize * nb * blk_bytes];
+            let dm_d = 0x2400u16.to_le_bytes();
+            let dm_m = 0x2000u16.to_le_bytes();
+            for r in 0..n as usize {
+                for ib in 0..nb {
+                    let o = (r * nb + ib) * blk_bytes;
+                    w[o] = dm_d[0];
+                    w[o + 1] = dm_d[1];
+                    w[o + 2] = dm_m[0];
+                    w[o + 3] = dm_m[1];
+                    for j in 4..blk_bytes {
+                        w[o + j] = ((r * 11 + ib * 7 + j * 13) & 0x3F) as u8;
+                    }
+                }
+            }
+            let b_w = dev.new_buffer_with_data(w.as_ptr().cast(), w.len() as u64, opts);
+            let run = |pso: &metal::ComputePipelineState| {
+                let b_y = dev.new_buffer((n_tok * n * 4) as u64, opts);
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                enc.set_compute_pipeline_state(pso);
+                enc.set_bytes(
+                    0,
+                    mem::size_of::<EvbMmArgs>() as u64,
+                    (&args as *const EvbMmArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&b_w), 0);
+                enc.set_buffer(2, Some(&b_x), 0);
+                enc.set_buffer(3, Some(&b_y), 0);
+                enc.dispatch_thread_groups(
+                    MTLSize::new(u64::from(n.div_ceil(32)), 1, 1),
+                    MTLSize::new(128, 1, 1),
+                );
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                b_y
+            };
+            let br = run(p_ref);
+            let bd = run(p_db);
+            unsafe {
+                let sr =
+                    std::slice::from_raw_parts(br.contents().cast::<f32>(), (n_tok * n) as usize);
+                let sd =
+                    std::slice::from_raw_parts(bd.contents().cast::<f32>(), (n_tok * n) as usize);
+                let err = sr
+                    .iter()
+                    .zip(sd.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(err < 1e-5, "mm_db16k is_q5={is_q5} max_abs={err:.3e}");
             }
         }
     }

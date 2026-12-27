@@ -6239,3 +6239,491 @@ template [[host_name("kernel_evon_moe_gu_iq1_s_routed_t64_sel")]] kernel void ke
 template [[host_name("kernel_evon_moe_gu_iq1_m_routed_t64_sel")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_ex_t<29u, 56u, 16u, true, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint, uint);
 template [[host_name("kernel_evon_moe_gu_iq1_s_routed_t64_t256")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_ex_t<19u, 50u, 16u, false, 4u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint, uint);
 template [[host_name("kernel_evon_moe_gu_iq1_m_routed_t64_t256")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_ex_t<29u, 56u, 16u, false, 4u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint, uint);
+
+// ===========================================================================
+// Stage 2C-4Q: Zero-LUT-Init Constant/Precomputed-Table MoE (GU + DN)
+// Eliminates 6-10 KiB threadgroup SRAM, LUT init loops & initial barriers
+// across ALL ~122K TGs per B=32 forward pass. 100% bit-exact to t64/r32!
+// ===========================================================================
+
+// Uses existing eviq_iq1_s_sub32_const & eviq_iq1_m_sub32_const helpers above.
+
+inline float eviq_iq1_s_sub32_h4dev(
+        device const uchar *blk, uint ib32, thread const float4 *y4, float sumy,
+        device const half4 *iq1_h4) {
+    const float d0 = float(*(device const half *)blk);
+    device const ushort *qs16 = (device const ushort *)(blk + 2u + ib32 * 4u);
+    const ushort q01 = qs16[0];
+    const ushort q23 = qs16[1];
+    const ushort qh0 = *(device const ushort *)(blk + 34u + ib32 * 2u);
+    const uint i1 = ((q01 & 0xFFu) | ((qh0 << 8u) & 0x700u)) << 1u;
+    const uint i2 = ((q01 >> 8u)   | ((qh0 << 5u) & 0x700u)) << 1u;
+    const uint i3 = ((q23 & 0xFFu) | ((qh0 << 2u) & 0x700u)) << 1u;
+    const uint i4 = ((q23 >> 8u)   | ((qh0 >> 1u) & 0x700u)) << 1u;
+    const float sum = (dot(y4[0], float4(iq1_h4[i1])) + dot(y4[1], float4(iq1_h4[i1 + 1u])))
+                    + (dot(y4[2], float4(iq1_h4[i2])) + dot(y4[3], float4(iq1_h4[i2 + 1u])))
+                    + (dot(y4[4], float4(iq1_h4[i3])) + dot(y4[5], float4(iq1_h4[i3 + 1u])))
+                    + (dot(y4[6], float4(iq1_h4[i4])) + dot(y4[7], float4(iq1_h4[i4 + 1u])));
+    const float delta_adj = (qh0 & 0x8000u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA);
+    return d0 * fma(sumy, delta_adj, sum) * float(2u * ((qh0 >> 12u) & 7u) + 1u);
+}
+
+inline float eviq_iq1_m_sub32_h4dev(
+        device const uchar *blk, uint ib32, thread const float4 *y4, float4 sumy,
+        device const half4 *iq1_h4) {
+    device const ushort *qs16 = (device const ushort *)(blk + ib32 * 4u);
+    device const ushort *qh16 = (device const ushort *)(blk + 32u + ib32 * 2u);
+    device const ushort *sc   = (device const ushort *)(blk + 48u);
+    const ushort sc0 = sc[0], sc1 = sc[1], sc2 = sc[2], sc3 = sc[3];
+    const ushort scale_u16 = (sc0 >> 12u) | ((sc1 >> 8u) & 0x00F0u) | ((sc2 >> 4u) & 0x0F00u) | (sc3 & 0xF000u);
+    const float d0 = float(as_type<half>(scale_u16));
+    const ushort scw = (ib32 < 2u) ? sc0 : ((ib32 < 4u) ? sc1 : ((ib32 < 6u) ? sc2 : sc3));
+    const ushort q01  = qs16[0];
+    const ushort q23  = qs16[1];
+    const ushort qh01 = qh16[0];
+    const uint qh0 = uint(qh01 & 0xFFu);
+    const uint qh1 = uint(qh01 >> 8u);
+    const uint i1 = ((q01 & 0xFFu) | ((qh0 << 8u) & 0x700u)) << 1u;
+    const uint i2 = ((q01 >> 8u)   | ((qh0 << 4u) & 0x700u)) << 1u;
+    const uint i3 = ((q23 & 0xFFu) | ((qh1 << 8u) & 0x700u)) << 1u;
+    const uint i4 = ((q23 >> 8u)   | ((qh1 << 4u) & 0x700u)) << 1u;
+    const float sum0 = (dot(y4[0], float4(iq1_h4[i1])) + dot(y4[1], float4(iq1_h4[i1 + 1u])))
+                     + (dot(y4[2], float4(iq1_h4[i2])) + dot(y4[3], float4(iq1_h4[i2 + 1u])));
+    const float sum1 = (dot(y4[4], float4(iq1_h4[i3])) + dot(y4[5], float4(iq1_h4[i3 + 1u])))
+                     + (dot(y4[6], float4(iq1_h4[i4])) + dot(y4[7], float4(iq1_h4[i4 + 1u])));
+    const float delta1 = fma(sumy.x, (qh0 & 0x08u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA),
+                             sumy.y * ((qh0 & 0x80u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA)));
+    const float delta2 = fma(sumy.z, (qh1 & 0x08u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA),
+                             sumy.w * ((qh1 & 0x80u) ? (-1.0f - EVON_IQ1S_DELTA) : (-1.0f + EVON_IQ1S_DELTA)));
+    const uint sh = 6u * (ib32 & 1u);
+    return d0 * fma(sum0 + delta1, float(2u * ((scw >> sh) & 7u) + 1u),
+                    (sum1 + delta2) * float(2u * ((scw >> (sh + 3u)) & 7u) + 1u));
+}
+
+inline float eviq_iq2_xxs_sub32_dev(
+        device const uchar *blk, uint ib32, thread const float4 *y4,
+        device const ushort4 *grid_h, device const ushort4 *sgn_h) {
+    const float d = float(*(device const half *)blk);
+    device const ushort *q2 = (device const ushort *)(blk + 2u + ib32 * 8u);
+    const uint aux0  = uint(q2[0]) | (uint(q2[1]) << 16u);
+    const uint aux32 = uint(q2[2]) | (uint(q2[3]) << 16u);
+    const float db = d * (0.5f + float(aux32 >> 28u)) * 0.25f;
+    float sum = 0.0f;
+    #pragma unroll
+    for (uint l = 0u; l < 4u; ++l) {
+        const uint gi = ((aux0 >> (8u * l)) & 0xFFu) << 1u;
+        const uint si = ((aux32 >> (7u * l)) & 127u) << 1u;
+        const half4 w0 = as_type<half4>(grid_h[gi] ^ sgn_h[si]);
+        const half4 w1 = as_type<half4>(grid_h[gi + 1u] ^ sgn_h[si + 1u]);
+        sum = fma(dot(y4[2u * l + 0u], float4(w0)), 1.0f, sum);
+        sum = fma(dot(y4[2u * l + 1u], float4(w1)), 1.0f, sum);
+    }
+    return db * sum;
+}
+
+inline float eviq_iq2_xs_sub32_dev(
+        device const uchar *blk, uint ib32, thread const float4 *y4,
+        device const ushort4 *grid_h, device const ushort4 *sgn_h) {
+    const float d = float(*(device const half *)blk);
+    device const ushort *q2 = (device const ushort *)(blk + 2u + ib32 * 8u);
+    const uchar sc = blk[66u + ib32];
+    const float d1 = d * (0.5f + float(sc & 0x0Fu)) * 0.25f;
+    const float d2 = d * (0.5f + float(sc >> 4u))   * 0.25f;
+    float sum1 = 0.0f;
+    float sum2 = 0.0f;
+    #pragma unroll
+    for (uint l = 0u; l < 4u; ++l) {
+        const uint qv = uint(q2[l]);
+        const uint gi = (qv & 511u) << 1u;
+        const uint si = (qv >> 9u) << 1u;
+        const half4 w0 = as_type<half4>(grid_h[gi] ^ sgn_h[si]);
+        const half4 w1 = as_type<half4>(grid_h[gi + 1u] ^ sgn_h[si + 1u]);
+        const float p = dot(y4[2u * l + 0u], float4(w0))
+                      + dot(y4[2u * l + 1u], float4(w1));
+        if (l < 2u) sum1 += p;
+        else        sum2 += p;
+    }
+    return fma(d1, sum1, d2 * sum2);
+}
+
+template <uint DTYPE, uint BLOCK_BYTES, uint ROWS_CHUNK, uint N_G64, bool USE_H4>
+inline void eviq_gu_iq1_t64_const_body(
+        uint k, uint n_ff, uint top_k, uint64_t expert_bytes,
+        device const uchar *w_gate, device const uchar *w_up,
+        device const float *x_b,
+        device const uint *ids_b, threadgroup const uint *tg_ids, bool use_tg_ids,
+        device float *mid_b,
+        device const half4 *iq1_h4,
+        threadgroup float *tg_part,
+        uint2 tg_id, uint2 n_tgs, uint tid, uint sg, uint lane) {
+    if (k != 2048u) return;
+    const uint g64 = sg >> 1u;
+    const uint half_sg = sg & 1u;
+    const uint t64 = (half_sg << 5u) | lane;
+    const uint s = t64 & 7u;
+    const ulong boff = ulong(t64 >> 3u) * ulong(BLOCK_BYTES);
+    const ulong rb = 8ul * ulong(BLOCK_BYTES);
+
+    device const float4 *x4 = (device const float4 *)(x_b + (t64 << 5u));
+    float4 y4[8];
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) y4[j] = x4[j];
+
+    float sumy_s = 0.0f;
+    float4 sumy_m = float4(0.0f);
+    if (DTYPE == EVON_DTYPE_IQ1_S) {
+        const float4 sy = ((y4[0] + y4[1]) + (y4[2] + y4[3])) + ((y4[4] + y4[5]) + (y4[6] + y4[7]));
+        sumy_s = (sy.x + sy.y) + (sy.z + sy.w);
+    } else {
+        const float4 s0 = y4[0] + y4[1], s1 = y4[2] + y4[3], s2 = y4[4] + y4[5], s3 = y4[6] + y4[7];
+        sumy_m = float4((s0.x + s0.y) + (s0.z + s0.w), (s1.x + s1.y) + (s1.z + s1.w),
+                        (s2.x + s2.y) + (s2.z + s2.w), (s3.x + s3.y) + (s3.z + s3.w));
+    }
+
+    const uint chunks_per_exp = (n_ff + ROWS_CHUNK - 1u) / ROWS_CHUNK;
+    const uint total_chunks = top_k * chunks_per_exp;
+    const uint step = n_tgs.x * N_G64;
+    const uint n_write = N_G64 * ROWS_CHUNK;
+
+    for (uint base_c = tg_id.x * N_G64; base_c < total_chunks; base_c += step) {
+        const uint cidx = base_c + g64;
+        if (cidx < total_chunks) {
+            const uint slot = cidx / chunks_per_exp;
+            const uint row0 = (cidx - slot * chunks_per_exp) * ROWS_CHUNK;
+            const uint eid = use_tg_ids ? tg_ids[slot] : ids_b[slot];
+            const ulong base_off = ulong(eid) * expert_bytes;
+            device const uchar *wg = w_gate + base_off;
+            device const uchar *wu = w_up + base_off;
+            #pragma unroll
+            for (uint r = 0u; r < ROWS_CHUNK; ++r) {
+                const uint row = row0 + r;
+                if (row < n_ff) {
+                    const ulong roff = ulong(row) * rb + boff;
+                    float gv, uv;
+                    if (DTYPE == EVON_DTYPE_IQ1_S) {
+                        gv = simd_sum(USE_H4 ? eviq_iq1_s_sub32_h4dev(wg + roff, s, y4, sumy_s, iq1_h4)
+                                             : eviq_iq1_s_sub32_const(wg + roff, s, y4, sumy_s));
+                        uv = simd_sum(USE_H4 ? eviq_iq1_s_sub32_h4dev(wu + roff, s, y4, sumy_s, iq1_h4)
+                                             : eviq_iq1_s_sub32_const(wu + roff, s, y4, sumy_s));
+                    } else {
+                        gv = simd_sum(USE_H4 ? eviq_iq1_m_sub32_h4dev(wg + roff, s, y4, sumy_m, iq1_h4)
+                                             : eviq_iq1_m_sub32_const(wg + roff, s, y4, sumy_m));
+                        uv = simd_sum(USE_H4 ? eviq_iq1_m_sub32_h4dev(wu + roff, s, y4, sumy_m, iq1_h4)
+                                             : eviq_iq1_m_sub32_const(wu + roff, s, y4, sumy_m));
+                    }
+                    if (lane == 0u) {
+                        const uint pbase = (g64 * ROWS_CHUNK + r) * 4u;
+                        tg_part[pbase + half_sg] = gv;
+                        tg_part[pbase + 2u + half_sg] = uv;
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < n_write) {
+            const uint gg = tid / ROWS_CHUNK;
+            const uint rr = tid - gg * ROWS_CHUNK;
+            const uint cc = base_c + gg;
+            if (cc < total_chunks) {
+                const uint slot_w = cc / chunks_per_exp;
+                const uint row_w = (cc - slot_w * chunks_per_exp) * ROWS_CHUNK + rr;
+                if (row_w < n_ff) {
+                    const uint pbase = tid * 4u;
+                    const float g = tg_part[pbase + 0u] + tg_part[pbase + 1u];
+                    const float u = tg_part[pbase + 2u] + tg_part[pbase + 3u];
+                    mid_b[slot_w * n_ff + row_w] = eviq_silu(g) * u;
+                }
+            }
+        }
+        if (base_c + step < total_chunks) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+template <uint ROWS_CHUNK, uint N_G64>
+inline void eviq_gu_iq2_xxs_t64_dev_body(
+        uint k, uint n_ff, uint top_k, uint64_t expert_bytes,
+        device const uchar *w_gate, device const uchar *w_up,
+        device const float *x_b,
+        device const uint *ids_b, threadgroup const uint *tg_ids, bool use_tg_ids,
+        device float *mid_b,
+        device const ushort4 *grid_h, device const ushort4 *sgn_h,
+        threadgroup float *tg_part,
+        uint2 tg_id, uint2 n_tgs, uint tid, uint sg, uint lane) {
+    if (k != 2048u) return;
+    const uint g64 = sg >> 1u;
+    const uint half_sg = sg & 1u;
+    const uint t64 = (half_sg << 5u) | lane;
+    const uint s = t64 & 7u;
+    const ulong boff = ulong(t64 >> 3u) * 66ul;
+    const ulong rb = 8ul * 66ul;
+
+    device const float4 *x4 = (device const float4 *)(x_b + (t64 << 5u));
+    float4 y4[8];
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) y4[j] = x4[j];
+
+    const uint chunks_per_exp = (n_ff + ROWS_CHUNK - 1u) / ROWS_CHUNK;
+    const uint total_chunks = top_k * chunks_per_exp;
+    const uint step = n_tgs.x * N_G64;
+    const uint n_write = N_G64 * ROWS_CHUNK;
+
+    for (uint base_c = tg_id.x * N_G64; base_c < total_chunks; base_c += step) {
+        const uint cidx = base_c + g64;
+        if (cidx < total_chunks) {
+            const uint slot = cidx / chunks_per_exp;
+            const uint row0 = (cidx - slot * chunks_per_exp) * ROWS_CHUNK;
+            const uint eid = use_tg_ids ? tg_ids[slot] : ids_b[slot];
+            const ulong base_off = ulong(eid) * expert_bytes;
+            device const uchar *wg = w_gate + base_off;
+            device const uchar *wu = w_up + base_off;
+            #pragma unroll
+            for (uint r = 0u; r < ROWS_CHUNK; ++r) {
+                const uint row = row0 + r;
+                if (row < n_ff) {
+                    const ulong roff = ulong(row) * rb + boff;
+                    const float gv = simd_sum(eviq_iq2_xxs_sub32_dev(wg + roff, s, y4, grid_h, sgn_h));
+                    const float uv = simd_sum(eviq_iq2_xxs_sub32_dev(wu + roff, s, y4, grid_h, sgn_h));
+                    if (lane == 0u) {
+                        const uint pbase = (g64 * ROWS_CHUNK + r) * 4u;
+                        tg_part[pbase + half_sg] = gv;
+                        tg_part[pbase + 2u + half_sg] = uv;
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < n_write) {
+            const uint gg = tid / ROWS_CHUNK;
+            const uint rr = tid - gg * ROWS_CHUNK;
+            const uint cc = base_c + gg;
+            if (cc < total_chunks) {
+                const uint slot_w = cc / chunks_per_exp;
+                const uint row_w = (cc - slot_w * chunks_per_exp) * ROWS_CHUNK + rr;
+                if (row_w < n_ff) {
+                    const uint pbase = tid * 4u;
+                    const float g = tg_part[pbase + 0u] + tg_part[pbase + 1u];
+                    const float u = tg_part[pbase + 2u] + tg_part[pbase + 3u];
+                    mid_b[slot_w * n_ff + row_w] = eviq_silu(g) * u;
+                }
+            }
+        }
+        if (base_c + step < total_chunks) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// --- Direct & Routed IQ1 zero-LUT-init (const / h4) ---
+template <uint DTYPE, uint BLOCK_BYTES, uint ROWS_CHUNK, uint N_G64, bool USE_H4>
+kernel void kernel_evon_moe_gu_iq1_t64_const_t(
+        constant EvonMoeGateUpArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
+        device float *moe_mid_out [[buffer(5)]], device const half4 *iq1_h4 [[buffer(6)]],
+        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tg_part[N_G64 * ROWS_CHUNK * 4u];
+    const uint b = tg_id.y;
+    eviq_gu_iq1_t64_const_body<DTYPE, BLOCK_BYTES, ROWS_CHUNK, N_G64, USE_H4>(
+        args.k, args.n_ff, args.top_k, args.expert_bytes,
+        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
+        exp_ids + ulong(b) * 16ul, nullptr, false,
+        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
+        iq1_h4, tg_part, tg_id, n_tgs, tid, sg, lane);
+}
+template [[host_name("kernel_evon_moe_gu_iq1_s_t64_const_r16")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<19u, 50u, 16u, 2u, false>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_s_t64_const_r32")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<19u, 50u, 32u, 2u, false>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_s_t64_const_t256")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<19u, 50u, 16u, 4u, false>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_s_t64_const_t64")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<19u, 50u, 32u, 1u, false>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_s_t64_h4_r32")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<19u, 50u, 32u, 2u, true>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_s_t64_h4_t256")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<19u, 50u, 16u, 4u, true>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_t64_const_r16")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<29u, 56u, 16u, 2u, false>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_t64_const_r32")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<29u, 56u, 32u, 2u, false>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_t64_const_t256")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<29u, 56u, 16u, 4u, false>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_t64_const_t64")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<29u, 56u, 32u, 1u, false>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_t64_h4_r32")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<29u, 56u, 32u, 2u, true>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_t64_h4_t256")]] kernel void kernel_evon_moe_gu_iq1_t64_const_t<29u, 56u, 16u, 4u, true>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+
+template <uint DTYPE, uint BLOCK_BYTES, uint ROWS_CHUNK, uint N_G64, bool USE_H4>
+kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t(
+        constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const float *router_logits [[buffer(4)]],
+        device uint *exp_ids_out [[buffer(5)]], device float *exp_w_out [[buffer(6)]],
+        device float *moe_mid_out [[buffer(7)]], device const half4 *iq1_h4 [[buffer(8)]],
+        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint b = tg_id.y;
+    threadgroup uint tg_ids[16];
+    threadgroup float tg_w[16];
+    threadgroup float tg_part[N_G64 * ROWS_CHUNK * 4u];
+    if (sg == 0u) {
+        eviq_route_top8_sg0(
+            router_logits + ulong(b) * ulong(args.n_expert),
+            args.n_expert, args.top_k, tg_ids, tg_w, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg_id.x == 0u && sg == 0u && lane < args.top_k) {
+        exp_ids_out[ulong(b) * 16ul + lane] = tg_ids[lane];
+        exp_w_out[ulong(b) * 16ul + lane] = tg_w[lane];
+    }
+    eviq_gu_iq1_t64_const_body<DTYPE, BLOCK_BYTES, ROWS_CHUNK, N_G64, USE_H4>(
+        args.k, args.n_ff, args.top_k, args.expert_bytes,
+        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
+        nullptr, tg_ids, true,
+        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
+        iq1_h4, tg_part, tg_id, n_tgs, tid, sg, lane);
+}
+template [[host_name("kernel_evon_moe_gu_iq1_s_routed_t64_const_r16")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<19u, 50u, 16u, 2u, false>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_s_routed_t64_const_r32")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<19u, 50u, 32u, 2u, false>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_s_routed_t64_const_t256")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<19u, 50u, 16u, 4u, false>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_s_routed_t64_const_t64")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<19u, 50u, 32u, 1u, false>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_s_routed_t64_h4_r32")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<19u, 50u, 32u, 2u, true>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_s_routed_t64_h4_t256")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<19u, 50u, 16u, 4u, true>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_routed_t64_const_r16")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<29u, 56u, 16u, 2u, false>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_routed_t64_const_r32")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<29u, 56u, 32u, 2u, false>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_routed_t64_const_t256")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<29u, 56u, 16u, 4u, false>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_routed_t64_const_t64")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<29u, 56u, 32u, 1u, false>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_routed_t64_h4_r32")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<29u, 56u, 32u, 2u, true>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq1_m_routed_t64_h4_t256")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_const_t<29u, 56u, 16u, 4u, true>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const half4*, uint2, uint2, uint, uint, uint);
+
+// --- Direct & Routed IQ2_XXS zero-LUT-init ---
+template <uint ROWS_CHUNK, uint N_G64>
+kernel void kernel_evon_moe_gu_iq2_xxs_t64_dev_t(
+        constant EvonMoeGateUpArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
+        device float *moe_mid_out [[buffer(5)]],
+        device const ushort4 *grid_h [[buffer(6)]], device const ushort4 *sgn_h [[buffer(7)]],
+        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tg_part[N_G64 * ROWS_CHUNK * 4u];
+    const uint b = tg_id.y;
+    eviq_gu_iq2_xxs_t64_dev_body<ROWS_CHUNK, N_G64>(
+        args.k, args.n_ff, args.top_k, args.expert_bytes,
+        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
+        exp_ids + ulong(b) * 16ul, nullptr, false,
+        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
+        grid_h, sgn_h, tg_part, tg_id, n_tgs, tid, sg, lane);
+}
+template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_dev_r16")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_dev_t<16u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_dev_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_dev_t<32u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_dev_t256")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_dev_t<16u, 4u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_dev_t64")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_dev_t<32u, 1u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+
+template <uint ROWS_CHUNK, uint N_G64>
+kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_dev_t(
+        constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
+        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
+        device const float *mixed_in [[buffer(3)]], device const float *router_logits [[buffer(4)]],
+        device uint *exp_ids_out [[buffer(5)]], device float *exp_w_out [[buffer(6)]],
+        device float *moe_mid_out [[buffer(7)]],
+        device const ushort4 *grid_h [[buffer(8)]], device const ushort4 *sgn_h [[buffer(9)]],
+        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint b = tg_id.y;
+    threadgroup uint tg_ids[16];
+    threadgroup float tg_w[16];
+    threadgroup float tg_part[N_G64 * ROWS_CHUNK * 4u];
+    if (sg == 0u) {
+        eviq_route_top8_sg0(
+            router_logits + ulong(b) * ulong(args.n_expert),
+            args.n_expert, args.top_k, tg_ids, tg_w, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg_id.x == 0u && sg == 0u && lane < args.top_k) {
+        exp_ids_out[ulong(b) * 16ul + lane] = tg_ids[lane];
+        exp_w_out[ulong(b) * 16ul + lane] = tg_w[lane];
+    }
+    eviq_gu_iq2_xxs_t64_dev_body<ROWS_CHUNK, N_G64>(
+        args.k, args.n_ff, args.top_k, args.expert_bytes,
+        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
+        nullptr, tg_ids, true,
+        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
+        grid_h, sgn_h, tg_part, tg_id, n_tgs, tid, sg, lane);
+}
+template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_dev_r16")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_dev_t<16u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_dev_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_dev_t<32u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_dev_t256")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_dev_t<16u, 4u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_dev_t64")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_dev_t<32u, 1u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+
+// --- Zero-LUT-init MoE Down (0.5 / 1.0 / 2.0 KiB SRAM, 100% bit-exact!) ---
+template <uint DTYPE, uint BLOCK_BYTES, uint ROWS_PER_TG>
+kernel void kernel_evon_moe_dn_dev_t(
+        constant EvonMoeDownMergeArgs &args [[buffer(0)]],
+        device const uchar *w_down [[buffer(1)]], device const float *moe_mid [[buffer(2)]],
+        device const uint *exp_ids [[buffer(3)]], device const float *exp_w [[buffer(4)]],
+        device const float *shexp_in [[buffer(5)]], device float *blk_out [[buffer(6)]],
+        device const ushort4 *grid_h [[buffer(7)]], device const ushort4 *sgn_h [[buffer(8)]],
+        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tg_part[ROWS_PER_TG * 8u];
+    const uint b = tg_id.y;
+    const uint k = args.k;
+    const uint n = args.n;
+    device const float *mid_b = moe_mid + ulong(b) * ulong(args.top_k * k);
+    device const uint *ids_b = exp_ids + ulong(b) * 16ul;
+    device const float *ew_b = exp_w + ulong(b) * 16ul;
+    device const float *shexp_b = shexp_in + ulong(b) * ulong(n);
+    device float *out_b = blk_out + ulong(b) * ulong(n);
+
+    const uint half_id = lane >> 4u;
+    const uint hlane = lane & 15u;
+    const uint slot = ((sg & 3u) << 1u) + half_id;
+    const ulong row_bytes = ulong(k >> 8u) * ulong(BLOCK_BYTES);
+    const uint eid = ids_b[slot];
+    const float ew = ew_b[slot];
+    device const uchar *w_exp = w_down + ulong(eid) * args.expert_bytes;
+
+    float4 y4[8];
+    const ulong boff = ulong(hlane >> 3u) * ulong(BLOCK_BYTES);
+    const uint sub = hlane & 7u;
+    device const float4 *y4p = (device const float4 *)(mid_b + slot * k + (hlane << 5u));
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) y4[i] = y4p[i];
+
+    const uint total_rows_step = n_tgs.x * ROWS_PER_TG;
+    for (uint row_tg_base = tg_id.x * ROWS_PER_TG; row_tg_base < n; row_tg_base += total_rows_step) {
+        #pragma unroll
+        for (uint r = 0u; r < ROWS_PER_TG; ++r) {
+            const uint row = row_tg_base + r;
+            if (row < n) {
+                const float val = (DTYPE == EVON_DTYPE_IQ2_XXS)
+                    ? eviq_iq2_xxs_sub32_dev(w_exp + ulong(row) * row_bytes + boff, sub, y4, grid_h, sgn_h)
+                    : eviq_iq2_xs_sub32_dev(w_exp + ulong(row) * row_bytes + boff, sub, y4, grid_h, sgn_h);
+                const float tot = eviq_half_sum(val);
+                if (hlane == 0u) tg_part[r * 8u + slot] = tot * ew;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < ROWS_PER_TG) {
+            const uint row = row_tg_base + tid;
+            if (row < n) {
+                const uint base = tid * 8u;
+                float s = (tg_part[base + 0u] + tg_part[base + 1u])
+                        + (tg_part[base + 2u] + tg_part[base + 3u])
+                        + (tg_part[base + 4u] + tg_part[base + 5u])
+                        + (tg_part[base + 6u] + tg_part[base + 7u]);
+                if (args.has_shexp != 0u) s += shexp_b[row];
+                out_b[row] = s;
+            }
+        }
+        if (row_tg_base + total_rows_step < n) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+template [[host_name("kernel_evon_moe_dn_iq2_xxs_dev_r16")]] kernel void kernel_evon_moe_dn_dev_t<16u, 66u, 16u>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_dn_iq2_xxs_dev_r32")]] kernel void kernel_evon_moe_dn_dev_t<16u, 66u, 32u>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_dn_iq2_xxs_dev_r64")]] kernel void kernel_evon_moe_dn_dev_t<16u, 66u, 64u>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_dn_iq2_xs_dev_r16")]] kernel void kernel_evon_moe_dn_dev_t<17u, 74u, 16u>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_dn_iq2_xs_dev_r32")]] kernel void kernel_evon_moe_dn_dev_t<17u, 74u, 32u>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_dn_iq2_xs_dev_r64")]] kernel void kernel_evon_moe_dn_dev_t<17u, 74u, 64u>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, device const ushort4*, device const ushort4*, uint2, uint2, uint, uint, uint);
+
