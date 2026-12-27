@@ -1023,12 +1023,12 @@ fn main() {
                         _pad0: 0,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    if let Some((c_var, c_ng)) =
-                        evon_metal::moe::iq1_const_gu_cfg(nt as usize, desc.moe_gate_dtype)
+                    if let Some((b_var, b_ng)) =
+                        evon_metal::moe::iq1_b01_gu_cfg(nt as usize, desc.moe_gate_dtype)
                     {
-                        moe.encode_gate_up_silu_routed_t64_const_batch(
+                        moe.encode_gate_up_silu_routed_iq1_b01_batch(
                             enc,
-                            c_var,
+                            b_var,
                             &gu_rargs,
                             (&weights, desc.ffn_gate_exps_off),
                             (&weights, desc.ffn_up_exps_off),
@@ -1038,7 +1038,7 @@ fn main() {
                             (&batch.exp_w, 0),
                             (&batch.moe_mid, 0),
                             nt,
-                            c_ng,
+                            b_ng,
                         );
                     } else if let Some((a_var, a_ng)) =
                         evon_metal::moe::iq2_algsgn_gu_cfg(nt as usize, desc.moe_gate_dtype)
@@ -1081,12 +1081,12 @@ fn main() {
                         dtype: desc.moe_gate_dtype,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    if let Some((c_var, c_ng)) =
-                        evon_metal::moe::iq1_const_gu_cfg(nt as usize, desc.moe_gate_dtype)
+                    if let Some((b_var, b_ng)) =
+                        evon_metal::moe::iq1_b01_gu_cfg(nt as usize, desc.moe_gate_dtype)
                     {
-                        moe.encode_gate_up_silu_t64_const_batch(
+                        moe.encode_gate_up_silu_iq1_b01_batch(
                             enc,
-                            c_var,
+                            b_var,
                             &gu_args,
                             (&weights, desc.ffn_gate_exps_off),
                             (&weights, desc.ffn_up_exps_off),
@@ -1094,7 +1094,7 @@ fn main() {
                             (&batch.exp_ids, 0),
                             (&batch.moe_mid, 0),
                             nt,
-                            c_ng,
+                            b_ng,
                         );
                     } else if let Some((a_var, a_ng)) =
                         evon_metal::moe::iq2_algsgn_gu_cfg(nt as usize, desc.moe_gate_dtype)
@@ -1140,7 +1140,8 @@ fn main() {
                     _pad: 0,
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
-                if let Some((a_var, a_ng)) =
+                let dn_ng = evon_metal::moe::moe_dn_ng(nt as usize);
+                if let Some((a_var, _)) =
                     evon_metal::moe::iq2_algsgn_dn_cfg(nt as usize, desc.moe_down_dtype)
                 {
                     moe.encode_down_merge_algsgn_batch(
@@ -1154,7 +1155,7 @@ fn main() {
                         (&batch.blk_out, 0),
                         (&batch.blk_out, 0),
                         nt,
-                        a_ng,
+                        dn_ng,
                     );
                 } else if nt <= 4 {
                     moe.encode_down_merge_batch(
@@ -1167,11 +1168,10 @@ fn main() {
                         (&batch.blk_out, 0),
                         (&batch.blk_out, 0),
                         nt,
-                        128,
+                        dn_ng,
                         128,
                     );
                 } else {
-                    let dn_ng = if nt <= 8 { 64u64 } else { 32u64 };
                     moe.encode_down_merge_r32_batch(
                         enc,
                         &dn_args,
@@ -5939,6 +5939,256 @@ fn main() {
                     }
                 });
                 line.push_str(&format!("{nm}={ms:.3} "));
+            }
+            println!("{line}");
+        }
+        return;
+    }
+    if std::env::var("EVON_AB_4T").as_deref() == Ok("1") {
+        println!(
+            "\n=== Stage 2C-4T 4 KiB 2-bit IQ1S_GRID_B01 + shexp_dn Order + moe_dn Wave Sweeps ==="
+        );
+
+        println!("\n--- A/B 1: moe_gu IQ1_S (16L) & IQ1_M (8L) cur vs tg_b01 vs const_b01 vs tg_b01_exact ---");
+        for (dname, dt_id) in [("IQ1_S", 19u32), ("IQ1_M", 29u32)] {
+            let layers: Vec<_> = layer_descs
+                .iter()
+                .filter(|d| d.moe_gate_dtype == dt_id)
+                .collect();
+            println!("\n[{dname} ({}L)]", layers.len());
+            for nt in [1u32, 2, 3, 4, 8, 32] {
+                let (cur_var, cur_ng) =
+                    evon_metal::moe::iq1_const_gu_cfg(nt as usize, dt_id).unwrap();
+                let cur_ms = bench_cb(&ctx, 10, |enc| {
+                    for desc in &layers {
+                        moe.encode_gate_up_silu_t64_const_batch(
+                            enc,
+                            cur_var,
+                            &MoeGateUpArgs {
+                                k: 2048,
+                                n_ff: desc.n_ff_exp,
+                                top_k: top_k_exp,
+                                dtype: desc.moe_gate_dtype,
+                                expert_bytes: desc.moe_gate_exp_bytes,
+                            },
+                            (&weights, desc.ffn_gate_exps_off),
+                            (&weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.exp_ids, 0),
+                            (&batch.moe_mid, 0),
+                            nt,
+                            cur_ng,
+                        );
+                        enc.memory_barrier_with_resources(&[&batch.moe_mid]);
+                    }
+                });
+                let mut best = (cur_ms, format!("cur_{cur_var}_{cur_ng}"));
+                println!("  B={nt:2} cur({cur_var}_{cur_ng})={cur_ms:.3} ms:");
+                for mn in ["tg_b01", "const_b01", "tg_b01_exact"] {
+                    let mut line = format!("    {mn:13}:");
+                    for vn in ["t256", "r16", "r32", "t64"] {
+                        for ng in [32u64, 64, 128] {
+                            let v = format!("{mn}_{vn}");
+                            let ms = bench_cb(&ctx, 10, |enc| {
+                                for desc in &layers {
+                                    moe.encode_gate_up_silu_iq1_b01_batch(
+                                        enc,
+                                        &v,
+                                        &MoeGateUpArgs {
+                                            k: 2048,
+                                            n_ff: desc.n_ff_exp,
+                                            top_k: top_k_exp,
+                                            dtype: desc.moe_gate_dtype,
+                                            expert_bytes: desc.moe_gate_exp_bytes,
+                                        },
+                                        (&weights, desc.ffn_gate_exps_off),
+                                        (&weights, desc.ffn_up_exps_off),
+                                        (&batch.mixed, 0),
+                                        (&batch.exp_ids, 0),
+                                        (&batch.moe_mid, 0),
+                                        nt,
+                                        ng,
+                                    );
+                                    enc.memory_barrier_with_resources(&[&batch.moe_mid]);
+                                }
+                            });
+                            if ms < best.0 {
+                                best = (ms, format!("{v}_{ng}"));
+                            }
+                            if ng == 64 || (vn == "t64" && ng == 128) || (vn == "r16" && ng == 128)
+                            {
+                                line.push_str(&format!(" {vn}_{ng}={ms:.3}"));
+                            }
+                        }
+                    }
+                    println!("{line}");
+                }
+                println!(
+                    "    --> BEST={} ({:.3}, {:+.3})",
+                    best.1,
+                    best.0,
+                    best.0 - cur_ms
+                );
+            }
+        }
+
+        println!("\n--- A/B 2: shexp_dn + moe_gu (40L) launch order ---");
+        for nt in [1u32, 2, 3, 4, 8, 32] {
+            let run_pair = |shexp_first: bool| {
+                bench_cb(&ctx, 10, |enc| {
+                    for desc in &layer_descs {
+                        let rs_args = EvbRouterShexpArgs {
+                            n_tok: nt,
+                            n_embd: 2048,
+                            n_expert,
+                            n_ff_shexp: 512,
+                        };
+                        let gu_args = MoeGateUpArgs {
+                            k: 2048,
+                            n_ff: desc.n_ff_exp,
+                            top_k: top_k_exp,
+                            dtype: desc.moe_gate_dtype,
+                            expert_bytes: desc.moe_gate_exp_bytes,
+                        };
+                        let encode_s = |e: &metal::ComputeCommandEncoderRef| {
+                            bt.encode_ffn_shexp_down_batch(
+                                e,
+                                false,
+                                &rs_args,
+                                (&weights, desc.ffn_down_shexp_off),
+                                (&batch.shexp_mid, 0),
+                                (&batch.shexp_gate, 0),
+                                (&batch.blk_out, 0),
+                            );
+                        };
+                        let encode_g = |e: &metal::ComputeCommandEncoderRef| {
+                            if let Some((cv, cn)) =
+                                evon_metal::moe::iq1_const_gu_cfg(nt as usize, desc.moe_gate_dtype)
+                            {
+                                moe.encode_gate_up_silu_t64_const_batch(
+                                    e,
+                                    cv,
+                                    &gu_args,
+                                    (&weights, desc.ffn_gate_exps_off),
+                                    (&weights, desc.ffn_up_exps_off),
+                                    (&batch.mixed, 0),
+                                    (&batch.exp_ids, 0),
+                                    (&batch.moe_mid, 0),
+                                    nt,
+                                    cn,
+                                );
+                            } else if let Some((av, an)) =
+                                evon_metal::moe::iq2_algsgn_gu_cfg(nt as usize, desc.moe_gate_dtype)
+                            {
+                                moe.encode_gate_up_silu_iq2_algsgn_batch(
+                                    e,
+                                    av,
+                                    &gu_args,
+                                    (&weights, desc.ffn_gate_exps_off),
+                                    (&weights, desc.ffn_up_exps_off),
+                                    (&batch.mixed, 0),
+                                    (&batch.exp_ids, 0),
+                                    (&batch.moe_mid, 0),
+                                    nt,
+                                    an,
+                                );
+                            } else {
+                                moe.encode_gate_up_silu_t64_ex_batch(
+                                    e,
+                                    "t256",
+                                    &gu_args,
+                                    (&weights, desc.ffn_gate_exps_off),
+                                    (&weights, desc.ffn_up_exps_off),
+                                    (&batch.mixed, 0),
+                                    (&batch.exp_ids, 0),
+                                    (&batch.moe_mid, 0),
+                                    nt,
+                                    32,
+                                );
+                            }
+                        };
+                        if shexp_first {
+                            encode_s(enc);
+                            encode_g(enc);
+                        } else {
+                            encode_g(enc);
+                            encode_s(enc);
+                        }
+                        enc.memory_barrier_with_resources(&[&batch.moe_mid, &batch.blk_out]);
+                    }
+                })
+            };
+            let sf = run_pair(true);
+            let gf = run_pair(false);
+            println!(
+                "  B={nt:2} shexp->gu={sf:.3} | gu->shexp={gf:.3} (delta={:+.3})",
+                gf - sf
+            );
+        }
+
+        println!("\n--- A/B 3: moe_dn (40L) dn_ng wave-quantization sweep ---");
+        for nt in [1u32, 2, 3, 4, 8, 32] {
+            let mut line = format!("  B={nt:2}:");
+            for ng in [32u64, 38, 48, 64, 76, 96, 128] {
+                let ms = bench_cb(&ctx, 10, |enc| {
+                    for desc in &layer_descs {
+                        let da = MoeDownMergeArgs {
+                            k: desc.n_ff_exp,
+                            n: 2048,
+                            top_k: top_k_exp,
+                            dtype: desc.moe_down_dtype,
+                            has_shexp: 1,
+                            _pad: 0,
+                            expert_bytes: desc.moe_down_exp_bytes,
+                        };
+                        if let Some((av, _)) =
+                            evon_metal::moe::iq2_algsgn_dn_cfg(nt as usize, desc.moe_down_dtype)
+                        {
+                            moe.encode_down_merge_algsgn_batch(
+                                enc,
+                                av,
+                                &da,
+                                (&weights, desc.ffn_down_exps_off),
+                                (&batch.moe_mid, 0),
+                                (&batch.exp_ids, 0),
+                                (&batch.exp_w, 0),
+                                (&batch.blk_out, 0),
+                                (&batch.blk_out, 0),
+                                nt,
+                                ng,
+                            );
+                        } else if nt <= 4 {
+                            moe.encode_down_merge_batch(
+                                enc,
+                                &da,
+                                (&weights, desc.ffn_down_exps_off),
+                                (&batch.moe_mid, 0),
+                                (&batch.exp_ids, 0),
+                                (&batch.exp_w, 0),
+                                (&batch.blk_out, 0),
+                                (&batch.blk_out, 0),
+                                nt,
+                                ng,
+                                128,
+                            );
+                        } else {
+                            moe.encode_down_merge_r32_batch(
+                                enc,
+                                &da,
+                                (&weights, desc.ffn_down_exps_off),
+                                (&batch.moe_mid, 0),
+                                (&batch.exp_ids, 0),
+                                (&batch.exp_w, 0),
+                                (&batch.blk_out, 0),
+                                (&batch.blk_out, 0),
+                                nt,
+                                ng,
+                            );
+                        }
+                        enc.memory_barrier_with_resources(&[&batch.blk_out]);
+                    }
+                });
+                line.push_str(&format!(" ng{ng:3}={ms:.3}"));
             }
             println!("{line}");
         }

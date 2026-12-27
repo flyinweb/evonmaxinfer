@@ -3008,16 +3008,18 @@ mod macos {
 
                 let is_iq_moe = matches!(desc.moe_gate_dtype, 16 | 19 | 29);
                 if n_tok <= 8 && is_iq_moe {
-                    // Stage 2C-4E: inline route_top8 into moe_gu (eliminates 40 barriers & dispatches).
-                    bt.encode_ffn_shexp_down_batch(
-                        enc,
-                        false,
-                        &rs_args,
-                        (weights, desc.ffn_down_shexp_off),
-                        (&batch.shexp_mid, 0),
-                        (&batch.shexp_gate, 0),
-                        (&batch.blk_out, 0),
-                    );
+                    // Stage 2C-4E/4T: inline route_top8 into moe_gu; launch moe_gu before shexp_dn for B<=4 (-0.073..-0.578 ms).
+                    if n_tok > 4 {
+                        bt.encode_ffn_shexp_down_batch(
+                            enc,
+                            false,
+                            &rs_args,
+                            (weights, desc.ffn_down_shexp_off),
+                            (&batch.shexp_mid, 0),
+                            (&batch.shexp_gate, 0),
+                            (&batch.blk_out, 0),
+                        );
+                    }
                     let (gu_var, gu_ng) = match n_tok {
                         1 => ("t256", 64u64),
                         2 => ("t256", 32u64),
@@ -3034,12 +3036,12 @@ mod macos {
                         _pad0: 0,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    if let Some((c_var, c_ng)) =
-                        crate::moe::iq1_const_gu_cfg(n_tok, desc.moe_gate_dtype)
+                    if let Some((b_var, b_ng)) =
+                        crate::moe::iq1_b01_gu_cfg(n_tok, desc.moe_gate_dtype)
                     {
-                        moe.encode_gate_up_silu_routed_t64_const_batch(
+                        moe.encode_gate_up_silu_routed_iq1_b01_batch(
                             enc,
-                            c_var,
+                            b_var,
                             &gu_rargs,
                             (weights, desc.ffn_gate_exps_off),
                             (weights, desc.ffn_up_exps_off),
@@ -3049,7 +3051,7 @@ mod macos {
                             (&batch.exp_w, 0),
                             (&batch.moe_mid, 0),
                             nt,
-                            c_ng,
+                            b_ng,
                         );
                     } else if let Some((a_var, a_ng)) =
                         crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
@@ -3082,6 +3084,17 @@ mod macos {
                             (&batch.moe_mid, 0),
                             nt,
                             gu_ng,
+                        );
+                    }
+                    if n_tok <= 4 {
+                        bt.encode_ffn_shexp_down_batch(
+                            enc,
+                            false,
+                            &rs_args,
+                            (weights, desc.ffn_down_shexp_off),
+                            (&batch.shexp_mid, 0),
+                            (&batch.shexp_gate, 0),
+                            (&batch.blk_out, 0),
                         );
                     }
                     bm(
@@ -3120,12 +3133,12 @@ mod macos {
                         dtype: desc.moe_gate_dtype,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    if let Some((c_var, c_ng)) =
-                        crate::moe::iq1_const_gu_cfg(n_tok, desc.moe_gate_dtype)
+                    if let Some((b_var, b_ng)) =
+                        crate::moe::iq1_b01_gu_cfg(n_tok, desc.moe_gate_dtype)
                     {
-                        moe.encode_gate_up_silu_t64_const_batch(
+                        moe.encode_gate_up_silu_iq1_b01_batch(
                             enc,
-                            c_var,
+                            b_var,
                             &gu_args,
                             (weights, desc.ffn_gate_exps_off),
                             (weights, desc.ffn_up_exps_off),
@@ -3133,7 +3146,7 @@ mod macos {
                             (&batch.exp_ids, 0),
                             (&batch.moe_mid, 0),
                             nt,
-                            c_ng,
+                            b_ng,
                         );
                     } else if let Some((a_var, a_ng)) =
                         crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
@@ -3176,8 +3189,8 @@ mod macos {
                     _pad: 0,
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
-                if let Some((a_var, a_ng)) =
-                    crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype)
+                let dn_ng = crate::moe::moe_dn_ng(n_tok);
+                if let Some((a_var, _)) = crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype)
                 {
                     moe.encode_down_merge_algsgn_batch(
                         enc,
@@ -3190,7 +3203,7 @@ mod macos {
                         (&batch.blk_out, 0),
                         (&batch.blk_out, 0),
                         nt,
-                        a_ng,
+                        dn_ng,
                     );
                 } else if n_tok <= 4 {
                     moe.encode_down_merge_batch(
@@ -3203,11 +3216,10 @@ mod macos {
                         (&batch.blk_out, 0),
                         (&batch.blk_out, 0),
                         nt,
-                        128,
+                        dn_ng,
                         128,
                     );
                 } else {
-                    let dn_ng = if n_tok <= 8 { 64u64 } else { 32u64 };
                     moe.encode_down_merge_r32_batch(
                         enc,
                         &dn_args,
@@ -5177,15 +5189,17 @@ mod macos {
 
             let is_iq_moe = matches!(desc.moe_gate_dtype, 16 | 19 | 29);
             if n_tok <= 8 && is_iq_moe {
-                bt.encode_ffn_shexp_down_batch(
-                    enc,
-                    false,
-                    &rs_args,
-                    (weights, desc.ffn_down_shexp_off),
-                    (&batch.shexp_mid, 0),
-                    (&batch.shexp_gate, 0),
-                    (&batch.blk_out, 0),
-                );
+                if n_tok > 4 {
+                    bt.encode_ffn_shexp_down_batch(
+                        enc,
+                        false,
+                        &rs_args,
+                        (weights, desc.ffn_down_shexp_off),
+                        (&batch.shexp_mid, 0),
+                        (&batch.shexp_gate, 0),
+                        (&batch.blk_out, 0),
+                    );
+                }
                 let (gu_var, gu_ng) = match n_tok {
                     1 => ("t256", 64u64),
                     2 => ("t256", 32u64),
@@ -5202,12 +5216,11 @@ mod macos {
                     _pad0: 0,
                     expert_bytes: desc.moe_gate_exp_bytes,
                 };
-                if let Some((c_var, c_ng)) =
-                    crate::moe::iq1_const_gu_cfg(n_tok, desc.moe_gate_dtype)
+                if let Some((b_var, b_ng)) = crate::moe::iq1_b01_gu_cfg(n_tok, desc.moe_gate_dtype)
                 {
-                    moe.encode_gate_up_silu_routed_t64_const_batch(
+                    moe.encode_gate_up_silu_routed_iq1_b01_batch(
                         enc,
-                        c_var,
+                        b_var,
                         &gu_rargs,
                         (weights, desc.ffn_gate_exps_off),
                         (weights, desc.ffn_up_exps_off),
@@ -5217,7 +5230,7 @@ mod macos {
                         (&batch.exp_w, 0),
                         (&batch.moe_mid, 0),
                         nt,
-                        c_ng,
+                        b_ng,
                     );
                 } else if let Some((a_var, a_ng)) =
                     crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
@@ -5250,6 +5263,17 @@ mod macos {
                         (&batch.moe_mid, 0),
                         nt,
                         gu_ng,
+                    );
+                }
+                if n_tok <= 4 {
+                    bt.encode_ffn_shexp_down_batch(
+                        enc,
+                        false,
+                        &rs_args,
+                        (weights, desc.ffn_down_shexp_off),
+                        (&batch.shexp_mid, 0),
+                        (&batch.shexp_gate, 0),
+                        (&batch.blk_out, 0),
                     );
                 }
                 bm(
@@ -5287,12 +5311,11 @@ mod macos {
                     dtype: desc.moe_gate_dtype,
                     expert_bytes: desc.moe_gate_exp_bytes,
                 };
-                if let Some((c_var, c_ng)) =
-                    crate::moe::iq1_const_gu_cfg(n_tok, desc.moe_gate_dtype)
+                if let Some((b_var, b_ng)) = crate::moe::iq1_b01_gu_cfg(n_tok, desc.moe_gate_dtype)
                 {
-                    moe.encode_gate_up_silu_t64_const_batch(
+                    moe.encode_gate_up_silu_iq1_b01_batch(
                         enc,
-                        c_var,
+                        b_var,
                         &gu_args,
                         (weights, desc.ffn_gate_exps_off),
                         (weights, desc.ffn_up_exps_off),
@@ -5300,7 +5323,7 @@ mod macos {
                         (&batch.exp_ids, 0),
                         (&batch.moe_mid, 0),
                         nt,
-                        c_ng,
+                        b_ng,
                     );
                 } else if let Some((a_var, a_ng)) =
                     crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
@@ -5343,7 +5366,8 @@ mod macos {
                 _pad: 0,
                 expert_bytes: desc.moe_down_exp_bytes,
             };
-            if let Some((a_var, a_ng)) = crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype) {
+            let dn_ng = crate::moe::moe_dn_ng(n_tok);
+            if let Some((a_var, _)) = crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype) {
                 moe.encode_down_merge_algsgn_batch(
                     enc,
                     a_var,
@@ -5355,7 +5379,7 @@ mod macos {
                     (&batch.blk_out, 0),
                     (&batch.blk_out, 0),
                     nt,
-                    a_ng,
+                    dn_ng,
                 );
             } else if n_tok <= 4 {
                 moe.encode_down_merge_batch(
@@ -5368,11 +5392,10 @@ mod macos {
                     (&batch.blk_out, 0),
                     (&batch.blk_out, 0),
                     nt,
-                    128,
+                    dn_ng,
                     128,
                 );
             } else {
-                let dn_ng = if n_tok <= 8 { 64u64 } else { 32u64 };
                 moe.encode_down_merge_r32_batch(
                     enc,
                     &dn_args,
