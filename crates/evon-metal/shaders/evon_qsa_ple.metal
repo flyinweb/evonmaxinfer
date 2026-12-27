@@ -5427,6 +5427,7 @@ inline void evq_gqa_grouped_mma_body(
         threadgroup float *tg_m,
         threadgroup float *tg_l,
         threadgroup float *tg_resc,
+        threadgroup float *tg_d,
         uint2 tg_id,
         uint tid,
         uint sg,
@@ -5468,6 +5469,9 @@ inline void evq_gqa_grouped_mma_body(
         tg_l[tid] = 0.0f;
         tg_resc[tid] = 0.0f;
     }
+    if (tid < 64u) {
+        tg_d[tid] = 0.0f;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     device const uchar *k_head = kv_k_cache + ulong(kh) * ulong(args.max_ctx) * kv_elem_bytes;
@@ -5501,39 +5505,39 @@ inline void evq_gqa_grouped_mma_body(
                     const float4 v_hi = (float4(q4 >> 4u) - 8.0f) * d;
                     const uint k0_off = sub << 2u;
                     const uint k1_off = 16u + (sub << 2u);
-                    my_kv[(k0_off + 0u) * 12u + j] = v_lo.x;
-                    my_kv[(k0_off + 1u) * 12u + j] = v_lo.y;
-                    my_kv[(k0_off + 2u) * 12u + j] = v_lo.z;
-                    my_kv[(k0_off + 3u) * 12u + j] = v_lo.w;
-                    my_kv[(k1_off + 0u) * 12u + j] = v_hi.x;
-                    my_kv[(k1_off + 1u) * 12u + j] = v_hi.y;
-                    my_kv[(k1_off + 2u) * 12u + j] = v_hi.z;
-                    my_kv[(k1_off + 3u) * 12u + j] = v_hi.w;
+                    my_kv[(k0_off + 0u) * 9u + j] = v_lo.x;
+                    my_kv[(k0_off + 1u) * 9u + j] = v_lo.y;
+                    my_kv[(k0_off + 2u) * 9u + j] = v_lo.z;
+                    my_kv[(k0_off + 3u) * 9u + j] = v_lo.w;
+                    my_kv[(k1_off + 0u) * 9u + j] = v_hi.x;
+                    my_kv[(k1_off + 1u) * 9u + j] = v_hi.y;
+                    my_kv[(k1_off + 2u) * 9u + j] = v_hi.z;
+                    my_kv[(k1_off + 3u) * 9u + j] = v_hi.w;
                 } else {
                     device const half4 *kh4 = (device const half4 *)(k_head + ulong(uint(pc_k)) * 512ul) + qb * 8u + sub * 2u;
                     const float4 k0 = float4(kh4[0]);
                     const float4 k1 = float4(kh4[1]);
                     const uint k0_off = sub << 3u;
-                    my_kv[(k0_off + 0u) * 12u + j] = k0.x;
-                    my_kv[(k0_off + 1u) * 12u + j] = k0.y;
-                    my_kv[(k0_off + 2u) * 12u + j] = k0.z;
-                    my_kv[(k0_off + 3u) * 12u + j] = k0.w;
-                    my_kv[(k0_off + 4u) * 12u + j] = k1.x;
-                    my_kv[(k0_off + 5u) * 12u + j] = k1.y;
-                    my_kv[(k0_off + 6u) * 12u + j] = k1.z;
-                    my_kv[(k0_off + 7u) * 12u + j] = k1.w;
+                    my_kv[(k0_off + 0u) * 9u + j] = k0.x;
+                    my_kv[(k0_off + 1u) * 9u + j] = k0.y;
+                    my_kv[(k0_off + 2u) * 9u + j] = k0.z;
+                    my_kv[(k0_off + 3u) * 9u + j] = k0.w;
+                    my_kv[(k0_off + 4u) * 9u + j] = k1.x;
+                    my_kv[(k0_off + 5u) * 9u + j] = k1.y;
+                    my_kv[(k0_off + 6u) * 9u + j] = k1.z;
+                    my_kv[(k0_off + 7u) * 9u + j] = k1.w;
                 }
             } else {
                 const uint k0_off = (args.kv_mode == 1u) ? (sub << 2u) : (sub << 3u);
                 if (args.kv_mode == 1u) {
                     #pragma unroll
                     for (uint u = 0u; u < 4u; ++u) {
-                        my_kv[(k0_off + u) * 12u + j] = 0.0f;
-                        my_kv[(16u + k0_off + u) * 12u + j] = 0.0f;
+                        my_kv[(k0_off + u) * 9u + j] = 0.0f;
+                        my_kv[(16u + k0_off + u) * 9u + j] = 0.0f;
                     }
                 } else {
                     #pragma unroll
-                    for (uint u = 0u; u < 8u; ++u) my_kv[(k0_off + u) * 12u + j] = 0.0f;
+                    for (uint u = 0u; u < 8u; ++u) my_kv[(k0_off + u) * 9u + j] = 0.0f;
                 }
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -5541,7 +5545,7 @@ inline void evq_gqa_grouped_mma_body(
             for (uint ks = 0u; ks < 32u; ks += 8u) {
                 simdgroup_matrix<float, 8, 8> mq, mk;
                 simdgroup_load(mq, tg_q + (qb * 32u + ks), 260u);
-                simdgroup_load(mk, my_kv + ks * 12u, 12u);
+                simdgroup_load(mk, my_kv + ks * 9u, 9u);
                 simdgroup_multiply_accumulate(acc_s, mq, mk, acc_s);
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -5583,16 +5587,16 @@ inline void evq_gqa_grouped_mma_body(
                 if (tg_resc[g] != 1.0f) need_resc = true;
             }
             if (need_resc) {
-                #pragma unroll
-                for (uint c = 0u; c < 8u; ++c) simdgroup_store(acc_o[c], my_kv + c * 8u, 64u);
+                if (lane < 8u) tg_d[lane * 9u] = tg_resc[lane];
                 simdgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint idx = lane; idx < 512u; idx += 32u) {
-                    my_kv[idx] *= tg_resc[idx >> 6u];
+                simdgroup_matrix<float, 8, 8> md;
+                simdgroup_load(md, tg_d, 8u);
+                #pragma unroll
+                for (uint c = 0u; c < 8u; ++c) {
+                    simdgroup_matrix<float, 8, 8> tmp;
+                    simdgroup_multiply(tmp, md, acc_o[c]);
+                    acc_o[c] = tmp;
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                #pragma unroll
-                for (uint c = 0u; c < 8u; ++c) simdgroup_load(acc_o[c], my_kv + c * 8u, 64u);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
 
@@ -5690,9 +5694,10 @@ kernel void kernel_evon_qsa_gqa_grouped_mma(
     threadgroup float tg_m[8];
     threadgroup float tg_l[8];
     threadgroup float tg_resc[8];
+    threadgroup float tg_d[64];
     evq_gqa_grouped_mma_body<false>(
         args, q_all, kv_k_cache, kv_v_cache, sel_all, part_o_all, part_ml_all, nullptr,
-        tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc,
+        tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc, tg_d,
         tg_id, tid2.x, sg, lane);
 }
 
@@ -5718,9 +5723,10 @@ kernel void kernel_evon_qsa_gqa_grouped_paged_mma(
     threadgroup float tg_m[8];
     threadgroup float tg_l[8];
     threadgroup float tg_resc[8];
+    threadgroup float tg_d[64];
     evq_gqa_grouped_mma_body<true>(
         args, q_all, kv_k_cache, kv_v_cache, sel_all, part_o_all, part_ml_all, page_table,
-        tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc,
+        tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc, tg_d,
         tg_id, tid2.x, sg, lane);
 }
 
