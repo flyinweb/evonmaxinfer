@@ -5410,7 +5410,7 @@ kernel void kernel_evon_qsa_gqa_grouped_paged_v2(
 // Uses simdgroup_matrix<float, 8, 8> for BOTH Q*K^T and P*V (4x fewer barriers!).
 // Grid: (n_head_kv * n_splits, n_tok, 1) x (128, 1, 1) | ~17.8 KiB SRAM
 // ===========================================================================
-template <bool PAGED>
+template <bool PAGED, bool KV_Q4>
 inline void evq_gqa_grouped_mma_body(
         constant EvonQsaAttnBatchArgs &args,
         device const float *q_all,
@@ -5439,7 +5439,7 @@ inline void evq_gqa_grouped_mma_body(
     const uint kh = tg_id.x / n_splits;
     const uint sp = tg_id.x % n_splits;
     const uint gqa = args.n_head / args.n_head_kv; // 8
-    const ulong kv_elem_bytes = (args.kv_mode == 1u) ? 144ul : ulong(hd) * 2ul;
+    const ulong kv_elem_bytes = KV_Q4 ? 144ul : ulong(hd) * 2ul;
 
     const uint n_kv = args.seq_pos0 + b + 1u;
     const uint n_pool = n_kv / args.kpool;
@@ -5480,6 +5480,8 @@ inline void evq_gqa_grouped_mma_body(
 
     const uint j = lane >> 2u;    // 0..7 KV pos
     const uint sub = lane & 3u;   // 0..3
+    const uint k0_q4 = sub << 2u;
+    const uint k1_q4 = 16u + k0_q4;
 
     for (uint s_base = sp * 32u; s_base < n_sel_padded; s_base += n_splits * 32u) {
         // 1. Load 8 KV positions per simdgroup (32 total)
@@ -5495,26 +5497,25 @@ inline void evq_gqa_grouped_mma_body(
         // 2. Phase 1: Q * K^T = [8 x 256] * [256 x 8] per SG (ZERO threadgroup_barrier!)
         simdgroup_matrix<float, 8, 8> acc_s = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         const int pc_k = tg_pc[sg * 8u + j];
+        device const uchar *k_row = (pc_k >= 0) ? (k_head + ulong(uint(pc_k)) * kv_elem_bytes) : nullptr;
         for (uint qb = 0u; qb < 8u; ++qb) {
-            if (pc_k >= 0) {
-                if (args.kv_mode == 1u) {
-                    device const uchar *blk = k_head + ulong(uint(pc_k)) * 144ul + qb * 18u;
+            if (k_row != nullptr) {
+                if (KV_Q4) {
+                    device const uchar *blk = k_row + qb * 18u;
                     const float d = evq_half_load(blk);
-                    const uchar4 q4 = uchar4(*(device const packed_uchar4 *)(blk + 2u + (sub << 2u)));
+                    const uchar4 q4 = uchar4(*(device const packed_uchar4 *)(blk + 2u + k0_q4));
                     const float4 v_lo = (float4(q4 & uchar(0x0Fu)) - 8.0f) * d;
                     const float4 v_hi = (float4(q4 >> 4u) - 8.0f) * d;
-                    const uint k0_off = sub << 2u;
-                    const uint k1_off = 16u + (sub << 2u);
-                    my_kv[(k0_off + 0u) * 9u + j] = v_lo.x;
-                    my_kv[(k0_off + 1u) * 9u + j] = v_lo.y;
-                    my_kv[(k0_off + 2u) * 9u + j] = v_lo.z;
-                    my_kv[(k0_off + 3u) * 9u + j] = v_lo.w;
-                    my_kv[(k1_off + 0u) * 9u + j] = v_hi.x;
-                    my_kv[(k1_off + 1u) * 9u + j] = v_hi.y;
-                    my_kv[(k1_off + 2u) * 9u + j] = v_hi.z;
-                    my_kv[(k1_off + 3u) * 9u + j] = v_hi.w;
+                    my_kv[(k0_q4 + 0u) * 9u + j] = v_lo.x;
+                    my_kv[(k0_q4 + 1u) * 9u + j] = v_lo.y;
+                    my_kv[(k0_q4 + 2u) * 9u + j] = v_lo.z;
+                    my_kv[(k0_q4 + 3u) * 9u + j] = v_lo.w;
+                    my_kv[(k1_q4 + 0u) * 9u + j] = v_hi.x;
+                    my_kv[(k1_q4 + 1u) * 9u + j] = v_hi.y;
+                    my_kv[(k1_q4 + 2u) * 9u + j] = v_hi.z;
+                    my_kv[(k1_q4 + 3u) * 9u + j] = v_hi.w;
                 } else {
-                    device const half4 *kh4 = (device const half4 *)(k_head + ulong(uint(pc_k)) * 512ul) + qb * 8u + sub * 2u;
+                    device const half4 *kh4 = (device const half4 *)k_row + qb * 8u + sub * 2u;
                     const float4 k0 = float4(kh4[0]);
                     const float4 k1 = float4(kh4[1]);
                     const uint k0_off = sub << 3u;
@@ -5528,14 +5529,14 @@ inline void evq_gqa_grouped_mma_body(
                     my_kv[(k0_off + 7u) * 9u + j] = k1.w;
                 }
             } else {
-                const uint k0_off = (args.kv_mode == 1u) ? (sub << 2u) : (sub << 3u);
-                if (args.kv_mode == 1u) {
+                if (KV_Q4) {
                     #pragma unroll
                     for (uint u = 0u; u < 4u; ++u) {
-                        my_kv[(k0_off + u) * 9u + j] = 0.0f;
-                        my_kv[(16u + k0_off + u) * 9u + j] = 0.0f;
+                        my_kv[(k0_q4 + u) * 9u + j] = 0.0f;
+                        my_kv[(k1_q4 + u) * 9u + j] = 0.0f;
                     }
                 } else {
+                    const uint k0_off = sub << 3u;
                     #pragma unroll
                     for (uint u = 0u; u < 8u; ++u) my_kv[(k0_off + u) * 9u + j] = 0.0f;
                 }
@@ -5610,16 +5611,16 @@ inline void evq_gqa_grouped_mma_body(
 
             const int pc_v = tg_pc[kb * 8u + j];
             if (pc_v >= 0) {
-                if (args.kv_mode == 1u) {
+                if (KV_Q4) {
                     device const uchar *vc = v_head + ulong(uint(pc_v)) * 144ul;
                     #pragma unroll
                     for (uint qb_i = 0u; qb_i < 2u; ++qb_i) {
                         device const uchar *blk = vc + (sg * 2u + qb_i) * 18u;
                         const uint col_base = qb_i * 32u;
                         const float d = evq_half_load(blk);
-                        const uchar4 q4 = uchar4(*(device const packed_uchar4 *)(blk + 2u + (sub << 2u)));
-                        *(threadgroup float4 *)(my_kv + j * 68u + col_base + (sub << 2u)) = (float4(q4 & uchar(0x0Fu)) - 8.0f) * d;
-                        *(threadgroup float4 *)(my_kv + j * 68u + col_base + 16u + (sub << 2u)) = (float4(q4 >> 4u) - 8.0f) * d;
+                        const uchar4 q4 = uchar4(*(device const packed_uchar4 *)(blk + 2u + k0_q4));
+                        *(threadgroup float4 *)(my_kv + j * 68u + col_base + k0_q4) = (float4(q4 & uchar(0x0Fu)) - 8.0f) * d;
+                        *(threadgroup float4 *)(my_kv + j * 68u + col_base + 16u + k0_q4) = (float4(q4 >> 4u) - 8.0f) * d;
                     }
                 } else {
                     device const half4 *vh4 = (device const half4 *)(v_head + ulong(uint(pc_v)) * 512ul) + sg * 16u + sub * 4u;
@@ -5695,10 +5696,17 @@ kernel void kernel_evon_qsa_gqa_grouped_mma(
     threadgroup float tg_l[8];
     threadgroup float tg_resc[8];
     threadgroup float tg_d[64];
-    evq_gqa_grouped_mma_body<false>(
-        args, q_all, kv_k_cache, kv_v_cache, sel_all, part_o_all, part_ml_all, nullptr,
-        tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc, tg_d,
-        tg_id, tid2.x, sg, lane);
+    if (args.kv_mode == 1u) {
+        evq_gqa_grouped_mma_body<false, true>(
+            args, q_all, kv_k_cache, kv_v_cache, sel_all, part_o_all, part_ml_all, nullptr,
+            tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc, tg_d,
+            tg_id, tid2.x, sg, lane);
+    } else {
+        evq_gqa_grouped_mma_body<false, false>(
+            args, q_all, kv_k_cache, kv_v_cache, sel_all, part_o_all, part_ml_all, nullptr,
+            tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc, tg_d,
+            tg_id, tid2.x, sg, lane);
+    }
 }
 
 kernel void kernel_evon_qsa_gqa_grouped_paged_mma(
@@ -5724,10 +5732,17 @@ kernel void kernel_evon_qsa_gqa_grouped_paged_mma(
     threadgroup float tg_l[8];
     threadgroup float tg_resc[8];
     threadgroup float tg_d[64];
-    evq_gqa_grouped_mma_body<true>(
-        args, q_all, kv_k_cache, kv_v_cache, sel_all, part_o_all, part_ml_all, page_table,
-        tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc, tg_d,
-        tg_id, tid2.x, sg, lane);
+    if (args.kv_mode == 1u) {
+        evq_gqa_grouped_mma_body<true, true>(
+            args, q_all, kv_k_cache, kv_v_cache, sel_all, part_o_all, part_ml_all, page_table,
+            tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc, tg_d,
+            tg_id, tid2.x, sg, lane);
+    } else {
+        evq_gqa_grouped_mma_body<true, false>(
+            args, q_all, kv_k_cache, kv_v_cache, sel_all, part_o_all, part_ml_all, page_table,
+            tg_q, tg_kv, tg_scores, tg_pc, tg_m, tg_l, tg_resc, tg_d,
+            tg_id, tid2.x, sg, lane);
+    }
 }
 
 // ===========================================================================
