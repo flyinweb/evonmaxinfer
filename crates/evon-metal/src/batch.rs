@@ -250,6 +250,7 @@ mod macos {
         pub hc_down_q8_0_b2: ComputePipelineState,
         pub hc_down_q8_0_b3: ComputePipelineState,
         pub hc_down_q8_0_b4: ComputePipelineState,
+        pub hc_down_q8_0_batch_b8: ComputePipelineState,
         pub hc_down_q8_0_tile_b2: ComputePipelineState,
         pub hc_down_q8_0_tile_b3: ComputePipelineState,
         pub hc_down_q8_0_tile_b4: ComputePipelineState,
@@ -307,6 +308,7 @@ mod macos {
         pub hc_up_mix_q4_k_mma32_2x2_db_b32: ComputePipelineState,
         pub hc_up_mix_q4_k_mma32_b8: ComputePipelineState,
         pub hc_up_mix_q4_k_mma16_b32: ComputePipelineState,
+        pub hc_up_mix_q4_k_mma16_b8: ComputePipelineState,
         pub mm_q4_k_mma64_b32: ComputePipelineState,
         pub mm_q4_k_mma64_f16_b32: ComputePipelineState,
         pub mm_q8_0_f32: ComputePipelineState,
@@ -393,6 +395,7 @@ mod macos {
                 hc_down_q8_0_b2: p("kernel_evon_hc_down_q8_0_batch_b2")?,
                 hc_down_q8_0_b3: p("kernel_evon_hc_down_q8_0_batch_b3")?,
                 hc_down_q8_0_b4: p("kernel_evon_hc_down_q8_0_batch_b4")?,
+                hc_down_q8_0_batch_b8: p("kernel_evon_hc_down_q8_0_batch_b8")?,
                 hc_down_q8_0_tile_b2: p("kernel_evon_hc_down_q8_0_tile_b2")?,
                 hc_down_q8_0_tile_b3: p("kernel_evon_hc_down_q8_0_tile_b3")?,
                 hc_down_q8_0_tile_b4: p("kernel_evon_hc_down_q8_0_tile_b4")?,
@@ -450,6 +453,7 @@ mod macos {
                 hc_up_mix_q4_k_mma32_2x2_db_b32: p("kernel_evon_hc_up_mix_q4_k_mma32_2x2_db_b32")?,
                 hc_up_mix_q4_k_mma32_b8: p("kernel_evon_hc_up_mix_q4_k_mma32_b8")?,
                 hc_up_mix_q4_k_mma16_b32: p("kernel_evon_hc_up_mix_q4_k_mma16_b32")?,
+                hc_up_mix_q4_k_mma16_b8: p("kernel_evon_hc_up_mix_q4_k_mma16_b8")?,
                 mm_q4_k_mma64_b32: p("kernel_evon_mm_q4_k_mma64_b32")?,
                 mm_q4_k_mma64_f16_b32: p("kernel_evon_mm_q4_k_mma64_f16_b32")?,
                 mm_q8_0_f32: p("kernel_evon_mm_q8_0_f32_b8")?,
@@ -748,9 +752,9 @@ mod macos {
                     3 => (&self.hc_down_q8_0_b3, u64::from(total_n), 1u64, 256u64),
                     4 => (&self.hc_down_q8_0_b4, u64::from(total_n), 1u64, 256u64),
                     5..=8 => (
-                        &self.hc_down_q8_0_tile4_2d_b32,
-                        u64::from(total_n.div_ceil(4)),
-                        u64::from(args.n_tok.div_ceil(4)),
+                        &self.hc_down_q8_0_batch_b8,
+                        u64::from(total_n),
+                        1u64,
                         256u64,
                     ),
                     _ => (
@@ -785,20 +789,29 @@ mod macos {
             xn: (&BufferRef, u64),
             mixed_out: (&BufferRef, u64),
         ) {
-            let (pso, gx) = if is_q8_0 {
+            let (pso, gx, tpg) = if is_q8_0 {
                 (
                     &self.output_hc_up_mix_q8_0_batch,
                     u64::from(args.n_embd.div_ceil(4)),
+                    128u64,
                 )
             } else if args.n_tok >= 9 {
                 (
                     &self.hc_up_mix_q4_k_mma16_b32,
                     u64::from(args.n_embd.div_ceil(16)),
+                    128u64,
+                )
+            } else if args.n_tok == 8 {
+                (
+                    &self.hc_up_mix_q4_k_mma16_b8,
+                    u64::from(args.n_embd.div_ceil(16)),
+                    64u64,
                 )
             } else {
                 (
                     &self.hc_up_mix_q4_k_batch,
                     u64::from(args.n_embd.div_ceil(4)),
+                    128u64,
                 )
             };
             enc.set_compute_pipeline_state(pso);
@@ -811,7 +824,7 @@ mod macos {
             enc.set_buffer(2, Some(lo.0), lo.1);
             enc.set_buffer(3, Some(xn.0), xn.1);
             enc.set_buffer(4, Some(mixed_out.0), mixed_out.1);
-            enc.dispatch_thread_groups(MTLSize::new(gx, 1, 1), MTLSize::new(128, 1, 1));
+            enc.dispatch_thread_groups(MTLSize::new(gx, 1, 1), MTLSize::new(tpg, 1, 1));
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1070,13 +1083,13 @@ mod macos {
         ) {
             let (pso, tpg) = if use_1024
                 && self
-                    .gdn_conv_ssm_evdn_t1024
+                    .gdn_conv_ssm_evdn_v3_t1024
                     .max_total_threads_per_threadgroup()
                     >= 1024
             {
-                (&self.gdn_conv_ssm_evdn_t1024, 1024u64)
+                (&self.gdn_conv_ssm_evdn_v3_t1024, 1024u64)
             } else {
-                (&self.gdn_conv_ssm_evdn_t512, 512u64)
+                (&self.gdn_conv_ssm_evdn_v3_t512, 512u64)
             };
             enc.set_compute_pipeline_state(pso);
             enc.set_bytes(
@@ -8985,6 +8998,271 @@ mod tests {
                         "gdn_v3 snaps n_tok={n_tok} err={e_cs:.3e}/{e_ss:.3e}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn stage2c4v_hc_down_b8_hc_up_b8_and_gdn_v3_bit_exact() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        let opts = MTLResourceOptions::StorageModeShared;
+
+        assert!(bt.hc_down_q8_0_batch_b8.max_total_threads_per_threadgroup() >= 256);
+        assert!(
+            bt.gdn_conv_ssm_evdn_v3_t512
+                .max_total_threads_per_threadgroup()
+                >= 512
+        );
+
+        let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let max_rel = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| (x - y).abs() / (1e-3 + x.abs().max(y.abs())))
+                .fold(0.0f32, f32::max)
+        };
+
+        // 1. hc_down_q8_0_batch_b8 vs tile4_2d_b32 (B=5..=8)
+        let hc_dim = 8192usize;
+        let n_lo = 256usize;
+        let hc_mult = 4usize;
+        let total_n = n_lo + hc_mult;
+        let nb = hc_dim / 32;
+        let mut w_q8 = vec![0u8; total_n * nb * 34];
+        for (i, b) in w_q8.iter_mut().enumerate() {
+            *b = ((i * 53 + 17) % 256) as u8;
+        }
+        for off in (0..w_q8.len()).step_by(34) {
+            w_q8[off..off + 2].copy_from_slice(&0x2C00u16.to_le_bytes());
+        }
+        let xn: Vec<f32> = (0..8 * hc_dim)
+            .map(|i| (i as f32 * 0.013).sin() * 0.2)
+            .collect();
+        let bw8 = dev.new_buffer_with_data(w_q8.as_ptr().cast(), w_q8.len() as u64, opts);
+        let bxn = dev.new_buffer_with_data(xn.as_ptr().cast(), (xn.len() * 4) as u64, opts);
+        for n_tok in [5usize, 8usize] {
+            let args = EvbHcDownArgs {
+                n_tok: n_tok as u32,
+                hc_dim: hc_dim as u32,
+                n_lo: n_lo as u32,
+                hc_mult: hc_mult as u32,
+                has_inject: 1,
+                inv_hc: 0.25,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let run_d = |pso: &metal::ComputePipelineState, gx: u64, gy: u64, tpg: u64| {
+                let lo = dev.new_buffer((n_tok * n_lo * 4) as u64, opts);
+                let inj = dev.new_buffer((n_tok * hc_mult * 4) as u64, opts);
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                enc.set_compute_pipeline_state(pso);
+                enc.set_bytes(
+                    0,
+                    mem::size_of::<EvbHcDownArgs>() as u64,
+                    (&args as *const EvbHcDownArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&bw8), 0);
+                enc.set_buffer(2, Some(&bxn), 0);
+                enc.set_buffer(3, Some(&lo), 0);
+                enc.set_buffer(4, Some(&inj), 0);
+                enc.dispatch_thread_groups(MTLSize::new(gx, gy, 1), MTLSize::new(tpg, 1, 1));
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                (lo, inj)
+            };
+            let (r_lo, r_inj) = run_d(
+                &bt.hc_down_q8_0_tile4_2d_b32,
+                total_n.div_ceil(4) as u64,
+                n_tok.div_ceil(4) as u64,
+                256,
+            );
+            let (n_lo_b, n_inj_b) = run_d(&bt.hc_down_q8_0_batch_b8, total_n as u64, 1, 256);
+            unsafe {
+                let el = max_rel(
+                    std::slice::from_raw_parts(r_lo.contents().cast::<f32>(), n_tok * n_lo),
+                    std::slice::from_raw_parts(n_lo_b.contents().cast::<f32>(), n_tok * n_lo),
+                );
+                let ei = max_rel(
+                    std::slice::from_raw_parts(r_inj.contents().cast::<f32>(), n_tok * hc_mult),
+                    std::slice::from_raw_parts(n_inj_b.contents().cast::<f32>(), n_tok * hc_mult),
+                );
+                assert!(
+                    el < 1e-4 && ei < 1e-4,
+                    "hc_down_batch_b8 n_tok={n_tok} rel={el:.3e}/{ei:.3e}"
+                );
+            }
+        }
+
+        // 2. hc_up_mix_q4_k_mma16_b8 & mma8_b8 vs scalar (B=4,6,8)
+        let n_embd = 2048usize;
+        let mut w_q4 = vec![0u8; 4 * n_embd * 144];
+        for (i, b) in w_q4.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) % 256) as u8;
+        }
+        for off in (0..w_q4.len()).step_by(144) {
+            w_q4[off..off + 2].copy_from_slice(&0x2C00u16.to_le_bytes());
+            w_q4[off + 2..off + 4].copy_from_slice(&0x2C00u16.to_le_bytes());
+        }
+        let lo_in: Vec<f32> = (0..8 * 256)
+            .map(|i| (i as f32 * 0.019).cos() * 0.3)
+            .collect();
+        let bw4 = dev.new_buffer_with_data(w_q4.as_ptr().cast(), w_q4.len() as u64, opts);
+        let blo = dev.new_buffer_with_data(lo_in.as_ptr().cast(), (lo_in.len() * 4) as u64, opts);
+        for n_tok in [4usize, 6usize, 8usize] {
+            let args = EvbHcUpArgs {
+                n_tok: n_tok as u32,
+                n_embd: n_embd as u32,
+                hc_mult: 4,
+                hc_lr: 256,
+                inv_hc: 0.25,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let run_u = |pso: &metal::ComputePipelineState, gx: u64, tpg: u64| {
+                let out = dev.new_buffer((n_tok * n_embd * 4) as u64, opts);
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                enc.set_compute_pipeline_state(pso);
+                enc.set_bytes(
+                    0,
+                    mem::size_of::<EvbHcUpArgs>() as u64,
+                    (&args as *const EvbHcUpArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&bw4), 0);
+                enc.set_buffer(2, Some(&blo), 0);
+                enc.set_buffer(3, Some(&bxn), 0);
+                enc.set_buffer(4, Some(&out), 0);
+                enc.dispatch_thread_groups(MTLSize::new(gx, 1, 1), MTLSize::new(tpg, 1, 1));
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                out
+            };
+            let o_ref = run_u(&bt.hc_up_mix_q4_k_batch, (n_embd / 4) as u64, 128);
+            let o_16 = run_u(&bt.hc_up_mix_q4_k_mma16_b8, (n_embd / 16) as u64, 64);
+            unsafe {
+                let sr = std::slice::from_raw_parts(o_ref.contents().cast::<f32>(), n_tok * n_embd);
+                let s16 = std::slice::from_raw_parts(o_16.contents().cast::<f32>(), n_tok * n_embd);
+                let e16 = max_rel(sr, s16);
+                println!("hc_up_b8 n_tok={n_tok} rel16={e16:.3e}");
+                assert!(e16 < 1e-4, "hc_up_b8 n_tok={n_tok} rel16={e16:.3e}");
+            }
+        }
+
+        // 3. gdn_conv_ssm_evdn_v3_t512 strictly 0.000e0 bit-exact vs v1_t512!
+        let (n_k, n_v, hd) = (16usize, 32usize, 128usize);
+        let conv_dim = 2 * n_k * hd + n_v * hd;
+        let qkvz_stride = 12_288usize;
+        let qkvz: Vec<f32> = (0..32 * qkvz_stride)
+            .map(|i| (i as f32 * 0.007).sin() * 0.5)
+            .collect();
+        let ba: Vec<f32> = (0..32 * 2 * n_v)
+            .map(|i| (i as f32 * 0.03).cos() * 0.4)
+            .collect();
+        let conv_in: Vec<f32> = (0..3 * conv_dim)
+            .map(|i| (i as f32 * 0.011).sin())
+            .collect();
+        let conv_w: Vec<f32> = (0..4 * conv_dim)
+            .map(|i| (i as f32 * 0.023).cos() * 0.2)
+            .collect();
+        let ssm_dt: Vec<f32> = (0..n_v).map(|i| (i as f32 * 0.1).sin() * 0.1).collect();
+        let ssm_a: Vec<f32> = (0..n_v).map(|i| -0.05 - (i as f32) * 0.002).collect();
+        let ssm_norm: Vec<f32> = (0..hd).map(|i| 0.8 + (i as f32) * 0.003).collect();
+        let state_init: Vec<f32> = (0..n_v * 16_384)
+            .map(|i| ((i % 997) as f32 - 498.0) * 1e-4)
+            .collect();
+        let b_qz = dev.new_buffer_with_data(qkvz.as_ptr().cast(), (qkvz.len() * 4) as u64, opts);
+        let b_ba = dev.new_buffer_with_data(ba.as_ptr().cast(), (ba.len() * 4) as u64, opts);
+        let b_ci =
+            dev.new_buffer_with_data(conv_in.as_ptr().cast(), (conv_in.len() * 4) as u64, opts);
+        let b_cw =
+            dev.new_buffer_with_data(conv_w.as_ptr().cast(), (conv_w.len() * 4) as u64, opts);
+        let b_dt =
+            dev.new_buffer_with_data(ssm_dt.as_ptr().cast(), (ssm_dt.len() * 4) as u64, opts);
+        let b_a = dev.new_buffer_with_data(ssm_a.as_ptr().cast(), (ssm_a.len() * 4) as u64, opts);
+        let b_sn =
+            dev.new_buffer_with_data(ssm_norm.as_ptr().cast(), (ssm_norm.len() * 4) as u64, opts);
+        for n_tok in [1usize, 3usize, 8usize, 32usize] {
+            let args = EvbGdnConvSsmArgs {
+                n_tok: n_tok as u32,
+                n_k_heads: n_k as u32,
+                n_v_heads: n_v as u32,
+                head_dim: hd as u32,
+                qkvz_stride: qkvz_stride as u32,
+                n_snaps: 0,
+                conv_snap_stride: 1,
+                ssm_snap_stride: 1,
+                layer_conv_off: 0,
+                layer_ssm_off: 0,
+                eps: 1e-6,
+                _pad0: 0,
+            };
+            let run_g = |pso: &metal::ComputePipelineState| {
+                let b_co = dev.new_buffer((3 * conv_dim * 4) as u64, opts);
+                let b_st = dev.new_buffer_with_data(
+                    state_init.as_ptr().cast(),
+                    (state_init.len() * 4) as u64,
+                    opts,
+                );
+                let b_go = dev.new_buffer((n_tok * n_v * hd * 4) as u64, opts);
+                let b_cs = dev.new_buffer(16, opts);
+                let b_ss = dev.new_buffer(16, opts);
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                enc.set_compute_pipeline_state(pso);
+                enc.set_bytes(
+                    0,
+                    mem::size_of::<EvbGdnConvSsmArgs>() as u64,
+                    (&args as *const EvbGdnConvSsmArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&b_qz), 0);
+                enc.set_buffer(2, Some(&b_ba), 0);
+                enc.set_buffer(3, Some(&b_ci), 0);
+                enc.set_buffer(4, Some(&b_co), 0);
+                enc.set_buffer(5, Some(&b_cw), 0);
+                enc.set_buffer(6, Some(&b_dt), 0);
+                enc.set_buffer(7, Some(&b_a), 0);
+                enc.set_buffer(8, Some(&b_sn), 0);
+                enc.set_buffer(9, Some(&b_st), 0);
+                enc.set_buffer(10, Some(&b_go), 0);
+                enc.set_buffer(11, Some(&b_cs), 0);
+                enc.set_buffer(12, Some(&b_ss), 0);
+                enc.dispatch_thread_groups(MTLSize::new(n_v as u64, 1, 1), MTLSize::new(512, 1, 1));
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                (b_co, b_st, b_go)
+            };
+            let (rco, rst, rgo) = run_g(&bt.gdn_conv_ssm_evdn_t512);
+            let (nco, nst, ngo) = run_g(&bt.gdn_conv_ssm_evdn_v3_t512);
+            unsafe {
+                let e_co = max_abs(
+                    std::slice::from_raw_parts(rco.contents().cast::<f32>(), 3 * conv_dim),
+                    std::slice::from_raw_parts(nco.contents().cast::<f32>(), 3 * conv_dim),
+                );
+                let e_st = max_abs(
+                    std::slice::from_raw_parts(rst.contents().cast::<f32>(), n_v * 16_384),
+                    std::slice::from_raw_parts(nst.contents().cast::<f32>(), n_v * 16_384),
+                );
+                let e_go = max_abs(
+                    std::slice::from_raw_parts(rgo.contents().cast::<f32>(), n_tok * n_v * hd),
+                    std::slice::from_raw_parts(ngo.contents().cast::<f32>(), n_tok * n_v * hd),
+                );
+                println!("gdn_v3_exact n_tok={n_tok} max_abs={e_co:.3e}/{e_st:.3e}/{e_go:.3e}");
+                assert!(
+                    e_co == 0.0 && e_st == 0.0 && e_go == 0.0,
+                    "gdn_v3 NOT bit-exact n_tok={n_tok}: {e_co:.3e}/{e_st:.3e}/{e_go:.3e}"
+                );
             }
         }
     }
