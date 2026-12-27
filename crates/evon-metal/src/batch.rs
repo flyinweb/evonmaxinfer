@@ -366,6 +366,7 @@ mod macos {
         pub gdn_conv_ssm_evdn_v3_t1024: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v4b_t512: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v5_pipe12_t512: ComputePipelineState,
+        pub gdn_conv_ssm_evdn_v6_bt16_t512: ComputePipelineState,
         pub gdn_evdn_batch: ComputePipelineState,
         pub gdn_evdn_ssm_out_b1: ComputePipelineState,
         pub gdn_evdn_ssm_out_b2: ComputePipelineState,
@@ -557,6 +558,7 @@ mod macos {
                 gdn_conv_ssm_evdn_v5_pipe12_t512: p(
                     "kernel_evon_gdn_conv_ssm_evdn_v5_pipe12_t512",
                 )?,
+                gdn_conv_ssm_evdn_v6_bt16_t512: p("kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512")?,
                 gdn_evdn_batch: p("kernel_evon_gdn_evdn_batch")?,
                 gdn_evdn_ssm_out_b1: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b1")?,
                 gdn_evdn_ssm_out_b2: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b2")?,
@@ -1183,7 +1185,7 @@ mod macos {
             ssm_snap: (&BufferRef, u64),
         ) {
             let (pso, tpg) = if args.n_tok >= 3 && args.n_snaps == 0 {
-                (&self.gdn_conv_ssm_evdn_v5_pipe12_t512, 512u64)
+                (&self.gdn_conv_ssm_evdn_v6_bt16_t512, 512u64)
             } else if args.n_tok >= 3 {
                 (&self.gdn_conv_ssm_evdn_v4b_t512, 512u64)
             } else if use_1024
@@ -3370,7 +3372,7 @@ mod macos {
                         nt,
                         a_ng,
                     );
-                } else if n_tok == 1 || (3..=4).contains(&n_tok) {
+                } else if n_tok == 1 || n_tok == 3 {
                     moe.encode_down_merge_batch(
                         enc,
                         &dn_args,
@@ -5572,7 +5574,7 @@ mod macos {
                     nt,
                     a_ng,
                 );
-            } else if n_tok == 1 || (3..=4).contains(&n_tok) {
+            } else if n_tok == 1 || n_tok == 3 {
                 moe.encode_down_merge_batch(
                     enc,
                     &dn_args,
@@ -10591,7 +10593,7 @@ mod tests {
             for (pso, co, st, go) in [
                 (&bt.gdn_conv_ssm_evdn_v4b_t512, &b_co_r, &b_st_r, &b_go_r),
                 (
-                    &bt.gdn_conv_ssm_evdn_v5_pipe12_t512,
+                    &bt.gdn_conv_ssm_evdn_v6_bt16_t512,
                     &b_co_t,
                     &b_st_t,
                     &b_go_t,

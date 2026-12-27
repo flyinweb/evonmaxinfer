@@ -615,8 +615,12 @@ pub struct MoePipelines {
     pub gu_iq2_xxs_routed_pre_i2_r32: ComputePipelineState,
     /// Stage 2C-5L: `dn_iq2_xxs_pre_r64`.
     pub dn_iq2_xxs_pre_r64: ComputePipelineState,
+    /// Stage 2C-5M: `dn_iq2_xxs_pre_r32`.
+    pub dn_iq2_xxs_pre_r32: ComputePipelineState,
     /// Stage 2C-5L: `dn_iq2_xs_pre_r32_ilp2`.
     pub dn_iq2_xs_pre_r32_ilp2: ComputePipelineState,
+    /// Stage 2C-5M: `dn_iq2_xs_pre_r64`.
+    pub dn_iq2_xs_pre_r64: ComputePipelineState,
     /// Deterministic atomic-free expert-grouping sort for batched MoE prefill.
     pub moe_group_sort: ComputePipelineState,
     /// Fused 8-simdgroup parallel top-8 router + deterministic group sort.
@@ -994,7 +998,9 @@ impl MoePipelines {
                 "kernel_evon_moe_gu_iq2_xxs_routed_pre_i2_r32",
             )?,
             dn_iq2_xxs_pre_r64: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_pre_r64")?,
+            dn_iq2_xxs_pre_r32: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_pre_r32")?,
             dn_iq2_xs_pre_r32_ilp2: make(lib_moe, "kernel_evon_moe_dn_iq2_xs_pre_r32_ilp2")?,
+            dn_iq2_xs_pre_r64: make(lib_moe, "kernel_evon_moe_dn_iq2_xs_pre_r64")?,
         })
     }
 
@@ -1805,10 +1811,14 @@ impl MoePipelines {
         n_tgs: u64,
     ) {
         let (pipe, lut_buf) = match args.dtype {
-            16 if n_tok >= 17 => (&self.dn_iq2_xxs_pre_r64, Some(&self.iq2xxs_lut_u4_buf)),
-            16 => (&self.dn_iq2_xxs_r32, None),
-            17 if n_tok >= 17 => (&self.dn_iq2_xs_pre_r32_ilp2, Some(&self.iq2xs_lut_u4_buf)),
-            17 => (&self.dn_iq2_xs_r32, None),
+            16 if n_tok == 4 || n_tok >= 17 => {
+                (&self.dn_iq2_xxs_pre_r64, Some(&self.iq2xxs_lut_u4_buf))
+            }
+            16 => (&self.dn_iq2_xxs_pre_r32, Some(&self.iq2xxs_lut_u4_buf)),
+            17 if n_tok == 4 || n_tok >= 17 => {
+                (&self.dn_iq2_xs_pre_r64, Some(&self.iq2xs_lut_u4_buf))
+            }
+            17 => (&self.dn_iq2_xs_pre_r32_ilp2, Some(&self.iq2xs_lut_u4_buf)),
             _ => {
                 self.encode_down_merge_batch(
                     enc, args, w_down, moe_mid, exp_ids, exp_w, shexp_in, blk_out, n_tok, n_tgs,
@@ -5963,6 +5973,20 @@ mod tests {
                 &moe.dn_iq2_xs_pre_r32_ilp2,
                 &moe.iq2xs_lut_u4_buf,
             ),
+            (
+                16,
+                66,
+                &moe.dn_iq2_xxs_r32,
+                &moe.dn_iq2_xxs_pre_r32,
+                &moe.iq2xxs_lut_u4_buf,
+            ),
+            (
+                17,
+                74,
+                &moe.dn_iq2_xs_r32,
+                &moe.dn_iq2_xs_pre_r64,
+                &moe.iq2xs_lut_u4_buf,
+            ),
         ] {
             let eb = (n_out * bb) as u64;
             let wd = fill_w(&mut seed, 16 * eb as usize);
@@ -6031,18 +6055,18 @@ pub fn iq1_b01_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
     }
 }
 
-/// Stage 2C-4T/5E/5I/5K/5L: 38-core M2 Max wave-aligned `moe_dn` threadgroup count (`0.000e0` bit-exact).
-/// At `B>=17`, `IQ2_XXS` (`16`) uses `dn_iq2_xxs_pre_r64 @ 24` and `IQ2_XS` (`17`) uses `dn_iq2_xs_pre_r32_ilp2 @ 38`.
+/// Stage 2C-4T/5E/5I/5K/5L/5M: 38-core M2 Max wave-aligned `moe_dn` threadgroup count (`0.000e0` bit-exact).
+/// At `B=4`, `IQ2_XXS/XS` use `pre_r64 @ 32`; at `B>=17`, both use `pre_r64 @ 24` with `uint4` paired LUT loads.
 #[must_use]
 pub fn moe_dn_ng_dt(n_tok: usize, dtype: u32) -> u64 {
     match (n_tok, dtype) {
         (1, _) => 128,
         (2, _) => 76,
         (3, _) => 48,
+        (4, 16 | 17) => 32,
         (4, _) => 96,
         (5..=16, _) => 48,
-        (_, 16) => 24,
-        (_, 17) => 38,
+        (_, 16 | 17) => 24,
         _ => 32,
     }
 }
@@ -6053,7 +6077,7 @@ pub fn moe_dn_ng(n_tok: usize) -> u64 {
     moe_dn_ng_dt(n_tok, 0)
 }
 
-/// Stage 2C-4S/5B/5I/5K/5L: Optimal pre-converted `6 KiB` `IQ2_XXS` `uint4` LUT (`0.000e0` bit-exact)
+/// Stage 2C-4S/5B/5I/5K/5L/5M: Optimal `uint4` paired `tg_g4^tg_s4` 6 KiB `IQ2_XXS` LUT (`0.000e0` bit-exact)
 /// MoE `gate+up+SiLU` config for `IQ2_XXS` (16).
 #[must_use]
 pub fn iq2_algsgn_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
@@ -6061,10 +6085,10 @@ pub fn iq2_algsgn_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)
         return None;
     }
     match n_tok {
-        1 | 3 => Some(("pre_sp_r16", 128)),
-        2 | 4 => Some(("pre_i2_r16", 128)),
+        1 | 4 => Some(("pre_sp_r16", 128)),
+        2 | 3 => Some(("pre_i2_r16", 128)),
         5..=8 => Some(("pre_sp_r32", 57)),
-        _ => Some(("pre_i2_r32", 38)),
+        _ => Some(("pre_sp_r32", 38)),
     }
 }
 
