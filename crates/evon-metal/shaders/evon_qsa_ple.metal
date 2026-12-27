@@ -5149,6 +5149,89 @@ kernel void kernel_evon_qsa_idx_score_mma32_paged(
         tg_k, tg_q, tg_acc, tg_x, tid, sg);
 }
 
+// Stage 2C-5R: Strictly 0.000e0 single-K-load exact-FP32 QSA indexer pool scoring
+// Loads 16 pooled keys x 128 dims ONCE across all 4 heads (4x less DRAM traffic vs mma/mma32!)
+// in 10.25 KiB SRAM (3 TGs/core on M2 Max). Requires n_tok >= 16 && n_tok % 8 == 0.
+// Grid: (ceil(max_n_pool / 16), 1, 1) x (128, 1, 1)
+template <bool PAGED>
+kernel void kernel_evon_qsa_idx_score_k128_5r_t(
+        constant EvonQsaIdxScoreBatchArgs &args [[buffer(0)]],
+        device const float *idx_q_all           [[buffer(1)]],
+        device const half  *idx_k_pooled        [[buffer(2)]],
+        device float *pool_scores_all           [[buffer(3)]],
+        device const uint *page_table           [[buffer(4)]],
+        uint tg_x [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    if (args.idx_dim != 128u || args.n_idx_head != 4u) return;
+    const uint max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
+    const uint p_base = tg_x * 16u;
+    if (p_base >= max_n_pool || max_n_pool <= args.n_top_pool) return;
+
+    threadgroup float tg_k[16u * 132u];   // 8,448 B
+    threadgroup float tg_s[4u * 8u * 16u]; // 2,048 B -> 10,496 B (10.25 KiB, 3 TGs/core)
+    threadgroup float *my_s = tg_s + sg * 128u;
+
+    for (uint c = tid; c < 256u; c += 128u) {
+        const uint kp = c >> 4u;
+        const uint kk = (c & 15u) << 3u;
+        const uint p_idx = p_base + kp;
+        threadgroup float4 *dk4 = (threadgroup float4 *)(tg_k + kp * 132u + kk);
+        if (p_idx < max_n_pool) {
+            const uint phys_p = PAGED ? evq_paged_pool(page_table, p_idx, args.kpool) : p_idx;
+            device const half4 *kh4 = (device const half4 *)(idx_k_pooled + ulong(phys_p) * 128ul + kk);
+            dk4[0] = float4(kh4[0]);
+            dk4[1] = float4(kh4[1]);
+        } else {
+            dk4[0] = float4(0.0f);
+            dk4[1] = float4(0.0f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint b0 = sg * 8u;
+    if (b0 >= args.n_tok) return;
+    float tot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint h = 0u; h < 4u; ++h) {
+        simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        device const float *qb = idx_q_all + ulong(b0) * 512ul + ulong(h) * 128ul;
+        #pragma unroll
+        for (uint kk = 0u; kk < 128u; kk += 8u) {
+            simdgroup_matrix<float, 8, 8> mq, mk0, mk1;
+            simdgroup_load(mq, qb + kk, 512u);
+            simdgroup_load(mk0, tg_k + kk, 132u, ulong2(0), true);
+            simdgroup_load(mk1, tg_k + 8u * 132u + kk, 132u, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc0, mq, mk0, acc0);
+            simdgroup_multiply_accumulate(acc1, mq, mk1, acc1);
+        }
+        simdgroup_store(acc0, my_s + 0u, 16u);
+        simdgroup_store(acc1, my_s + 8u, 16u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) tot[u] += max(my_s[u * 32u + lane], 0.0f);
+        if (h < 3u) simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint u = 0u; u < 4u; ++u) {
+        const uint idx = u * 32u + lane;
+        const uint b = b0 + (idx >> 4u);
+        const uint p = p_base + (idx & 15u);
+        if (b < args.n_tok) {
+            const uint n_pool_b = (args.seq_pos0 + b + 1u) / args.kpool;
+            if (n_pool_b > args.n_top_pool && p < n_pool_b) {
+                pool_scores_all[ulong(b) * ulong(args.score_stride) + p] = tot[u] * args.scale;
+            }
+        }
+    }
+}
+template [[host_name("kernel_evon_qsa_idx_score_k128_5r")]] kernel void kernel_evon_qsa_idx_score_k128_5r_t<false>(
+    constant EvonQsaIdxScoreBatchArgs&, device const float*, device const half*, device float*, device const uint*, uint, uint, uint, uint);
+template [[host_name("kernel_evon_qsa_idx_score_k128_paged_5r")]] kernel void kernel_evon_qsa_idx_score_k128_5r_t<true>(
+    constant EvonQsaIdxScoreBatchArgs&, device const float*, device const half*, device float*, device const uint*, uint, uint, uint, uint);
+
 template <bool PAGED>
 inline void evq_gqa_grouped_v2_body(
         constant EvonQsaAttnBatchArgs &args,

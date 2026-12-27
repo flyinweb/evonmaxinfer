@@ -12355,7 +12355,10 @@ kernel void kernel_evon_hc_up_mix_q4_k_b1_s64(
 //              chunks instead of 3, parallel simd_sum inv_q/inv_k prepass).
 //              Verified 30L B=32: 3.093 -> 2.937 ms (-5.0%), diff_bits=0.
 // ===========================================================================
-kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512(
+// Stage 2C-5R: Templated snap support (HAS_SNAPS=true drops hoisted regs so
+// max_total_threads_per_threadgroup stays 512; verified 30L nt=6/ns=5: -3.7%, diff_bits=0).
+template <bool HAS_SNAPS>
+kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t(
         constant EvbGdnConvSsmArgs &args [[buffer(0)]],
         device const float *qkvz         [[buffer(1)]],
         device const float *ba           [[buffer(2)]],
@@ -12373,8 +12376,6 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512(
         uint tid   [[thread_index_in_threadgroup]],
         uint sg    [[simdgroup_index_in_threadgroup]],
         uint lane  [[thread_index_in_simdgroup]]) {
-    (void)conv_snap;
-    (void)ssm_snap;
     constexpr uint BT = 16u;
     constexpr uint N_SG = 16u, ROWS_PER_SG = 8u;
     const uint h = tg_id, n_k = args.n_k_heads, n_v = args.n_v_heads, D = args.head_dim;
@@ -12392,7 +12393,7 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512(
         qk_s0 = conv_in[qk_ch];
         qk_s1 = conv_in[conv_dim + qk_ch];
         qk_s2 = conv_in[2u * conv_dim + qk_ch];
-        qk_w = *(device const float4 *)(conv_w + ulong(qk_ch) * 4ul);
+        if (!HAS_SNAPS) qk_w = *(device const float4 *)(conv_w + ulong(qk_ch) * 4ul);
     }
     float v_s0 = 0.0f, v_s1 = 0.0f, v_s2 = 0.0f;
     float4 v_w = float4(0.0f);
@@ -12402,11 +12403,11 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512(
         v_s0 = conv_in[v_ch];
         v_s1 = conv_in[conv_dim + v_ch];
         v_s2 = conv_in[2u * conv_dim + v_ch];
-        v_w = *(device const float4 *)(conv_w + ulong(v_ch) * 4ul);
+        if (!HAS_SNAPS) v_w = *(device const float4 *)(conv_w + ulong(v_ch) * 4ul);
     }
-    const float dt_h = (tid == 0u) ? ssm_dt[h] : 0.0f;
-    const float a_h = (tid == 0u) ? ssm_a[h] : 0.0f;
-    const float sn_val = ssm_norm[(sg & 3u) * 32u + lane];
+    const float dt_h = (!HAS_SNAPS && tid == 0u) ? ssm_dt[h] : 0.0f;
+    const float a_h = (!HAS_SNAPS && tid == 0u) ? ssm_a[h] : 0.0f;
+    const float sn_val = (!HAS_SNAPS) ? ssm_norm[(sg & 3u) * 32u + lane] : 0.0f;
 
     device float *s_head = state + ulong(h) * 16384ul;
     float4 ls[ROWS_PER_SG];
@@ -12432,26 +12433,42 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512(
             device const float *ba_b = ba + ulong(b) * ulong(2u * n_v);
             if (tid < 256u) {
                 const float x3 = qz_b[qk_ch];
-                const float raw = evb_silu(dot(float4(qk_s0, qk_s1, qk_s2, x3), qk_w));
+                const float4 cw = HAS_SNAPS ? *(device const float4 *)(conv_w + ulong(qk_ch) * 4ul) : qk_w;
+                const float raw = evb_silu(dot(float4(qk_s0, qk_s1, qk_s2, x3), cw));
                 qk_s0 = qk_s1;
                 qk_s1 = qk_s2;
                 qk_s2 = x3;
                 if (tid < 128u) tg_q[bi][tid] = raw;
                 else            tg_k[bi][tid - 128u] = raw;
+                if (HAS_SNAPS && b < args.n_snaps && h < n_k) {
+                    device float *csp = conv_snap + ulong(b) * ulong(args.conv_snap_stride) + ulong(args.layer_conv_off);
+                    csp[qk_ch] = qk_s0;
+                    csp[conv_dim + qk_ch] = qk_s1;
+                    csp[2u * conv_dim + qk_ch] = qk_s2;
+                }
                 const float sq = simd_sum(raw * raw);
                 if (lane == 0u) tg_red[bi][sg] = sq;
             }
             if (tid < 128u) {
                 const float x3 = qz_b[v_ch];
-                tg_v[bi][tid] = evb_silu(dot(float4(v_s0, v_s1, v_s2, x3), v_w));
+                const float4 vw = HAS_SNAPS ? *(device const float4 *)(conv_w + ulong(v_ch) * 4ul) : v_w;
+                tg_v[bi][tid] = evb_silu(dot(float4(v_s0, v_s1, v_s2, x3), vw));
                 v_s0 = v_s1;
                 v_s1 = v_s2;
                 v_s2 = x3;
+                if (HAS_SNAPS && b < args.n_snaps) {
+                    device float *csp = conv_snap + ulong(b) * ulong(args.conv_snap_stride) + ulong(args.layer_conv_off);
+                    csp[v_ch] = v_s0;
+                    csp[conv_dim + v_ch] = v_s1;
+                    csp[2u * conv_dim + v_ch] = v_s2;
+                }
             }
             if (tid == 0u) {
                 tg_sc[bi][0] = evb_sigmoid(ba_b[h]);
-                const float xg = ba_b[n_v + h] + dt_h;
-                tg_sc[bi][1] = exp(((xg > 20.0f) ? xg : log(1.0f + exp(xg))) * a_h);
+                const float dt_v = HAS_SNAPS ? ssm_dt[h] : dt_h;
+                const float a_v = HAS_SNAPS ? ssm_a[h] : a_h;
+                const float xg = ba_b[n_v + h] + dt_v;
+                tg_sc[bi][1] = exp(((xg > 20.0f) ? xg : log(1.0f + exp(xg))) * a_v);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -12465,6 +12482,7 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint bi = 0u; bi < b_cnt; ++bi) {
+            const uint b = b0 + bi;
             const float inv_q = tg_inv[bi][0], inv_k = tg_inv[bi][1];
             const float beta = tg_sc[bi][0], g_exp = tg_sc[bi][1];
             const float4 k4 = (*(threadgroup const float4 *)(tg_k[bi] + (lane << 2u))) * inv_k;
@@ -12479,6 +12497,11 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512(
                 ls[r] = cur;
                 const float y = simd_sum(dot(cur, q4)) * scale;
                 if (lane == 0u) tg_v[bi][row] = y;
+                if (HAS_SNAPS && b < args.n_snaps) {
+                    device float *sp = ssm_snap + ulong(b) * ulong(args.ssm_snap_stride)
+                        + ulong(args.layer_ssm_off) + ulong(h) * 16384ul;
+                    *((device float4 *)(sp + row * 128u) + lane) = cur;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -12494,7 +12517,8 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512(
             const float inv = 1.0f / sqrt(tot / 128.0f + args.eps);
             const uint j = h * 128u + tid128;
             const float z = qkvz[ulong(b0 + bi) * ulong(args.qkvz_stride) + 8192u + j];
-            gdn_out[ulong(b0 + bi) * 4096ul + j] = (tg_v[bi][tid128] * inv) * sn_val * evb_sigmoid(z);
+            const float sn_v = HAS_SNAPS ? ssm_norm[tid128] : sn_val;
+            gdn_out[ulong(b0 + bi) * 4096ul + j] = (tg_v[bi][tid128] * inv) * sn_v * evb_sigmoid(z);
         }
         if (b0 + BT < nt) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -12514,6 +12538,10 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512(
         *((device float4 *)(s_head + (r * N_SG + sg) * 128u) + lane) = ls[r];
     }
 }
+template [[host_name("kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512")]] kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t<false>(
+    constant EvbGdnConvSsmArgs&, device const float*, device const float*, device const float*, device float*, device const float*, device const float*, device const float*, device const float*, device float*, device float*, device float*, device float*, uint, uint, uint, uint);
+template [[host_name("kernel_evon_gdn_conv_ssm_evdn_v6_bt16_snap_t512")]] kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t<true>(
+    constant EvbGdnConvSsmArgs&, device const float*, device const float*, device const float*, device float*, device const float*, device const float*, device const float*, device const float*, device float*, device float*, device float*, device float*, uint, uint, uint, uint);
 
 // ===========================================================================
 // Stage 2C-5N: Strictly 0.000e0 Q4_K 16x8_k128 direct-X (8.45 KiB, 3 TGs/core!)

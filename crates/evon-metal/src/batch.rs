@@ -369,6 +369,7 @@ mod macos {
         pub gdn_conv_ssm_evdn_v4b_t512: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v5_pipe12_t512: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v6_bt16_t512: ComputePipelineState,
+        pub gdn_conv_ssm_evdn_v6_bt16_snap_t512: ComputePipelineState,
         pub gdn_evdn_batch: ComputePipelineState,
         pub gdn_evdn_ssm_out_b1: ComputePipelineState,
         pub gdn_evdn_ssm_out_b2: ComputePipelineState,
@@ -563,6 +564,9 @@ mod macos {
                     "kernel_evon_gdn_conv_ssm_evdn_v5_pipe12_t512",
                 )?,
                 gdn_conv_ssm_evdn_v6_bt16_t512: p("kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512")?,
+                gdn_conv_ssm_evdn_v6_bt16_snap_t512: p(
+                    "kernel_evon_gdn_conv_ssm_evdn_v6_bt16_snap_t512",
+                )?,
                 gdn_evdn_batch: p("kernel_evon_gdn_evdn_batch")?,
                 gdn_evdn_ssm_out_b1: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b1")?,
                 gdn_evdn_ssm_out_b2: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b2")?,
@@ -1205,6 +1209,13 @@ mod macos {
         ) {
             let (pso, tpg) = if args.n_tok >= 3 && args.n_snaps == 0 {
                 (&self.gdn_conv_ssm_evdn_v6_bt16_t512, 512u64)
+            } else if args.n_tok >= 5
+                && self
+                    .gdn_conv_ssm_evdn_v6_bt16_snap_t512
+                    .max_total_threads_per_threadgroup()
+                    >= 512
+            {
+                (&self.gdn_conv_ssm_evdn_v6_bt16_snap_t512, 512u64)
             } else if args.n_tok >= 3 {
                 (&self.gdn_conv_ssm_evdn_v4b_t512, 512u64)
             } else if use_1024
@@ -2865,7 +2876,16 @@ mod macos {
                             scale: 1.0 / 128.0f32.sqrt(),
                         };
                         if let Some(pt) = pt_buf {
-                            if nt >= 16 && max_n_pool_idx >= 3072 {
+                            if nt >= 16 && nt.is_multiple_of(8) {
+                                qsa_ple.encode_qsa_idx_score_k128_paged_5r(
+                                    enc,
+                                    &score_args,
+                                    (&batch.idx_q, 0),
+                                    (pooled_buf, qs * pooled_layer_bytes),
+                                    (&batch.idx_scores, 0),
+                                    (pt, 0),
+                                );
+                            } else if nt >= 16 && max_n_pool_idx >= 3072 {
                                 qsa_ple.encode_qsa_idx_score_mma32_paged(
                                     enc,
                                     &score_args,
@@ -2893,6 +2913,14 @@ mod macos {
                                     (pt, 0),
                                 );
                             }
+                        } else if nt >= 16 && nt.is_multiple_of(8) {
+                            qsa_ple.encode_qsa_idx_score_k128_5r(
+                                enc,
+                                &score_args,
+                                (&batch.idx_q, 0),
+                                (pooled_buf, qs * pooled_layer_bytes),
+                                (&batch.idx_scores, 0),
+                            );
                         } else if nt >= 16 && max_n_pool_idx >= 3072 {
                             qsa_ple.encode_qsa_idx_score_mma32(
                                 enc,
@@ -4303,8 +4331,8 @@ mod macos {
                     (&mb.exp_w, (b * 16 * 4) as u64),
                     (&mb.blk_out, bo_off),
                     (&mb.blk_out, bo_off),
-                    64,
-                    256,
+                    76,
+                    128,
                 );
             }
             b1(enc, &mb.blk_out);
@@ -5099,7 +5127,16 @@ mod macos {
                             scale: 1.0 / 128.0f32.sqrt(),
                         };
                         if paged_kv.is_some() {
-                            if run.len >= 16 && run_n_pool >= 3072 {
+                            if run.len >= 16 && run.len.is_multiple_of(8) {
+                                qsa_ple.encode_qsa_idx_score_k128_paged_5r(
+                                    enc,
+                                    &score_args,
+                                    (&batch.idx_q, off * 512 * 4),
+                                    (pooled_buf, qs * pooled_layer_bytes),
+                                    (&batch.idx_scores, off * (batch.n_pools_max as u64) * 4),
+                                    (&slot.page_table, 0),
+                                );
+                            } else if run.len >= 16 && run_n_pool >= 3072 {
                                 qsa_ple.encode_qsa_idx_score_mma32_paged(
                                     enc,
                                     &score_args,
@@ -5127,6 +5164,14 @@ mod macos {
                                     (&slot.page_table, 0),
                                 );
                             }
+                        } else if run.len >= 16 && run.len.is_multiple_of(8) {
+                            qsa_ple.encode_qsa_idx_score_k128_5r(
+                                enc,
+                                &score_args,
+                                (&batch.idx_q, off * 512 * 4),
+                                (pooled_buf, qs * pooled_layer_bytes),
+                                (&batch.idx_scores, off * (batch.n_pools_max as u64) * 4),
+                            );
                         } else if run.len >= 16 && run_n_pool >= 3072 {
                             qsa_ple.encode_qsa_idx_score_mma32(
                                 enc,
@@ -10749,6 +10794,141 @@ mod tests {
                 0.0,
                 "gdn v5_pipe12 co nt={nt}"
             );
+        }
+    }
+
+    #[test]
+    fn stage2c5r_gdn_v6_snap_bit_exact() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        assert!(
+            bt.gdn_conv_ssm_evdn_v6_bt16_snap_t512
+                .max_total_threads_per_threadgroup()
+                >= 512,
+            "v6_bt16_snap_t512 must fit 512 threads/TG"
+        );
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+        let mut seed = 0x52C5_9D40_1234_ABCDu64;
+        let mut rf = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (((seed >> 32) & 0xFFFF) as f32 / 65535.0) - 0.5
+        };
+        let n_k = 16usize;
+        let n_v = 32usize;
+        let d = 128usize;
+        let conv_dim = 2 * n_k * d + n_v * d;
+        let qkvz_stride = 12_288usize;
+        let fill = |n: usize, s: f32, r: &mut dyn FnMut() -> f32| {
+            let v: Vec<f32> = (0..n).map(|_| r() * s).collect();
+            dev.new_buffer_with_data(v.as_ptr().cast(), (n * 4) as u64, opts)
+        };
+        let b_ci = fill(3 * conv_dim, 0.2, &mut rf);
+        let b_cw = fill(conv_dim * 4, 0.2, &mut rf);
+        let b_dt = fill(n_v, 0.2, &mut rf);
+        let b_a = fill(n_v, 0.2, &mut rf);
+        let b_sn = fill(d, 0.5, &mut rf);
+        let b_st0 = fill(n_v * d * d, 0.05, &mut rf);
+        for (nt, ns) in [(5u32, 4u32), (6u32, 5u32)] {
+            let b_qz = fill(nt as usize * qkvz_stride, 0.2, &mut rf);
+            let b_ba = fill(nt as usize * 2 * n_v, 0.2, &mut rf);
+            let b_co_r = dev.new_buffer((3 * conv_dim * 4) as u64, opts);
+            let b_co_t = dev.new_buffer((3 * conv_dim * 4) as u64, opts);
+            let b_st_r = dev.new_buffer((n_v * d * d * 4) as u64, opts);
+            let b_st_t = dev.new_buffer((n_v * d * d * 4) as u64, opts);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    b_st0.contents().cast::<u8>(),
+                    b_st_r.contents().cast::<u8>(),
+                    n_v * d * d * 4,
+                );
+                std::ptr::copy_nonoverlapping(
+                    b_st0.contents().cast::<u8>(),
+                    b_st_t.contents().cast::<u8>(),
+                    n_v * d * d * 4,
+                );
+            }
+            let b_go_r = dev.new_buffer((nt as usize * n_v * d * 4) as u64, opts);
+            let b_go_t = dev.new_buffer((nt as usize * n_v * d * 4) as u64, opts);
+            let cs_stride = 3 * conv_dim;
+            let ss_stride = n_v * d * d;
+            let b_cs_r = dev.new_buffer((ns as usize * cs_stride * 4) as u64, opts);
+            let b_cs_t = dev.new_buffer((ns as usize * cs_stride * 4) as u64, opts);
+            let b_ss_r = dev.new_buffer((ns as usize * ss_stride * 4) as u64, opts);
+            let b_ss_t = dev.new_buffer((ns as usize * ss_stride * 4) as u64, opts);
+            let args = EvbGdnConvSsmArgs {
+                n_tok: nt,
+                n_k_heads: n_k as u32,
+                n_v_heads: n_v as u32,
+                head_dim: d as u32,
+                qkvz_stride: qkvz_stride as u32,
+                n_snaps: ns,
+                conv_snap_stride: cs_stride as u32,
+                ssm_snap_stride: ss_stride as u32,
+                layer_conv_off: 0,
+                layer_ssm_off: 0,
+                eps: 1e-6,
+                _pad0: 0,
+            };
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            for (pso, co, st, go, cs, ss) in [
+                (
+                    &bt.gdn_conv_ssm_evdn_v4b_t512,
+                    &b_co_r,
+                    &b_st_r,
+                    &b_go_r,
+                    &b_cs_r,
+                    &b_ss_r,
+                ),
+                (
+                    &bt.gdn_conv_ssm_evdn_v6_bt16_snap_t512,
+                    &b_co_t,
+                    &b_st_t,
+                    &b_go_t,
+                    &b_cs_t,
+                    &b_ss_t,
+                ),
+            ] {
+                enc.set_compute_pipeline_state(pso);
+                enc.set_bytes(
+                    0,
+                    std::mem::size_of::<EvbGdnConvSsmArgs>() as u64,
+                    (&args as *const EvbGdnConvSsmArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&b_qz), 0);
+                enc.set_buffer(2, Some(&b_ba), 0);
+                enc.set_buffer(3, Some(&b_ci), 0);
+                enc.set_buffer(4, Some(co), 0);
+                enc.set_buffer(5, Some(&b_cw), 0);
+                enc.set_buffer(6, Some(&b_dt), 0);
+                enc.set_buffer(7, Some(&b_a), 0);
+                enc.set_buffer(8, Some(&b_sn), 0);
+                enc.set_buffer(9, Some(st), 0);
+                enc.set_buffer(10, Some(go), 0);
+                enc.set_buffer(11, Some(cs), 0);
+                enc.set_buffer(12, Some(ss), 0);
+                enc.dispatch_thread_groups(MTLSize::new(n_v as u64, 1, 1), MTLSize::new(512, 1, 1));
+            }
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let assert_eq_u32 =
+                |a: &metal::BufferRef, b: &metal::BufferRef, len: usize, tag: &str| unsafe {
+                    let sa = std::slice::from_raw_parts(a.contents().cast::<u32>(), len);
+                    let sb = std::slice::from_raw_parts(b.contents().cast::<u32>(), len);
+                    assert_eq!(
+                        sa, sb,
+                        "5R gdn v6_snap {tag} nt={nt} ns={ns} must be bit-exact"
+                    );
+                };
+            assert_eq_u32(&b_go_r, &b_go_t, nt as usize * n_v * d, "out");
+            assert_eq_u32(&b_co_r, &b_co_t, 3 * conv_dim, "cout");
+            assert_eq_u32(&b_st_r, &b_st_t, n_v * d * d, "st");
+            assert_eq_u32(&b_cs_r, &b_cs_t, ns as usize * cs_stride, "csnap");
+            assert_eq_u32(&b_ss_r, &b_ss_t, ns as usize * ss_stride, "ssnap");
         }
     }
 

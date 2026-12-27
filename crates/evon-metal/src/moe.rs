@@ -6589,8 +6589,12 @@ pub fn iq1_b01_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
         (2, 19) => Some(("p81h_i2_r32", 76)),
         (2..=4, 29) => Some(("p81h_qpipe_r16", 96)),
         (3 | 4, 19) => Some(("p81h_i2_r16", 96)),
-        (5..=8, 19) => Some(("p81h_i2_r32", 57)),
-        (5..=8, 29) => Some(("p81h_qpipe_r32", 57)),
+        (5, 19) => Some(("p81h_i2_r32", 64)),
+        (5, 29) => Some(("p81h_qpipe_r32", 64)),
+        (6, 19) => Some(("p81h_i2_r32", 48)),
+        (6, 29) => Some(("p81h_qpipe_r32", 48)),
+        (7 | 8, 19) => Some(("p81h_i2_r32", 57)),
+        (7 | 8, 29) => Some(("p81h_qpipe_r32", 57)),
         (_, 19) => Some(("p81h_i2_r32", 38)),
         (_, 29) => Some(("p81h_qpipe_r32", 48)),
         _ => None,
@@ -6627,9 +6631,12 @@ pub fn iq2_algsgn_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)
         return None;
     }
     match n_tok {
-        1 | 4 => Some(("pre_sp_r16", 128)),
+        1 => Some(("pre_sp_r16", 128)),
         2 | 3 => Some(("pre_i2_r16", 128)),
-        5..=8 => Some(("pre_sp_r32", 57)),
+        4 => Some(("pre_sp_r16", 96)),
+        5 => Some(("pre_sp_r32", 64)),
+        6 => Some(("pre_sp_r32", 48)),
+        7 | 8 => Some(("pre_sp_r32", 57)),
         _ => Some(("pre_sp_r32", 38)),
     }
 }
