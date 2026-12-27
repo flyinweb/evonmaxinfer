@@ -4888,17 +4888,22 @@ mod tests {
     }
 }
 
-/// Stage 2C-4T: Optimal 4 KiB 2-bit `{0,1,2}` zero-`i2f` `tg_b01_exact` (`0.000e0` bit-exact)
+/// Stage 2C-4T/4U: Optimal 4 KiB 2-bit `{0,1,2}` zero-`i2f` `tg_b01_exact` (`0.000e0` bit-exact)
 /// MoE `gate+up+SiLU` config for `IQ1_S` (19) and `IQ1_M` (29) across `B = 1..=32`.
 /// Returns `None` for `IQ2_XXS` (16).
 #[must_use]
 pub fn iq1_b01_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
     match (n_tok, dtype) {
         (1, 19) => Some(("tg_b01_exact_t256", 64)),
-        (1, 29) => Some(("tg_b01_exact_t256", 128)),
-        (2..=8, 19 | 29) => Some(("tg_b01_exact_r16", 128)),
-        (_, 19) => Some(("tg_b01_exact_r16", 64)),
-        (_, 29) => Some(("tg_b01_exact_r16", 128)),
+        (1, 29) => Some(("tg_b01_exact_t256", 76)),
+        (2, 19) => Some(("tg_b01_exact_r16", 96)),
+        (2, 29) => Some(("tg_b01_exact_r16", 128)),
+        (3, 19 | 29) => Some(("tg_b01_exact_r16", 96)),
+        (4, 19) => Some(("tg_b01_exact_r16", 96)),
+        (4, 29) => Some(("tg_b01_exact_r16", 128)),
+        (5..=8, 19) => Some(("tg_b01_exact_r16", 96)),
+        (5..=8, 29) => Some(("tg_b01_exact_r16", 114)),
+        (_, 19 | 29) => Some(("tg_b01_exact_r16", 76)),
         _ => None,
     }
 }
@@ -4914,7 +4919,7 @@ pub fn moe_dn_ng(n_tok: usize) -> u64 {
     }
 }
 
-/// Stage 2C-4S: Optimal zero-SRAM algebraic-`KSIGNS` (`h4_algsgn`, `0.000e0` bit-exact)
+/// Stage 2C-4S/4U: Optimal zero-SRAM algebraic-`KSIGNS` (`h4_algsgn`, `0.000e0` bit-exact)
 /// MoE `gate+up+SiLU` config for `IQ2_XXS` (16). Returns `None` when `tg_cur` wins (`B=2`).
 #[must_use]
 pub fn iq2_algsgn_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
@@ -4922,10 +4927,12 @@ pub fn iq2_algsgn_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)
         return None;
     }
     match n_tok {
-        1 => Some(("h4_t256", 128)),
+        1 => Some(("h4_t256", 64)),
         2 => None,
-        3..=8 => Some(("h4_r16", 128)),
-        _ => Some(("h4_t64", 128)),
+        3 => Some(("h4_r16", 96)),
+        4 => Some(("h4_r16", 128)),
+        5..=8 => Some(("h4_r16", 114)),
+        _ => Some(("h4_t64", 76)),
     }
 }
 
