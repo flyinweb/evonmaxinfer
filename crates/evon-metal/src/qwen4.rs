@@ -669,6 +669,8 @@ pub struct QsaPlePipelines {
     pub qsa_selvec_top512_1tg: ComputePipelineState,
     /// Stage 2C-4X nibble-skip + fused single-pass `gt/eq` emit `SelectionVector` builder.
     pub qsa_selvec_top512_1tg_fast: ComputePipelineState,
+    /// Stage 2C-5F: 256-bucket (8-bit) radix `SelectionVector` (`tpg=1024`, `float4`, `0` mismatches).
+    pub qsa_selvec_top512_1tg_r256_t1024: ComputePipelineState,
     /// Split-KV Flash-Decoding GQA (`F16` or `HyperHadamard-256 + Q4_0`).
     pub qsa_gqa_decode: ComputePipelineState,
     /// Shared-KV grouped GQA Flash-Decoding (loads K & V once per 8 query heads).
@@ -770,6 +772,7 @@ impl QsaPlePipelines {
             qsa_selvec_top512: make("kernel_evon_qsa_selvec_top512")?,
             qsa_selvec_top512_1tg: make("kernel_evon_qsa_selvec_top512_1tg")?,
             qsa_selvec_top512_1tg_fast: make("kernel_evon_qsa_selvec_top512_1tg_fast")?,
+            qsa_selvec_top512_1tg_r256_t1024: make("kernel_evon_qsa_selvec_top512_1tg_r256_t1024")?,
             qsa_gqa_decode: make("kernel_evon_qsa_gqa_decode")?,
             qsa_gqa_grouped: make("kernel_evon_qsa_gqa_grouped")?,
             qsa_gqa_grouped_v2: make("kernel_evon_qsa_gqa_grouped_v2")?,
@@ -1736,12 +1739,13 @@ impl QsaPlePipelines {
         scores_all: (&BufferRef, u64),
         out_sel_all: (&BufferRef, u64),
     ) {
-        let use_fast = args.n_tok == 1 || (args.seq_pos0 + args.n_tok) / args.kpool >= 1536;
-        enc.set_compute_pipeline_state(if use_fast {
-            &self.qsa_selvec_top512_1tg_fast
+        let use_r256 = args.n_tok == 1 || (args.seq_pos0 + args.n_tok) / args.kpool >= 512;
+        let (pso, tpg) = if use_r256 {
+            (&self.qsa_selvec_top512_1tg_r256_t1024, 1024u64)
         } else {
-            &self.qsa_selvec_top512_1tg
-        });
+            (&self.qsa_selvec_top512_1tg, 256u64)
+        };
+        enc.set_compute_pipeline_state(pso);
         enc.set_bytes(
             0,
             mem::size_of::<QsaSelBatchArgs>() as u64,
@@ -1751,7 +1755,7 @@ impl QsaPlePipelines {
         enc.set_buffer(2, Some(out_sel_all.0), out_sel_all.1);
         enc.dispatch_thread_groups(
             MTLSize::new(u64::from(args.n_tok), 1, 1),
-            MTLSize::new(256, 1, 1),
+            MTLSize::new(tpg, 1, 1),
         );
     }
 
@@ -6379,6 +6383,66 @@ mod tests {
                         a.iter().zip(b.iter()).filter(|(x, y)| x != y).count(),
                         0,
                         "selvec_fast mismatch n_pool={n_pool} mode={mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stage2c5f_selvec_r256_t1024_bit_exact() {
+        let ctx = crate::EvonMetalContext::new().expect("Metal context");
+        let qp = ctx.qsa_ple();
+        let dev = ctx.device();
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+        for n_pool in [513usize, 600, 1024, 4096, 16384] {
+            for mode in [0u32, 1, 2] {
+                let scores: Vec<f32> = (0..n_pool)
+                    .map(|i| match mode {
+                        0 => ((i as f32 * 0.137).sin() * 12.34) + ((i as f32 * 0.011).cos() * 3.21),
+                        1 => ((i * 37) % 13) as f32 - 6.0,
+                        _ => -1.25,
+                    })
+                    .collect();
+                let args = QsaSelBatchArgs {
+                    seq_pos0: (n_pool * 4 - 1) as u32,
+                    kpool: 4,
+                    n_top_pool: 512,
+                    n_tok: 1,
+                    score_stride: n_pool as u32,
+                    sel_stride: 2080,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let b_sc =
+                    dev.new_buffer_with_data(scores.as_ptr().cast(), (n_pool * 4) as u64, opts);
+                let run_s = |pso: &metal::ComputePipelineState, tpg: u64| {
+                    let b_sel = dev.new_buffer(2080 * 4, opts);
+                    let cb = ctx.queue().new_command_buffer();
+                    let enc = cb.new_compute_command_encoder();
+                    enc.set_compute_pipeline_state(pso);
+                    enc.set_bytes(
+                        0,
+                        mem::size_of::<QsaSelBatchArgs>() as u64,
+                        (&args as *const QsaSelBatchArgs).cast(),
+                    );
+                    enc.set_buffer(1, Some(&b_sc), 0);
+                    enc.set_buffer(2, Some(&b_sel), 0);
+                    enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(tpg, 1, 1));
+                    enc.end_encoding();
+                    cb.commit();
+                    cb.wait_until_completed();
+                    b_sel
+                };
+                let a_buf = run_s(&qp.qsa_selvec_top512_1tg_fast, 256);
+                let b_buf = run_s(&qp.qsa_selvec_top512_1tg_r256_t1024, 1024);
+                unsafe {
+                    let a = std::slice::from_raw_parts(a_buf.contents().cast::<i32>(), 2080);
+                    let b = std::slice::from_raw_parts(b_buf.contents().cast::<i32>(), 2080);
+                    assert_eq!(
+                        a.iter().zip(b.iter()).filter(|(x, y)| x != y).count(),
+                        0,
+                        "selvec_r256_t1024 mismatch n_pool={n_pool} mode={mode}"
                     );
                 }
             }
