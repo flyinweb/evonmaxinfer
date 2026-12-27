@@ -5318,22 +5318,30 @@ pub fn iq1_b01_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
     }
 }
 
-/// Stage 2C-4T/5E: 38-core M2 Max wave-aligned `moe_dn` threadgroup count (`0.000e0` bit-exact).
-/// At `B>=17`, `ng=32` pairs with `dn_iq2_xxs_r64` for exact 1-pass `2048`-row coverage (zero loop-back barrier).
+/// Stage 2C-4T/5E/5I: 38-core M2 Max wave-aligned `moe_dn` threadgroup count (`0.000e0` bit-exact).
+/// At `B>=17`, `IQ2_XXS` (`16`) uses `dn_iq2_xxs_r64 @ 24` and `IQ2_XS` (`17`) uses `dn_iq2_xs_r32 @ 48`.
 #[must_use]
-pub fn moe_dn_ng(n_tok: usize) -> u64 {
-    match n_tok {
-        1 => 128,
-        2 => 76,
-        3 => 48,
-        4 => 96,
-        5..=16 => 48,
+pub fn moe_dn_ng_dt(n_tok: usize, dtype: u32) -> u64 {
+    match (n_tok, dtype) {
+        (1, _) => 128,
+        (2, _) => 76,
+        (3, _) => 48,
+        (4, _) => 96,
+        (5..=16, _) => 48,
+        (_, 16) => 24,
+        (_, 17) => 48,
         _ => 32,
     }
 }
 
-/// Stage 2C-4S/5B: Optimal zero-SRAM algebraic-`KSIGNS` (`h4_algsgn` / `p81h`, `0.000e0` bit-exact)
-/// MoE `gate+up+SiLU` config for `IQ2_XXS` (16). Returns `None` when `tg_cur` wins (`B=2`).
+/// Stage 2C-4T/5E: 38-core M2 Max wave-aligned `moe_dn` threadgroup count (dtype-agnostic fallback).
+#[must_use]
+pub fn moe_dn_ng(n_tok: usize) -> u64 {
+    moe_dn_ng_dt(n_tok, 0)
+}
+
+/// Stage 2C-4S/5B/5I: Optimal zero-SRAM algebraic-`KSIGNS` (`h4_algsgn` / `p81h`, `0.000e0` bit-exact
+/// vs `h4_*` family) MoE `gate+up+SiLU` config for `IQ2_XXS` (16).
 #[must_use]
 pub fn iq2_algsgn_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
     if dtype != 16 {
@@ -5341,20 +5349,22 @@ pub fn iq2_algsgn_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)
     }
     match n_tok {
         1 => Some(("h4_t256", 64)),
-        2 => None,
+        2 => Some(("h4_r16", 128)),
         3 => Some(("h4_r16", 96)),
         4 => Some(("h4_r16", 128)),
         5..=8 => Some(("p81h_r16", 96)),
-        _ => Some(("p81h_r16", 38)),
+        _ => Some(("p81h_r16", 76)),
     }
 }
 
-/// Stage 2C-4S: Optimal zero-SRAM algebraic-`KSIGNS` (`h4_algsgn`, `0.000e0` bit-exact)
-/// MoE `down` config (`B=3` wins `-0.115 ms`). Returns `None` for other `B` where `tg_cur` wins.
+/// Stage 2C-4S/5I: Optimal zero-SRAM algebraic-`KSIGNS` (`h4_algsgn`, `0.000e0` bit-exact)
+/// MoE `down` config (`B=3` wins `-0.064..-0.092 ms` interleaved vs `encode_down_merge_batch`).
 #[must_use]
 pub fn iq2_algsgn_dn_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
-    let _ = (n_tok, dtype);
-    None
+    match (n_tok, dtype) {
+        (3, 16 | 17) => Some(("h4_r16", 96)),
+        _ => None,
+    }
 }
 
 /// Stage 2C-4R: Optimal zero-LUT-init `constant EVON_IQ1S_GRID_GPU` MoE `gate+up+SiLU` config

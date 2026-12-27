@@ -3341,8 +3341,9 @@ mod macos {
                     _pad: 0,
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
-                let dn_ng = crate::moe::moe_dn_ng(n_tok);
-                if let Some((a_var, _)) = crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype)
+                let dn_ng = crate::moe::moe_dn_ng_dt(n_tok, desc.moe_down_dtype);
+                if let Some((a_var, a_ng)) =
+                    crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype)
                 {
                     moe.encode_down_merge_algsgn_batch(
                         enc,
@@ -3355,7 +3356,7 @@ mod macos {
                         (&batch.blk_out, 0),
                         (&batch.blk_out, 0),
                         nt,
-                        dn_ng,
+                        a_ng,
                     );
                 } else if n_tok == 1 || (3..=4).contains(&n_tok) {
                     moe.encode_down_merge_batch(
@@ -5544,8 +5545,8 @@ mod macos {
                 _pad: 0,
                 expert_bytes: desc.moe_down_exp_bytes,
             };
-            let dn_ng = crate::moe::moe_dn_ng(n_tok);
-            if let Some((a_var, _)) = crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype) {
+            let dn_ng = crate::moe::moe_dn_ng_dt(n_tok, desc.moe_down_dtype);
+            if let Some((a_var, a_ng)) = crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype) {
                 moe.encode_down_merge_algsgn_batch(
                     enc,
                     a_var,
@@ -5557,7 +5558,7 @@ mod macos {
                     (&batch.blk_out, 0),
                     (&batch.blk_out, 0),
                     nt,
-                    dn_ng,
+                    a_ng,
                 );
             } else if n_tok == 1 || (3..=4).contains(&n_tok) {
                 moe.encode_down_merge_batch(

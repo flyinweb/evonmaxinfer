@@ -1159,8 +1159,8 @@ fn main() {
                     _pad: 0,
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
-                let dn_ng = evon_metal::moe::moe_dn_ng(nt as usize);
-                if let Some((a_var, _)) =
+                let dn_ng = evon_metal::moe::moe_dn_ng_dt(nt as usize, desc.moe_down_dtype);
+                if let Some((a_var, a_ng)) =
                     evon_metal::moe::iq2_algsgn_dn_cfg(nt as usize, desc.moe_down_dtype)
                 {
                     moe.encode_down_merge_algsgn_batch(
@@ -1174,7 +1174,7 @@ fn main() {
                         (&batch.blk_out, 0),
                         (&batch.blk_out, 0),
                         nt,
-                        dn_ng,
+                        a_ng,
                     );
                 } else if nt <= 4 {
                     moe.encode_down_merge_batch(
