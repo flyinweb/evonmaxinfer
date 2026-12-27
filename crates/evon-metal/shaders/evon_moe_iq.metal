@@ -9359,7 +9359,7 @@ kernel void kernel_evon_moe_gu_iq1_s_split_5o_t(
     }
 }
 
-struct EvonMoeDnM421Args {
+struct EvonMoeDnCapArgs {
     uint n_embd;
     uint n_ff;
     uint top_k;
@@ -9367,14 +9367,16 @@ struct EvonMoeDnM421Args {
     uint64_t expert_bytes;
 };
 
-// Overflow-safe deterministic 1-TG 256-thread sort partitioning (tok, slot) hits into M=4 / M=2 / M=1.
-// Fixed 256B-aligned layout inside moe_grp (8192 B, uses first 4912 B):
-//   +0    e4[64]  | +256  p4[256]
-//   +1280 e2[128] | +1792 p2[256]
-//   +2816 e1[256] | +3840 p1[256]
-//   +4864 ind[3*4] ({ng, n4, 1, 0}, {ng, n2, 1, 0}, {ng, n1, 1, 0})
-kernel void kernel_evon_moe_m421_sort_5o(
-        constant uint4 &ps_args    [[buffer(0)]], // (n_tok, top_k, ng, _pad)
+// ===========================================================================
+// Stage 2C-5P: Strictly 0.000e0 capped L1-hot M=2 + register-only M=1 MoE DN
+//              for IQ2_XXS (32L, 6 KiB SRAM) and IQ2_XS (8L, 10 KiB SRAM).
+//   Fixed 256B-aligned layout inside batch.moe_grp (8192 B, uses first 5152 B):
+//     +0    pks_p[256] (1024 B) | +1024 ed_p[128] (uint4, 2048 B)
+//     +3072 e1[256]    (1024 B) | +4096 p1[256]   (1024 B)
+//     +5120 ind[2*4]   (32 B: {ng, n_ed, 1, 0}, {ng, n1, 1, 0})
+// ===========================================================================
+kernel void kernel_evon_moe_cap_sort_5p(
+        constant uint4 &ps_args    [[buffer(0)]], // (n_tok, top_k, ng, cap)
         device const uint *exp_ids [[buffer(1)]],
         device uint *moe_grp       [[buffer(2)]],
         uint tid  [[thread_index_in_threadgroup]],
@@ -9384,12 +9386,13 @@ kernel void kernel_evon_moe_m421_sort_5o(
     threadgroup uint pref[256];
     threadgroup uint sorted_pk[256];
     threadgroup uint sg_sum[8];
-    threadgroup uint sg_4[8];
-    threadgroup uint sg_2[8];
+    threadgroup uint sg_p[8];
+    threadgroup uint sg_ed[8];
     threadgroup uint sg_1[8];
     atomic_store_explicit(&cnt[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint n_total = ps_args.x * ps_args.y;
+    const uint cap = ps_args.w;
     const uint tok = tid >> 3u, slot = tid & 7u;
     uint eid = 0u, local_off = 0u;
     if (tid < n_total) {
@@ -9398,38 +9401,39 @@ kernel void kernel_evon_moe_m421_sort_5o(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint c = atomic_load_explicit(&cnt[tid], memory_order_relaxed);
-    const uint n4_e = c >> 2u, n2_e = (c >> 1u) & 1u, n1_e = c & 1u;
+    const uint np_e = c >> 1u;
+    const uint n_ed_e = (np_e + cap - 1u) / cap;
+    const uint n1_e = c & 1u;
     const uint sp = simd_prefix_exclusive_sum(c), st = simd_sum(c);
-    const uint sp4 = simd_prefix_exclusive_sum(n4_e), st4 = simd_sum(n4_e);
-    const uint sp2 = simd_prefix_exclusive_sum(n2_e), st2 = simd_sum(n2_e);
+    const uint spp = simd_prefix_exclusive_sum(np_e), stp = simd_sum(np_e);
+    const uint sped = simd_prefix_exclusive_sum(n_ed_e), sted = simd_sum(n_ed_e);
     const uint sp1 = simd_prefix_exclusive_sum(n1_e), st1 = simd_sum(n1_e);
     if (lane == 0u) {
         sg_sum[sg] = st;
-        sg_4[sg] = st4;
-        sg_2[sg] = st2;
+        sg_p[sg] = stp;
+        sg_ed[sg] = sted;
         sg_1[sg] = st1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
         const uint sv = (lane < 8u) ? sg_sum[lane] : 0u;
-        const uint v4 = (lane < 8u) ? sg_4[lane] : 0u;
-        const uint v2 = (lane < 8u) ? sg_2[lane] : 0u;
+        const uint pv = (lane < 8u) ? sg_p[lane] : 0u;
+        const uint ev = (lane < 8u) ? sg_ed[lane] : 0u;
         const uint v1 = (lane < 8u) ? sg_1[lane] : 0u;
         const uint sgp = simd_prefix_exclusive_sum(sv);
-        const uint p4g = simd_prefix_exclusive_sum(v4);
-        const uint p2g = simd_prefix_exclusive_sum(v2);
-        const uint p1g = simd_prefix_exclusive_sum(v1);
+        const uint pgp = simd_prefix_exclusive_sum(pv);
+        const uint egp = simd_prefix_exclusive_sum(ev);
+        const uint g1p = simd_prefix_exclusive_sum(v1);
         if (lane < 8u) {
             sg_sum[lane] = sgp;
-            sg_4[lane] = p4g;
-            sg_2[lane] = p2g;
-            sg_1[lane] = p1g;
+            sg_p[lane] = pgp;
+            sg_ed[lane] = egp;
+            sg_1[lane] = g1p;
         }
         if (lane == 7u) {
-            device uint *ind = moe_grp + 1216u;
-            ind[0] = ps_args.z; ind[1] = p4g + v4; ind[2] = 1u; ind[3] = 0u;
-            ind[4] = ps_args.z; ind[5] = p2g + v2; ind[6] = 1u; ind[7] = 0u;
-            ind[8] = ps_args.z; ind[9] = p1g + v1; ind[10] = 1u; ind[11] = 0u;
+            device uint *ind = moe_grp + 1280u;
+            ind[0] = ps_args.z; ind[1] = egp + ev; ind[2] = 1u; ind[3] = 0u;
+            ind[4] = ps_args.z; ind[5] = g1p + v1; ind[6] = 1u; ind[7] = 0u;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -9439,103 +9443,166 @@ kernel void kernel_evon_moe_m421_sort_5o(
     if (tid < n_total) sorted_pk[pref[eid] + local_off] = (tok << 8u) | slot;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device uint *e4 = moe_grp + 0u, *p4 = moe_grp + 64u;
-    device uint *e2 = moe_grp + 320u, *p2 = moe_grp + 448u;
-    device uint *e1 = moe_grp + 704u, *p1 = moe_grp + 960u;
-    uint cur = base;
-    const uint o4 = sg_4[sg] + sp4;
-    for (uint j = 0u; j < n4_e; ++j) {
-        e4[o4 + j] = tid;
-        const uint po = (o4 + j) * 4u;
-        p4[po + 0u] = sorted_pk[cur + 0u];
-        p4[po + 1u] = sorted_pk[cur + 1u];
-        p4[po + 2u] = sorted_pk[cur + 2u];
-        p4[po + 3u] = sorted_pk[cur + 3u];
-        cur += 4u;
-    }
-    if (n2_e != 0u) {
-        const uint o2 = sg_2[sg] + sp2;
-        e2[o2] = tid;
-        p2[o2 * 2u + 0u] = sorted_pk[cur + 0u];
-        p2[o2 * 2u + 1u] = sorted_pk[cur + 1u];
-        cur += 2u;
+    device uint *pks_p = moe_grp + 0u;
+    device uint4 *ed_p = (device uint4 *)(moe_grp + 256u);
+    device uint *e1 = moe_grp + 768u;
+    device uint *p1 = moe_grp + 1024u;
+    uint p_cur = (sg_p[sg] + spp) * 2u;
+    uint ed_cur = sg_ed[sg] + sped;
+    uint j = 0u;
+    while (j < np_e) {
+        const uint take = min(np_e - j, cap);
+        ed_p[ed_cur] = uint4(tid, p_cur, take, 0u);
+        for (uint q = 0u; q < take; ++q) {
+            pks_p[p_cur + 2u * q + 0u] = sorted_pk[base + 2u * (j + q) + 0u];
+            pks_p[p_cur + 2u * q + 1u] = sorted_pk[base + 2u * (j + q) + 1u];
+        }
+        p_cur += 2u * take;
+        ed_cur += 1u;
+        j += take;
     }
     if (n1_e != 0u) {
         const uint o1 = sg_1[sg] + sp1;
         e1[o1] = tid;
-        p1[o1] = sorted_pk[cur];
+        p1[o1] = sorted_pk[base + c - 1u];
     }
 }
 
-template <uint M>
-kernel void kernel_evon_moe_dn_iq2_xxs_tg_5o_t(
-        constant EvonMoeDnM421Args &args [[buffer(0)]],
-        device const uchar *w_down       [[buffer(1)]],
-        device const float *moe_mid      [[buffer(2)]],
-        device const uint *eids          [[buffer(3)]],
-        device const uint *pks           [[buffer(4)]],
-        device const float *exp_w        [[buffer(5)]],
-        device float *part_out           [[buffer(6)]],
-        device const uint4 *lut_u4       [[buffer(7)]],
+template <bool IS_XS>
+kernel void kernel_evon_moe_dn_cap_hot_5p_t(
+        constant EvonMoeDnCapArgs &args [[buffer(0)]],
+        device const uchar *w_down      [[buffer(1)]],
+        device const float *moe_mid     [[buffer(2)]],
+        device const uint4 *ed          [[buffer(3)]],
+        device const uint *pks          [[buffer(4)]],
+        device const float *exp_w       [[buffer(5)]],
+        device float *part_out          [[buffer(6)]],
+        device const uint4 *lut_u4      [[buffer(7)]],
         uint2 tg_id [[threadgroup_position_in_grid]],
         uint2 n_tgs [[threadgroups_per_grid]],
         uint tid    [[thread_index_in_threadgroup]],
         uint sg     [[simdgroup_index_in_threadgroup]],
         uint lane   [[thread_index_in_simdgroup]]) {
-    threadgroup uint4 tg_g4[256];
+    constexpr uint GN = IS_XS ? 512u : 256u;
+    constexpr ulong BB = IS_XS ? 74ul : 66ul;
+    threadgroup uint4 tg_g4[GN];
     threadgroup uint4 tg_s4[128];
-    threadgroup float4 tg_y[M * 8u * 16u];
-    for (uint i = tid; i < 256u; i += 128u) tg_g4[i] = lut_u4[i];
-    for (uint i = tid; i < 128u; i += 128u) tg_s4[i] = lut_u4[256u + i];
-    uint tok[M], sl[M];
-    float ew[M];
-    #pragma unroll
-    for (uint m = 0u; m < M; ++m) {
-        const uint pk = pks[tg_id.y * M + m];
-        tok[m] = pk >> 8u;
-        sl[m] = pk & 0xFFu;
-        ew[m] = exp_w[ulong(tok[m]) * 16ul + sl[m]];
-    }
-    for (uint i = tid; i < M * 128u; i += 128u) {
-        const uint m = i >> 7u, idx = i & 127u, hl = idx >> 3u, j = idx & 7u;
-        tg_y[(m * 8u + j) * 16u + hl] =
-            *((device const float4 *)(moe_mid + ulong(tok[m]) * ulong(args.top_k * args.n_ff) + sl[m] * args.n_ff) + idx);
-    }
+    for (uint i = tid; i < GN; i += 128u) tg_g4[i] = lut_u4[i];
+    for (uint i = tid; i < 128u; i += 128u) tg_s4[i] = lut_u4[GN + i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint eid = eids[tg_id.y];
+    const uint4 desc = ed[tg_id.y];
+    const uint eid = desc.x, off0 = desc.y, np = desc.z;
     const uint half_id = lane >> 4u, hlane = lane & 15u, hsg = ((sg & 3u) << 1u) + half_id;
-    const ulong rb = ulong(args.n_ff >> 8u) * 66ul, boff = ulong(hlane >> 3u) * 66ul;
+    const ulong rb = ulong(args.n_ff >> 8u) * BB, boff = ulong(hlane >> 3u) * BB;
     const uint sub = hlane & 7u;
     device const uchar *w_exp = w_down + ulong(eid) * args.expert_bytes + boff;
+    const uint step = n_tgs.x * 8u;
+    for (uint p = 0u; p < np; ++p) {
+        const uint pk0 = pks[off0 + 2u * p], pk1 = pks[off0 + 2u * p + 1u];
+        const uint t0 = pk0 >> 8u, sl0 = pk0 & 0xFFu, t1 = pk1 >> 8u, sl1 = pk1 & 0xFFu;
+        const float ew0 = exp_w[ulong(t0) * 16ul + sl0], ew1 = exp_w[ulong(t1) * 16ul + sl1];
+        float4 y0[8], y1[8];
+        device const float4 *x0p =
+            (device const float4 *)(moe_mid + ulong(t0) * ulong(args.top_k * args.n_ff) + sl0 * args.n_ff + (hlane << 5u));
+        device const float4 *x1p =
+            (device const float4 *)(moe_mid + ulong(t1) * ulong(args.top_k * args.n_ff) + sl1 * args.n_ff + (hlane << 5u));
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) { y0[i] = x0p[i]; y1[i] = x1p[i]; }
+        for (uint row0 = tg_id.x * 8u; row0 < args.n_embd; row0 += step) {
+            const uint row = row0 + hsg;
+            if (row < args.n_embd) {
+                device const uchar *blk = w_exp + ulong(row) * rb;
+                const float d = float(*(device const half *)blk);
+                float v0, v1;
+                if (IS_XS) {
+                    const packed_ushort4 q2 = *(device const packed_ushort4 *)(blk + 2u + sub * 8u);
+                    const uchar sc = blk[66u + sub];
+                    const float d1 = d * (0.5f + float(sc & 0x0Fu)) * 0.25f;
+                    const float d2 = d * (0.5f + float(sc >> 4u)) * 0.25f;
+                    const uint qa[4] = { uint(q2.x), uint(q2.y), uint(q2.z), uint(q2.w) };
+                    float a1 = 0.0f, a2 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+                    #pragma unroll
+                    for (uint l = 0u; l < 4u; ++l) {
+                        const uint qv = qa[l];
+                        const uint4 wv = tg_g4[qv & 511u] ^ tg_s4[qv >> 9u];
+                        const float4 wa = float4(as_type<half4>(wv.xy));
+                        const float4 wb = float4(as_type<half4>(wv.zw));
+                        const float pa = dot(y0[2u * l], wa) + dot(y0[2u * l + 1u], wb);
+                        const float pb = dot(y1[2u * l], wa) + dot(y1[2u * l + 1u], wb);
+                        if (l < 2u) { a1 += pa; b1 += pb; } else { a2 += pa; b2 += pb; }
+                    }
+                    v0 = eviq_half_sum(fma(d1, a1, d2 * a2));
+                    v1 = eviq_half_sum(fma(d1, b1, d2 * b2));
+                } else {
+                    const packed_ushort4 qv = *(device const packed_ushort4 *)(blk + 2u + sub * 8u);
+                    const uint aux0 = uint(qv.x) | (uint(qv.y) << 16u);
+                    const uint aux32 = uint(qv.z) | (uint(qv.w) << 16u);
+                    const float db = d * (0.5f + float(aux32 >> 28u)) * 0.25f;
+                    float a = 0.0f, b = 0.0f;
+                    #pragma unroll
+                    for (uint l = 0u; l < 4u; ++l) {
+                        const uint4 wv = tg_g4[(aux0 >> (8u * l)) & 0xFFu] ^ tg_s4[(aux32 >> (7u * l)) & 127u];
+                        const float4 wa = float4(as_type<half4>(wv.xy));
+                        const float4 wb = float4(as_type<half4>(wv.zw));
+                        a = fma(dot(y0[2u * l + 0u], wa), 1.0f, a);
+                        a = fma(dot(y0[2u * l + 1u], wb), 1.0f, a);
+                        b = fma(dot(y1[2u * l + 0u], wa), 1.0f, b);
+                        b = fma(dot(y1[2u * l + 1u], wb), 1.0f, b);
+                    }
+                    v0 = eviq_half_sum(db * a);
+                    v1 = eviq_half_sum(db * b);
+                }
+                if (hlane == 0u) {
+                    part_out[ulong(t0 * 8u + sl0) * ulong(args.n_embd) + row] = v0 * ew0;
+                    part_out[ulong(t1 * 8u + sl1) * ulong(args.n_embd) + row] = v1 * ew1;
+                }
+            }
+        }
+    }
+}
+
+template <bool IS_XS>
+kernel void kernel_evon_moe_dn_reg_m1_5p_t(
+        constant EvonMoeDnCapArgs &args [[buffer(0)]],
+        device const uchar *w_down      [[buffer(1)]],
+        device const float *moe_mid     [[buffer(2)]],
+        device const uint *eids         [[buffer(3)]],
+        device const uint *pks          [[buffer(4)]],
+        device const float *exp_w       [[buffer(5)]],
+        device float *part_out          [[buffer(6)]],
+        device const uint4 *lut_u4      [[buffer(7)]],
+        uint2 tg_id [[threadgroup_position_in_grid]],
+        uint2 n_tgs [[threadgroups_per_grid]],
+        uint tid    [[thread_index_in_threadgroup]],
+        uint sg     [[simdgroup_index_in_threadgroup]],
+        uint lane   [[thread_index_in_simdgroup]]) {
+    constexpr uint GN = IS_XS ? 512u : 256u;
+    constexpr ulong BB = IS_XS ? 74ul : 66ul;
+    threadgroup uint4 tg_g4[GN];
+    threadgroup uint4 tg_s4[128];
+    for (uint i = tid; i < GN; i += 128u) tg_g4[i] = lut_u4[i];
+    for (uint i = tid; i < 128u; i += 128u) tg_s4[i] = lut_u4[GN + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint eid = eids[tg_id.y], pk0 = pks[tg_id.y], t0 = pk0 >> 8u, sl0 = pk0 & 0xFFu;
+    const float ew0 = exp_w[ulong(t0) * 16ul + sl0];
+    const uint half_id = lane >> 4u, hlane = lane & 15u, hsg = ((sg & 3u) << 1u) + half_id;
+    const ulong rb = ulong(args.n_ff >> 8u) * BB, boff = ulong(hlane >> 3u) * BB;
+    const uint sub = hlane & 7u;
+    device const uchar *w_exp = w_down + ulong(eid) * args.expert_bytes + boff;
+    float4 y0[8];
+    device const float4 *x0p =
+        (device const float4 *)(moe_mid + ulong(t0) * ulong(args.top_k * args.n_ff) + sl0 * args.n_ff + (hlane << 5u));
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) y0[i] = x0p[i];
     const uint step = n_tgs.x * 8u;
     for (uint row0 = tg_id.x * 8u; row0 < args.n_embd; row0 += step) {
         const uint row = row0 + hsg;
         if (row < args.n_embd) {
             device const uchar *blk = w_exp + ulong(row) * rb;
-            const float d = float(*(device const half *)blk);
-            const packed_ushort4 qv = *(device const packed_ushort4 *)(blk + 2u + sub * 8u);
-            const uint aux0 = uint(qv.x) | (uint(qv.y) << 16u);
-            const uint aux32 = uint(qv.z) | (uint(qv.w) << 16u);
-            const float db = d * (0.5f + float(aux32 >> 28u)) * 0.25f;
-            float acc[M];
-            #pragma unroll
-            for (uint m = 0u; m < M; ++m) acc[m] = 0.0f;
-            #pragma unroll
-            for (uint l = 0u; l < 4u; ++l) {
-                const uint4 wv = tg_g4[(aux0 >> (8u * l)) & 0xFFu] ^ tg_s4[(aux32 >> (7u * l)) & 127u];
-                const float4 wa = float4(as_type<half4>(wv.xy));
-                const float4 wb = float4(as_type<half4>(wv.zw));
-                #pragma unroll
-                for (uint m = 0u; m < M; ++m) {
-                    acc[m] = fma(dot(tg_y[(m * 8u + 2u * l + 0u) * 16u + hlane], wa), 1.0f, acc[m]);
-                    acc[m] = fma(dot(tg_y[(m * 8u + 2u * l + 1u) * 16u + hlane], wb), 1.0f, acc[m]);
-                }
-            }
-            #pragma unroll
-            for (uint m = 0u; m < M; ++m) {
-                const float v = eviq_half_sum(db * acc[m]);
-                if (hlane == 0u) part_out[ulong(tok[m] * 8u + sl[m]) * ulong(args.n_embd) + row] = v * ew[m];
-            }
+            const float v0 = IS_XS
+                ? eviq_half_sum(eviq_iq2_xs_u4lut_pk(blk, sub, y0, tg_g4, tg_s4))
+                : eviq_half_sum(eviq_iq2_xxs_u4lut_pk(blk, sub, y0, tg_g4, tg_s4));
+            if (hlane == 0u) part_out[ulong(t0 * 8u + sl0) * ulong(args.n_embd) + row] = v0 * ew0;
         }
     }
 }
@@ -9561,6 +9628,7 @@ kernel void kernel_evon_moe_sum8_5o(
 
 template [[host_name("kernel_evon_moe_gu_iq1_s_m2_5o")]] kernel void kernel_evon_moe_gu_iq1_s_split_5o_t<true>(constant EvonMoeSplitGuArgs&, device const uchar*, device const uchar*, device const float*, device const uint4*, device float*, uint2, uint2, uint, uint2, uint, uint);
 template [[host_name("kernel_evon_moe_gu_iq1_s_m1_5o")]] kernel void kernel_evon_moe_gu_iq1_s_split_5o_t<false>(constant EvonMoeSplitGuArgs&, device const uchar*, device const uchar*, device const float*, device const uint4*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_dn_iq2_xxs_tg_m4_5o")]] kernel void kernel_evon_moe_dn_iq2_xxs_tg_5o_t<4u>(constant EvonMoeDnM421Args&, device const uchar*, device const float*, device const uint*, device const uint*, device const float*, device float*, device const uint4*, uint2, uint2, uint, uint, uint);
-template [[host_name("kernel_evon_moe_dn_iq2_xxs_tg_m2_5o")]] kernel void kernel_evon_moe_dn_iq2_xxs_tg_5o_t<2u>(constant EvonMoeDnM421Args&, device const uchar*, device const float*, device const uint*, device const uint*, device const float*, device float*, device const uint4*, uint2, uint2, uint, uint, uint);
-template [[host_name("kernel_evon_moe_dn_iq2_xxs_tg_m1_5o")]] kernel void kernel_evon_moe_dn_iq2_xxs_tg_5o_t<1u>(constant EvonMoeDnM421Args&, device const uchar*, device const float*, device const uint*, device const uint*, device const float*, device float*, device const uint4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_dn_iq2_xxs_cap_hot_5p")]] kernel void kernel_evon_moe_dn_cap_hot_5p_t<false>(constant EvonMoeDnCapArgs&, device const uchar*, device const float*, device const uint4*, device const uint*, device const float*, device float*, device const uint4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_dn_iq2_xs_cap_hot_5p")]] kernel void kernel_evon_moe_dn_cap_hot_5p_t<true>(constant EvonMoeDnCapArgs&, device const uchar*, device const float*, device const uint4*, device const uint*, device const float*, device float*, device const uint4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_dn_iq2_xxs_reg_m1_5p")]] kernel void kernel_evon_moe_dn_reg_m1_5p_t<false>(constant EvonMoeDnCapArgs&, device const uchar*, device const float*, device const uint*, device const uint*, device const float*, device float*, device const uint4*, uint2, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_moe_dn_iq2_xs_reg_m1_5p")]] kernel void kernel_evon_moe_dn_reg_m1_5p_t<true>(constant EvonMoeDnCapArgs&, device const uchar*, device const float*, device const uint*, device const uint*, device const float*, device float*, device const uint4*, uint2, uint2, uint, uint, uint);

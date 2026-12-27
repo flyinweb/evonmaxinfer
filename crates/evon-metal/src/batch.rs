@@ -3398,9 +3398,9 @@ mod macos {
                     && top_k_exp == 8
                     && n_expert <= 256
                     && desc.n_ff_exp == 512
-                    && desc.moe_down_dtype == 16
+                    && matches!(desc.moe_down_dtype, 16 | 17)
                 {
-                    moe.encode_down_merge_m421_5o_batch(
+                    moe.encode_down_merge_cap_5p_batch(
                         enc,
                         &dn_args,
                         (weights, desc.ffn_down_exps_off),
@@ -5644,9 +5644,9 @@ mod macos {
                 && top_k_exp == 8
                 && n_expert <= 256
                 && desc.n_ff_exp == 512
-                && desc.moe_down_dtype == 16
+                && matches!(desc.moe_down_dtype, 16 | 17)
             {
-                moe.encode_down_merge_m421_5o_batch(
+                moe.encode_down_merge_cap_5p_batch(
                     enc,
                     &dn_args,
                     (weights, desc.ffn_down_exps_off),

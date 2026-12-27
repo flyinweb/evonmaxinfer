@@ -635,14 +635,16 @@ pub struct MoePipelines {
     pub gu_iq1_s_m2_5o: ComputePipelineState,
     /// Stage 2C-5O: `IQ1_S` `M=1` singleton GU (`0.000e0`).
     pub gu_iq1_s_m1_5o: ComputePipelineState,
-    /// Stage 2C-5O: overflow-safe deterministic 1-TG `M=4/2/1` sort for `B=24..32`.
-    pub moe_m421_sort_5o: ComputePipelineState,
-    /// Stage 2C-5O: `IQ2_XXS` DN all-in-`tg_y` `M=4` (`0.000e0`).
-    pub dn_iq2_xxs_tg_m4_5o: ComputePipelineState,
-    /// Stage 2C-5O: `IQ2_XXS` DN all-in-`tg_y` `M=2` (`0.000e0`).
-    pub dn_iq2_xxs_tg_m2_5o: ComputePipelineState,
-    /// Stage 2C-5O: `IQ2_XXS` DN all-in-`tg_y` `M=1` (`0.000e0`).
-    pub dn_iq2_xxs_tg_m1_5o: ComputePipelineState,
+    /// Stage 2C-5P: overflow-safe deterministic 1-TG capped-pair/singleton sort for `B=24..32`.
+    pub moe_cap_sort_5p: ComputePipelineState,
+    /// Stage 2C-5P: `IQ2_XXS` DN capped L1-hot `M=2` (`6 KiB` SRAM, `0.000e0`).
+    pub dn_iq2_xxs_cap_hot_5p: ComputePipelineState,
+    /// Stage 2C-5P: `IQ2_XS` DN capped L1-hot `M=2` (`10 KiB` SRAM, `0.000e0`).
+    pub dn_iq2_xs_cap_hot_5p: ComputePipelineState,
+    /// Stage 2C-5P: `IQ2_XXS` DN register-only `M=1` (`6 KiB` SRAM, `0.000e0`).
+    pub dn_iq2_xxs_reg_m1_5p: ComputePipelineState,
+    /// Stage 2C-5P: `IQ2_XS` DN register-only `M=1` (`10 KiB` SRAM, `0.000e0`).
+    pub dn_iq2_xs_reg_m1_5p: ComputePipelineState,
     /// Stage 2C-5O: exact 8-slot reduction + `shexp` residual (in-place safe).
     pub moe_sum8_5o: ComputePipelineState,
     /// Deterministic atomic-free expert-grouping sort for batched MoE prefill.
@@ -1032,10 +1034,11 @@ impl MoePipelines {
             gu_iq1_m_m1_5n: make(lib_moe, "kernel_evon_moe_gu_iq1_m_m1_5n")?,
             gu_iq1_s_m2_5o: make(lib_moe, "kernel_evon_moe_gu_iq1_s_m2_5o")?,
             gu_iq1_s_m1_5o: make(lib_moe, "kernel_evon_moe_gu_iq1_s_m1_5o")?,
-            moe_m421_sort_5o: make(lib_moe, "kernel_evon_moe_m421_sort_5o")?,
-            dn_iq2_xxs_tg_m4_5o: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_tg_m4_5o")?,
-            dn_iq2_xxs_tg_m2_5o: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_tg_m2_5o")?,
-            dn_iq2_xxs_tg_m1_5o: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_tg_m1_5o")?,
+            moe_cap_sort_5p: make(lib_moe, "kernel_evon_moe_cap_sort_5p")?,
+            dn_iq2_xxs_cap_hot_5p: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_cap_hot_5p")?,
+            dn_iq2_xs_cap_hot_5p: make(lib_moe, "kernel_evon_moe_dn_iq2_xs_cap_hot_5p")?,
+            dn_iq2_xxs_reg_m1_5p: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_reg_m1_5p")?,
+            dn_iq2_xs_reg_m1_5p: make(lib_moe, "kernel_evon_moe_dn_iq2_xs_reg_m1_5p")?,
             moe_sum8_5o: make(lib_moe, "kernel_evon_moe_sum8_5o")?,
         })
     }
@@ -1110,11 +1113,12 @@ impl MoePipelines {
         }
     }
 
-    /// Stage 2C-5O: Encodes overflow-safe `M=4/2/1` sort + indirect `IQ2_XXS` DN all-in-`tg_y`
-    /// (`ng=16`) + exact `sum8` reduction (`0.000e0`). Reuses `moe_grp` (`>= 4912 B`) and
-    /// `part_out` (`>= n_tok * 8 * n_embd * 4 B`). Safe in-place when `shexp_in == blk_out`.
+    /// Stage 2C-5P: Encodes overflow-safe capped (`cap=3`) pair/singleton sort + indirect
+    /// `IQ2_XXS`/`IQ2_XS` DN L1-hot `M=2` + register-only `M=1` (`ng=12`) + exact `sum8`
+    /// (`0.000e0`). Reuses `moe_grp` (`>= 5152 B`) and `part_out` (`>= n_tok * 8 * n_embd * 4 B`).
+    /// Safe in-place when `shexp_in == blk_out`.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_down_merge_m421_5o_batch(
+    pub fn encode_down_merge_cap_5p_batch(
         &self,
         enc: &ComputeCommandEncoderRef,
         args: &MoeDownMergeArgs,
@@ -1132,13 +1136,13 @@ impl MoePipelines {
             (1..=32).contains(&n_tok)
                 && args.k == 512
                 && args.top_k == 8
-                && args.dtype == 16
+                && matches!(args.dtype, 16 | 17)
                 && args.has_shexp == 1
         );
-        debug_assert!(moe_grp.length() >= 4912);
+        debug_assert!(moe_grp.length() >= 5152);
         debug_assert!(part_out.length() >= u64::from(n_tok) * 8 * u64::from(args.n) * 4);
-        let ps_args: [u32; 4] = [n_tok, args.top_k, 16, 0];
-        enc.set_compute_pipeline_state(&self.moe_m421_sort_5o);
+        let ps_args: [u32; 4] = [n_tok, args.top_k, 12, 3];
+        enc.set_compute_pipeline_state(&self.moe_cap_sort_5p);
         enc.set_bytes(0, 16, ps_args.as_ptr().cast());
         enc.set_buffer(1, Some(exp_ids.0), exp_ids.1);
         enc.set_buffer(2, Some(moe_grp), 0);
@@ -1147,40 +1151,63 @@ impl MoePipelines {
 
         #[repr(C)]
         #[derive(Clone, Copy)]
-        struct DnM421Args {
+        struct DnCapArgs {
             n_embd: u32,
             n_ff: u32,
             top_k: u32,
             _pad: u32,
             expert_bytes: u64,
         }
-        let dargs = DnM421Args {
+        let dargs = DnCapArgs {
             n_embd: args.n,
             n_ff: args.k,
             top_k: args.top_k,
             _pad: 0,
             expert_bytes: args.expert_bytes,
         };
-        for (pso, eid_off, pk_off, ind_off) in [
-            (&self.dn_iq2_xxs_tg_m4_5o, 0u64, 256u64, 4864u64),
-            (&self.dn_iq2_xxs_tg_m2_5o, 1280u64, 1792u64, 4880u64),
-            (&self.dn_iq2_xxs_tg_m1_5o, 2816u64, 3840u64, 4896u64),
-        ] {
-            enc.set_compute_pipeline_state(pso);
-            enc.set_bytes(
-                0,
-                mem::size_of::<DnM421Args>() as u64,
-                (&dargs as *const DnM421Args).cast(),
-            );
-            enc.set_buffer(1, Some(w_down.0), w_down.1);
-            enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
-            enc.set_buffer(3, Some(moe_grp), eid_off);
-            enc.set_buffer(4, Some(moe_grp), pk_off);
-            enc.set_buffer(5, Some(exp_w.0), exp_w.1);
-            enc.set_buffer(6, Some(part_out), 0);
-            enc.set_buffer(7, Some(&self.iq2xxs_lut_u4_buf), 0);
-            enc.dispatch_thread_groups_indirect(moe_grp, ind_off, MTLSize::new(128, 1, 1));
-        }
+        let (p_hot, p_m1, lut_buf) = if args.dtype == 16 {
+            (
+                &self.dn_iq2_xxs_cap_hot_5p,
+                &self.dn_iq2_xxs_reg_m1_5p,
+                &self.iq2xxs_lut_u4_buf,
+            )
+        } else {
+            (
+                &self.dn_iq2_xs_cap_hot_5p,
+                &self.dn_iq2_xs_reg_m1_5p,
+                &self.iq2xs_lut_u4_buf,
+            )
+        };
+        enc.set_compute_pipeline_state(p_hot);
+        enc.set_bytes(
+            0,
+            mem::size_of::<DnCapArgs>() as u64,
+            (&dargs as *const DnCapArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_down.0), w_down.1);
+        enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
+        enc.set_buffer(3, Some(moe_grp), 1024);
+        enc.set_buffer(4, Some(moe_grp), 0);
+        enc.set_buffer(5, Some(exp_w.0), exp_w.1);
+        enc.set_buffer(6, Some(part_out), 0);
+        enc.set_buffer(7, Some(lut_buf), 0);
+        enc.dispatch_thread_groups_indirect(moe_grp, 5120, MTLSize::new(128, 1, 1));
+
+        enc.set_compute_pipeline_state(p_m1);
+        enc.set_bytes(
+            0,
+            mem::size_of::<DnCapArgs>() as u64,
+            (&dargs as *const DnCapArgs).cast(),
+        );
+        enc.set_buffer(1, Some(w_down.0), w_down.1);
+        enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
+        enc.set_buffer(3, Some(moe_grp), 3072);
+        enc.set_buffer(4, Some(moe_grp), 4096);
+        enc.set_buffer(5, Some(exp_w.0), exp_w.1);
+        enc.set_buffer(6, Some(part_out), 0);
+        enc.set_buffer(7, Some(lut_buf), 0);
+        enc.dispatch_thread_groups_indirect(moe_grp, 5136, MTLSize::new(128, 1, 1));
+
         enc.memory_barrier_with_resources(&[part_out]);
         let n_embd = args.n;
         enc.set_compute_pipeline_state(&self.moe_sum8_5o);
@@ -6022,6 +6049,7 @@ mod tests {
         let ids = dev.new_buffer_with_data(ids_v.as_ptr().cast(), (ids_v.len() * 4) as u64, opts);
         let ew = dev.new_buffer_with_data(ew_v.as_ptr().cast(), (ew_v.len() * 4) as u64, opts);
         let shexp = fill_f32(&mut seed, nt as usize * n_out);
+        let mid_dn = fill_f32(&mut seed, nt as usize * top_k * 256);
         let mid_r = dev.new_buffer((nt as usize * top_k * n_ff * 4) as u64, opts);
         let mid_a = dev.new_buffer((nt as usize * top_k * n_ff * 4) as u64, opts);
         let ids_r = dev.new_buffer((nt as usize * 16 * 4) as u64, opts);
@@ -6199,7 +6227,7 @@ mod tests {
                     (&da as *const MoeDownMergeArgs).cast(),
                 );
                 enc.set_buffer(1, Some(&wd), 0);
-                enc.set_buffer(2, Some(&mid_r), 0);
+                enc.set_buffer(2, Some(&mid_dn), 0);
                 enc.set_buffer(3, Some(&ids), 0);
                 enc.set_buffer(4, Some(&ew), 0);
                 enc.set_buffer(5, Some(&shexp), 0);
@@ -6358,13 +6386,13 @@ mod tests {
     }
 
     #[test]
-    fn stage2c5o_1s_m2_and_dn_m421_bit_exact() {
+    fn stage2c5p_1s_m2_and_dn_cap_hot_bit_exact() {
         let ctx = crate::EvonMetalContext::new().expect("metal ctx");
         let dev = ctx.device();
         let moe = ctx.moe();
         let opts = metal::MTLResourceOptions::StorageModeShared;
         let (n_ff, n_embd, top_k, n_exp) = (512usize, 2048usize, 8usize, 256u32);
-        let mut seed = 0x2C50_1357_2468_ABCDu64;
+        let mut seed = 0x2C5F_1357_2468_ABCDu64;
         let next_f32 = |s: &mut u64| {
             *s ^= *s << 13;
             *s ^= *s >> 7;
@@ -6414,17 +6442,10 @@ mod tests {
             dtype: 19,
             expert_bytes: eb_1s,
         };
-        let eb_dn = (n_embd * 2 * 66) as u64;
-        let wd_dn = fill_w(&mut seed, n_exp as usize * eb_dn as usize, 66);
-        let da_dn = MoeDownMergeArgs {
-            k: n_ff as u32,
-            n: n_embd as u32,
-            top_k: top_k as u32,
-            dtype: 16,
-            has_shexp: 1,
-            _pad: 0,
-            expert_bytes: eb_dn,
-        };
+        let eb_xxs = (n_embd * 2 * 66) as u64;
+        let wd_xxs = fill_w(&mut seed, n_exp as usize * eb_xxs as usize, 66);
+        let eb_xs = (n_embd * 2 * 74) as u64;
+        let wd_xs = fill_w(&mut seed, n_exp as usize * eb_xs as usize, 74);
 
         for (case, nt, mode) in [
             ("uniform32", 32u32, 0u32),
@@ -6444,18 +6465,6 @@ mod tests {
             }
             let ids =
                 dev.new_buffer_with_data(ids_v.as_ptr().cast(), (ids_v.len() * 4) as u64, opts);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    shexp.contents().cast::<f32>(),
-                    out_r.contents().cast::<f32>(),
-                    nt as usize * n_embd,
-                );
-                std::ptr::copy_nonoverlapping(
-                    shexp.contents().cast::<f32>(),
-                    out_a.contents().cast::<f32>(),
-                    nt as usize * n_embd,
-                );
-            }
             let cb = ctx.queue().new_command_buffer();
             let enc =
                 cb.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
@@ -6482,54 +6491,89 @@ mod tests {
                 (&mid_a, 0),
                 nt,
             );
-            enc.memory_barrier_with_resources(&[&moe_grp]);
-            moe.encode_down_merge_r32_batch(
-                enc,
-                &da_dn,
-                (&wd_dn, 0),
-                (&moe_mid_in, 0),
-                (&ids, 0),
-                (&exp_w, 0),
-                (&out_r, 0),
-                (&out_r, 0),
-                nt,
-                24,
-            );
-            moe.encode_down_merge_m421_5o_batch(
-                enc,
-                &da_dn,
-                (&wd_dn, 0),
-                (&moe_mid_in, 0),
-                (&ids, 0),
-                (&exp_w, 0),
-                &moe_grp,
-                &part_out,
-                (&out_a, 0),
-                (&out_a, 0),
-                nt,
-            );
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
-            let (mut d_gu, mut d_dn) = (0usize, 0usize);
             unsafe {
                 let pa = mid_r.contents().cast::<f32>();
                 let pb = mid_a.contents().cast::<f32>();
+                let mut d_gu = 0usize;
                 for i in 0..(nt as usize * top_k * n_ff) {
                     if (*pa.add(i)).to_bits() != (*pb.add(i)).to_bits() {
                         d_gu += 1;
                     }
                 }
-                let qa = out_r.contents().cast::<f32>();
-                let qb = out_a.contents().cast::<f32>();
-                for i in 0..(nt as usize * n_embd) {
-                    if (*qa.add(i)).to_bits() != (*qb.add(i)).to_bits() {
-                        d_dn += 1;
+                assert_eq!(d_gu, 0, "5O IQ1_S split {case}: {d_gu} bit diffs");
+            }
+
+            for (dt, wd, eb_dn) in [(16u32, &wd_xxs, eb_xxs), (17u32, &wd_xs, eb_xs)] {
+                let da_dn = MoeDownMergeArgs {
+                    k: n_ff as u32,
+                    n: n_embd as u32,
+                    top_k: top_k as u32,
+                    dtype: dt,
+                    has_shexp: 1,
+                    _pad: 0,
+                    expert_bytes: eb_dn,
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        shexp.contents().cast::<f32>(),
+                        out_r.contents().cast::<f32>(),
+                        nt as usize * n_embd,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        shexp.contents().cast::<f32>(),
+                        out_a.contents().cast::<f32>(),
+                        nt as usize * n_embd,
+                    );
+                }
+                let cb2 = ctx.queue().new_command_buffer();
+                let enc2 = cb2
+                    .compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
+                moe.encode_down_merge_r32_batch(
+                    enc2,
+                    &da_dn,
+                    (wd, 0),
+                    (&moe_mid_in, 0),
+                    (&ids, 0),
+                    (&exp_w, 0),
+                    (&out_r, 0),
+                    (&out_r, 0),
+                    nt,
+                    24,
+                );
+                moe.encode_down_merge_cap_5p_batch(
+                    enc2,
+                    &da_dn,
+                    (wd, 0),
+                    (&moe_mid_in, 0),
+                    (&ids, 0),
+                    (&exp_w, 0),
+                    &moe_grp,
+                    &part_out,
+                    (&out_a, 0),
+                    (&out_a, 0),
+                    nt,
+                );
+                enc2.end_encoding();
+                cb2.commit();
+                cb2.wait_until_completed();
+                unsafe {
+                    let qa = out_r.contents().cast::<f32>();
+                    let qb = out_a.contents().cast::<f32>();
+                    let mut d_dn = 0usize;
+                    for i in 0..(nt as usize * n_embd) {
+                        if (*qa.add(i)).to_bits() != (*qb.add(i)).to_bits() {
+                            d_dn += 1;
+                        }
                     }
+                    assert_eq!(
+                        d_dn, 0,
+                        "5P DN dt={dt} cap3_reg in-place {case}: {d_dn} bit diffs"
+                    );
                 }
             }
-            assert_eq!(d_gu, 0, "5O IQ1_S split {case}: {d_gu} bit diffs");
-            assert_eq!(d_dn, 0, "5O DN_XXS m421 in-place {case}: {d_dn} bit diffs");
         }
     }
 }
