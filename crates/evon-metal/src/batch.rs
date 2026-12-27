@@ -3321,7 +3321,7 @@ mod macos {
                     if (24..=32).contains(&n_tok)
                         && top_k_exp == 8
                         && n_expert <= 256
-                        && matches!(desc.moe_gate_dtype, 16 | 29)
+                        && matches!(desc.moe_gate_dtype, 16 | 19 | 29)
                     {
                         moe.encode_gate_up_silu_split_m12_5n_batch(
                             enc,
@@ -3378,7 +3378,10 @@ mod macos {
                             64,
                         );
                     }
-                    bm(enc, &[&batch.moe_mid, &batch.exp_w, &batch.blk_out]);
+                    bm(
+                        enc,
+                        &[&batch.moe_mid, &batch.exp_w, &batch.blk_out, &batch.moe_grp],
+                    );
                 }
 
                 let dn_args = MoeDownMergeArgs {
@@ -3391,7 +3394,27 @@ mod macos {
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
                 let dn_ng = crate::moe::moe_dn_ng_dt(n_tok, desc.moe_down_dtype);
-                if let Some((a_var, a_ng)) =
+                if (24..=32).contains(&n_tok)
+                    && top_k_exp == 8
+                    && n_expert <= 256
+                    && desc.n_ff_exp == 512
+                    && desc.moe_down_dtype == 16
+                {
+                    moe.encode_down_merge_m421_5o_batch(
+                        enc,
+                        &dn_args,
+                        (weights, desc.ffn_down_exps_off),
+                        (&batch.moe_mid, 0),
+                        (&batch.exp_ids, 0),
+                        (&batch.exp_w, 0),
+                        &batch.moe_grp,
+                        &batch.moe_dn_part,
+                        (&batch.blk_out, 0),
+                        (&batch.blk_out, 0),
+                        nt,
+                    );
+                    bm(enc, &[&batch.blk_out, &batch.moe_grp, &batch.moe_dn_part]);
+                } else if let Some((a_var, a_ng)) =
                     crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype)
                 {
                     moe.encode_down_merge_algsgn_batch(
@@ -3407,6 +3430,7 @@ mod macos {
                         nt,
                         a_ng,
                     );
+                    b1(enc, &batch.blk_out);
                 } else if n_tok == 1 || n_tok == 3 {
                     moe.encode_down_merge_batch(
                         enc,
@@ -3421,6 +3445,7 @@ mod macos {
                         dn_ng,
                         128,
                     );
+                    b1(enc, &batch.blk_out);
                 } else {
                     moe.encode_down_merge_r32_batch(
                         enc,
@@ -3434,8 +3459,8 @@ mod macos {
                         nt,
                         dn_ng,
                     );
+                    b1(enc, &batch.blk_out);
                 }
-                b1(enc, &batch.blk_out);
             }
 
             // Final layer FFN HC_POST + save h_out[0..n_tok] + optional output_hc_norm
@@ -5542,7 +5567,7 @@ mod macos {
                 if (24..=32).contains(&n_tok)
                     && top_k_exp == 8
                     && n_expert <= 256
-                    && matches!(desc.moe_gate_dtype, 16 | 29)
+                    && matches!(desc.moe_gate_dtype, 16 | 19 | 29)
                 {
                     moe.encode_gate_up_silu_split_m12_5n_batch(
                         enc,
@@ -5599,7 +5624,10 @@ mod macos {
                         64,
                     );
                 }
-                bm(enc, &[&batch.moe_mid, &batch.exp_w, &batch.blk_out]);
+                bm(
+                    enc,
+                    &[&batch.moe_mid, &batch.exp_w, &batch.blk_out, &batch.moe_grp],
+                );
             }
 
             let dn_args = MoeDownMergeArgs {
@@ -5612,7 +5640,29 @@ mod macos {
                 expert_bytes: desc.moe_down_exp_bytes,
             };
             let dn_ng = crate::moe::moe_dn_ng_dt(n_tok, desc.moe_down_dtype);
-            if let Some((a_var, a_ng)) = crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype) {
+            if (24..=32).contains(&n_tok)
+                && top_k_exp == 8
+                && n_expert <= 256
+                && desc.n_ff_exp == 512
+                && desc.moe_down_dtype == 16
+            {
+                moe.encode_down_merge_m421_5o_batch(
+                    enc,
+                    &dn_args,
+                    (weights, desc.ffn_down_exps_off),
+                    (&batch.moe_mid, 0),
+                    (&batch.exp_ids, 0),
+                    (&batch.exp_w, 0),
+                    &batch.moe_grp,
+                    &batch.moe_dn_part,
+                    (&batch.blk_out, 0),
+                    (&batch.blk_out, 0),
+                    nt,
+                );
+                bm(enc, &[&batch.blk_out, &batch.moe_grp, &batch.moe_dn_part]);
+            } else if let Some((a_var, a_ng)) =
+                crate::moe::iq2_algsgn_dn_cfg(n_tok, desc.moe_down_dtype)
+            {
                 moe.encode_down_merge_algsgn_batch(
                     enc,
                     a_var,
@@ -5626,6 +5676,7 @@ mod macos {
                     nt,
                     a_ng,
                 );
+                b1(enc, &batch.blk_out);
             } else if n_tok == 1 || n_tok == 3 {
                 moe.encode_down_merge_batch(
                     enc,
@@ -5640,6 +5691,7 @@ mod macos {
                     dn_ng,
                     128,
                 );
+                b1(enc, &batch.blk_out);
             } else {
                 moe.encode_down_merge_r32_batch(
                     enc,
@@ -5653,8 +5705,8 @@ mod macos {
                     nt,
                     dn_ng,
                 );
+                b1(enc, &batch.blk_out);
             }
-            b1(enc, &batch.blk_out);
         }
 
         // Final layer FFN HC_POST + save h_out + optional packed output_hc/lm_head/argmax

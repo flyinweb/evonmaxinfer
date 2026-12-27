@@ -631,6 +631,20 @@ pub struct MoePipelines {
     pub gu_iq1_m_m2_5n: ComputePipelineState,
     /// Stage 2C-5N: `IQ1_M` `M=1` singleton GU (`0.000e0`).
     pub gu_iq1_m_m1_5n: ComputePipelineState,
+    /// Stage 2C-5O: `IQ1_S` `M=2` paired GU (`0.000e0`).
+    pub gu_iq1_s_m2_5o: ComputePipelineState,
+    /// Stage 2C-5O: `IQ1_S` `M=1` singleton GU (`0.000e0`).
+    pub gu_iq1_s_m1_5o: ComputePipelineState,
+    /// Stage 2C-5O: overflow-safe deterministic 1-TG `M=4/2/1` sort for `B=24..32`.
+    pub moe_m421_sort_5o: ComputePipelineState,
+    /// Stage 2C-5O: `IQ2_XXS` DN all-in-`tg_y` `M=4` (`0.000e0`).
+    pub dn_iq2_xxs_tg_m4_5o: ComputePipelineState,
+    /// Stage 2C-5O: `IQ2_XXS` DN all-in-`tg_y` `M=2` (`0.000e0`).
+    pub dn_iq2_xxs_tg_m2_5o: ComputePipelineState,
+    /// Stage 2C-5O: `IQ2_XXS` DN all-in-`tg_y` `M=1` (`0.000e0`).
+    pub dn_iq2_xxs_tg_m1_5o: ComputePipelineState,
+    /// Stage 2C-5O: exact 8-slot reduction + `shexp` residual (in-place safe).
+    pub moe_sum8_5o: ComputePipelineState,
     /// Deterministic atomic-free expert-grouping sort for batched MoE prefill.
     pub moe_group_sort: ComputePipelineState,
     /// Fused 8-simdgroup parallel top-8 router + deterministic group sort.
@@ -1016,11 +1030,18 @@ impl MoePipelines {
             gu_iq2_xxs_m1_5n: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_m1_5n")?,
             gu_iq1_m_m2_5n: make(lib_moe, "kernel_evon_moe_gu_iq1_m_m2_5n")?,
             gu_iq1_m_m1_5n: make(lib_moe, "kernel_evon_moe_gu_iq1_m_m1_5n")?,
+            gu_iq1_s_m2_5o: make(lib_moe, "kernel_evon_moe_gu_iq1_s_m2_5o")?,
+            gu_iq1_s_m1_5o: make(lib_moe, "kernel_evon_moe_gu_iq1_s_m1_5o")?,
+            moe_m421_sort_5o: make(lib_moe, "kernel_evon_moe_m421_sort_5o")?,
+            dn_iq2_xxs_tg_m4_5o: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_tg_m4_5o")?,
+            dn_iq2_xxs_tg_m2_5o: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_tg_m2_5o")?,
+            dn_iq2_xxs_tg_m1_5o: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_tg_m1_5o")?,
+            moe_sum8_5o: make(lib_moe, "kernel_evon_moe_sum8_5o")?,
         })
     }
 
-    /// Stage 2C-5N: Encodes overflow-safe pair/single sort + indirect `M=2`/`M=1` GU
-    /// for `IQ2_XXS` (16) and `IQ1_M` (29) at `n_tok = 24..=32, top_k = 8, n_expert <= 256`.
+    /// Stage 2C-5N/5O: Encodes overflow-safe pair/single sort + indirect `M=2`/`M=1` GU
+    /// for `IQ2_XXS` (16), `IQ1_S` (19), and `IQ1_M` (29) at `n_tok = 24..=32, top_k = 8, n_expert <= 256`.
     /// Reuses `moe_grp` (`>= 8192 B`): `+0` pairs, `+2048` singles, `+6144` indirect args.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_gate_up_silu_split_m12_5n_batch(
@@ -1036,7 +1057,7 @@ impl MoePipelines {
         n_tok: u32,
     ) {
         debug_assert!(
-            (1..=32).contains(&n_tok) && args.top_k == 8 && (args.dtype == 16 || args.dtype == 29)
+            (1..=32).contains(&n_tok) && args.top_k == 8 && matches!(args.dtype, 16 | 19 | 29)
         );
         debug_assert!(moe_grp.length() >= 6176);
         let ps_args: [u32; 4] = [n_tok, args.top_k, 8, 8];
@@ -1065,10 +1086,10 @@ impl MoePipelines {
             _pad: 0,
             expert_bytes: args.expert_bytes,
         };
-        let (p_m2, p_m1, use_lut) = if args.dtype == 16 {
-            (&self.gu_iq2_xxs_m2_5n, &self.gu_iq2_xxs_m1_5n, true)
-        } else {
-            (&self.gu_iq1_m_m2_5n, &self.gu_iq1_m_m1_5n, false)
+        let (p_m2, p_m1, use_lut) = match args.dtype {
+            16 => (&self.gu_iq2_xxs_m2_5n, &self.gu_iq2_xxs_m1_5n, true),
+            19 => (&self.gu_iq1_s_m2_5o, &self.gu_iq1_s_m1_5o, false),
+            _ => (&self.gu_iq1_m_m2_5n, &self.gu_iq1_m_m1_5n, false),
         };
         for (pso, work_off, ind_off) in [(p_m2, 0u64, 6144u64), (p_m1, 2048u64, 6160u64)] {
             enc.set_compute_pipeline_state(pso);
@@ -1087,6 +1108,90 @@ impl MoePipelines {
             }
             enc.dispatch_thread_groups_indirect(moe_grp, ind_off, MTLSize::new(128, 1, 1));
         }
+    }
+
+    /// Stage 2C-5O: Encodes overflow-safe `M=4/2/1` sort + indirect `IQ2_XXS` DN all-in-`tg_y`
+    /// (`ng=16`) + exact `sum8` reduction (`0.000e0`). Reuses `moe_grp` (`>= 4912 B`) and
+    /// `part_out` (`>= n_tok * 8 * n_embd * 4 B`). Safe in-place when `shexp_in == blk_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_down_merge_m421_5o_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeDownMergeArgs,
+        w_down: (&BufferRef, u64),
+        moe_mid: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        exp_w: (&BufferRef, u64),
+        moe_grp: &BufferRef,
+        part_out: &BufferRef,
+        shexp_in: (&BufferRef, u64),
+        blk_out: (&BufferRef, u64),
+        n_tok: u32,
+    ) {
+        debug_assert!(
+            (1..=32).contains(&n_tok)
+                && args.k == 512
+                && args.top_k == 8
+                && args.dtype == 16
+                && args.has_shexp == 1
+        );
+        debug_assert!(moe_grp.length() >= 4912);
+        debug_assert!(part_out.length() >= u64::from(n_tok) * 8 * u64::from(args.n) * 4);
+        let ps_args: [u32; 4] = [n_tok, args.top_k, 16, 0];
+        enc.set_compute_pipeline_state(&self.moe_m421_sort_5o);
+        enc.set_bytes(0, 16, ps_args.as_ptr().cast());
+        enc.set_buffer(1, Some(exp_ids.0), exp_ids.1);
+        enc.set_buffer(2, Some(moe_grp), 0);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+        enc.memory_barrier_with_resources(&[moe_grp]);
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct DnM421Args {
+            n_embd: u32,
+            n_ff: u32,
+            top_k: u32,
+            _pad: u32,
+            expert_bytes: u64,
+        }
+        let dargs = DnM421Args {
+            n_embd: args.n,
+            n_ff: args.k,
+            top_k: args.top_k,
+            _pad: 0,
+            expert_bytes: args.expert_bytes,
+        };
+        for (pso, eid_off, pk_off, ind_off) in [
+            (&self.dn_iq2_xxs_tg_m4_5o, 0u64, 256u64, 4864u64),
+            (&self.dn_iq2_xxs_tg_m2_5o, 1280u64, 1792u64, 4880u64),
+            (&self.dn_iq2_xxs_tg_m1_5o, 2816u64, 3840u64, 4896u64),
+        ] {
+            enc.set_compute_pipeline_state(pso);
+            enc.set_bytes(
+                0,
+                mem::size_of::<DnM421Args>() as u64,
+                (&dargs as *const DnM421Args).cast(),
+            );
+            enc.set_buffer(1, Some(w_down.0), w_down.1);
+            enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
+            enc.set_buffer(3, Some(moe_grp), eid_off);
+            enc.set_buffer(4, Some(moe_grp), pk_off);
+            enc.set_buffer(5, Some(exp_w.0), exp_w.1);
+            enc.set_buffer(6, Some(part_out), 0);
+            enc.set_buffer(7, Some(&self.iq2xxs_lut_u4_buf), 0);
+            enc.dispatch_thread_groups_indirect(moe_grp, ind_off, MTLSize::new(128, 1, 1));
+        }
+        enc.memory_barrier_with_resources(&[part_out]);
+        let n_embd = args.n;
+        enc.set_compute_pipeline_state(&self.moe_sum8_5o);
+        enc.set_bytes(0, 4, (&n_embd as *const u32).cast());
+        enc.set_buffer(1, Some(part_out), 0);
+        enc.set_buffer(2, Some(shexp_in.0), shexp_in.1);
+        enc.set_buffer(3, Some(blk_out.0), blk_out.1);
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(n_embd.div_ceil(256)), u64::from(n_tok), 1),
+            MTLSize::new(256, 1, 1),
+        );
     }
 
     /// Selects the compiled IQ matvec pipeline for `dtype`.
@@ -6249,6 +6354,182 @@ mod tests {
                 }
                 assert_eq!(diff, 0, "5N split dt={dt} {case}: {diff} bit diffs");
             }
+        }
+    }
+
+    #[test]
+    fn stage2c5o_1s_m2_and_dn_m421_bit_exact() {
+        let ctx = crate::EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let moe = ctx.moe();
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+        let (n_ff, n_embd, top_k, n_exp) = (512usize, 2048usize, 8usize, 256u32);
+        let mut seed = 0x2C50_1357_2468_ABCDu64;
+        let next_f32 = |s: &mut u64| {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            (((*s >> 32) & 0xFFFF) as f32 / 65535.0) - 0.5
+        };
+        let fill_f32 = |s: &mut u64, n: usize| {
+            let mut v = vec![0.0f32; n];
+            for x in &mut v {
+                *x = next_f32(s);
+            }
+            dev.new_buffer_with_data(v.as_ptr().cast(), (n * 4) as u64, opts)
+        };
+        let fill_w = |s: &mut u64, nb: usize, bb: usize| {
+            let mut v = vec![0u8; nb];
+            for (i, b) in v.iter_mut().enumerate() {
+                *b = if i % bb < 2 {
+                    if i % 2 == 0 {
+                        0x00
+                    } else {
+                        0x30
+                    }
+                } else {
+                    (next_f32(s).to_bits() ^ (i as u32).wrapping_mul(0x9E37)) as u8
+                };
+            }
+            dev.new_buffer_with_data(v.as_ptr().cast(), nb as u64, opts)
+        };
+        let x = fill_f32(&mut seed, 32 * n_embd);
+        let moe_mid_in = fill_f32(&mut seed, 32 * top_k * n_ff);
+        let exp_w = fill_f32(&mut seed, 32 * 16);
+        let shexp = fill_f32(&mut seed, 32 * n_embd);
+        let moe_grp = dev.new_buffer(2048 * 4, opts);
+        let part_out = dev.new_buffer((32 * 8 * n_embd * 4) as u64, opts);
+        let mid_r = dev.new_buffer((32 * top_k * n_ff * 4) as u64, opts);
+        let mid_a = dev.new_buffer((32 * top_k * n_ff * 4) as u64, opts);
+        let out_r = dev.new_buffer((32 * n_embd * 4) as u64, opts);
+        let out_a = dev.new_buffer((32 * n_embd * 4) as u64, opts);
+
+        let eb_1s = (n_ff * 8 * 50) as u64;
+        let wg_1s = fill_w(&mut seed, n_exp as usize * eb_1s as usize, 50);
+        let wu_1s = fill_w(&mut seed, n_exp as usize * eb_1s as usize, 50);
+        let ga_1s = MoeGateUpArgs {
+            k: n_embd as u32,
+            n_ff: n_ff as u32,
+            top_k: top_k as u32,
+            dtype: 19,
+            expert_bytes: eb_1s,
+        };
+        let eb_dn = (n_embd * 2 * 66) as u64;
+        let wd_dn = fill_w(&mut seed, n_exp as usize * eb_dn as usize, 66);
+        let da_dn = MoeDownMergeArgs {
+            k: n_ff as u32,
+            n: n_embd as u32,
+            top_k: top_k as u32,
+            dtype: 16,
+            has_shexp: 1,
+            _pad: 0,
+            expert_bytes: eb_dn,
+        };
+
+        for (case, nt, mode) in [
+            ("uniform32", 32u32, 0u32),
+            ("skewed32", 32, 1),
+            ("degen32", 32, 2),
+            ("uniform24", 24, 0),
+        ] {
+            let mut ids_v = vec![0u32; nt as usize * 16];
+            for b in 0..nt as usize {
+                for s in 0..top_k {
+                    ids_v[b * 16 + s] = match mode {
+                        0 => ((b * 17 + s * 31) % n_exp as usize) as u32,
+                        1 => ((b * 7 + s * 11) % 32) as u32,
+                        _ => 7,
+                    };
+                }
+            }
+            let ids =
+                dev.new_buffer_with_data(ids_v.as_ptr().cast(), (ids_v.len() * 4) as u64, opts);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    shexp.contents().cast::<f32>(),
+                    out_r.contents().cast::<f32>(),
+                    nt as usize * n_embd,
+                );
+                std::ptr::copy_nonoverlapping(
+                    shexp.contents().cast::<f32>(),
+                    out_a.contents().cast::<f32>(),
+                    nt as usize * n_embd,
+                );
+            }
+            let cb = ctx.queue().new_command_buffer();
+            let enc =
+                cb.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
+            moe.encode_gate_up_silu_iq1_b01_batch(
+                enc,
+                "p81h_i2_r32",
+                &ga_1s,
+                (&wg_1s, 0),
+                (&wu_1s, 0),
+                (&x, 0),
+                (&ids, 0),
+                (&mid_r, 0),
+                nt,
+                38,
+            );
+            moe.encode_gate_up_silu_split_m12_5n_batch(
+                enc,
+                &ga_1s,
+                (&wg_1s, 0),
+                (&wu_1s, 0),
+                (&x, 0),
+                (&ids, 0),
+                &moe_grp,
+                (&mid_a, 0),
+                nt,
+            );
+            enc.memory_barrier_with_resources(&[&moe_grp]);
+            moe.encode_down_merge_r32_batch(
+                enc,
+                &da_dn,
+                (&wd_dn, 0),
+                (&moe_mid_in, 0),
+                (&ids, 0),
+                (&exp_w, 0),
+                (&out_r, 0),
+                (&out_r, 0),
+                nt,
+                24,
+            );
+            moe.encode_down_merge_m421_5o_batch(
+                enc,
+                &da_dn,
+                (&wd_dn, 0),
+                (&moe_mid_in, 0),
+                (&ids, 0),
+                (&exp_w, 0),
+                &moe_grp,
+                &part_out,
+                (&out_a, 0),
+                (&out_a, 0),
+                nt,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let (mut d_gu, mut d_dn) = (0usize, 0usize);
+            unsafe {
+                let pa = mid_r.contents().cast::<f32>();
+                let pb = mid_a.contents().cast::<f32>();
+                for i in 0..(nt as usize * top_k * n_ff) {
+                    if (*pa.add(i)).to_bits() != (*pb.add(i)).to_bits() {
+                        d_gu += 1;
+                    }
+                }
+                let qa = out_r.contents().cast::<f32>();
+                let qb = out_a.contents().cast::<f32>();
+                for i in 0..(nt as usize * n_embd) {
+                    if (*qa.add(i)).to_bits() != (*qb.add(i)).to_bits() {
+                        d_dn += 1;
+                    }
+                }
+            }
+            assert_eq!(d_gu, 0, "5O IQ1_S split {case}: {d_gu} bit diffs");
+            assert_eq!(d_dn, 0, "5O DN_XXS m421 in-place {case}: {d_dn} bit diffs");
         }
     }
 }
