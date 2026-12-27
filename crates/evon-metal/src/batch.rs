@@ -310,6 +310,7 @@ mod macos {
         pub mm_q4_k_mma32_32x8_k64_b32: ComputePipelineState,
         pub mm_q4_k_16x8_k64_b8: ComputePipelineState,
         pub mm_q4_k_mma16_b32: ComputePipelineState,
+        pub mm_q4_k_16x8_k128_b32: ComputePipelineState,
         pub mm_q4_k_mma16_k64_b32: ComputePipelineState,
         pub mm_q4_k_mma32_2x2_db_b32: ComputePipelineState,
         pub mm_q4_k_mma64_nt_b32: ComputePipelineState,
@@ -323,6 +324,7 @@ mod macos {
         pub hc_up_mix_q4_k_mma32_2x2_db_b32: ComputePipelineState,
         pub hc_up_mix_q4_k_mma32_b8: ComputePipelineState,
         pub hc_up_mix_q4_k_mma16_b32: ComputePipelineState,
+        pub hc_up_mix_q4_k_16x8_k128_b32: ComputePipelineState,
         pub hc_up_mix_q4_k_mma16_b8: ComputePipelineState,
         pub mm_q4_k_mma64_b32: ComputePipelineState,
         pub mm_q4_k_mma64_f16_b32: ComputePipelineState,
@@ -500,6 +502,7 @@ mod macos {
                 mm_q4_k_mma32_32x8_k64_b32: p("kernel_evon_mm_q4_k_mma32_32x8_k64_b32")?,
                 mm_q4_k_16x8_k64_b8: p("kernel_evon_mm_q4_k_16x8_k64_b8")?,
                 mm_q4_k_mma16_b32: p("kernel_evon_mm_q4_k_mma16_b32")?,
+                mm_q4_k_16x8_k128_b32: p("kernel_evon_mm_q4_k_16x8_k128_b32")?,
                 mm_q4_k_mma16_k64_b32: p("kernel_evon_mm_q4_k_mma16_k64_b32")?,
                 mm_q4_k_mma32_2x2_db_b32: p("kernel_evon_mm_q4_k_mma32_2x2_db_b32")?,
                 mm_q4_k_mma64_nt_b32: p("kernel_evon_mm_q4_k_mma64_nt_b32")?,
@@ -513,6 +516,7 @@ mod macos {
                 hc_up_mix_q4_k_mma32_2x2_db_b32: p("kernel_evon_hc_up_mix_q4_k_mma32_2x2_db_b32")?,
                 hc_up_mix_q4_k_mma32_b8: p("kernel_evon_hc_up_mix_q4_k_mma32_b8")?,
                 hc_up_mix_q4_k_mma16_b32: p("kernel_evon_hc_up_mix_q4_k_mma16_b32")?,
+                hc_up_mix_q4_k_16x8_k128_b32: p("kernel_evon_hc_up_mix_q4_k_16x8_k128_b32")?,
                 hc_up_mix_q4_k_mma16_b8: p("kernel_evon_hc_up_mix_q4_k_mma16_b8")?,
                 mm_q4_k_mma64_b32: p("kernel_evon_mm_q4_k_mma64_b32")?,
                 mm_q4_k_mma64_f16_b32: p("kernel_evon_mm_q4_k_mma64_f16_b32")?,
@@ -864,6 +868,12 @@ mod macos {
                     u64::from(args.n_embd.div_ceil(4)),
                     128u64,
                 )
+            } else if args.n_tok >= 9 && args.hc_mult == 4 && args.hc_lr == 256 {
+                (
+                    &self.hc_up_mix_q4_k_16x8_k128_b32,
+                    u64::from(args.n_embd.div_ceil(16)),
+                    128u64,
+                )
             } else if args.n_tok >= 9 {
                 (
                     &self.hc_up_mix_q4_k_mma16_b32,
@@ -963,12 +973,21 @@ mod macos {
                     }
                     _ => {
                         if n <= 4096 {
-                            (
-                                &self.mm_q4_k_mma16_b32,
-                                u64::from(n.div_ceil(16)),
-                                1u64,
-                                128u64,
-                            )
+                            if n_tok >= 17 && k.is_multiple_of(256) {
+                                (
+                                    &self.mm_q4_k_16x8_k128_b32,
+                                    u64::from(n.div_ceil(16)),
+                                    1u64,
+                                    128u64,
+                                )
+                            } else {
+                                (
+                                    &self.mm_q4_k_mma16_b32,
+                                    u64::from(n.div_ceil(16)),
+                                    1u64,
+                                    128u64,
+                                )
+                            }
                         } else if n_tok >= 17 {
                             (
                                 &self.mm_q4_k_mma32_32x8_k64_b32,
@@ -3299,7 +3318,23 @@ mod macos {
                         dtype: desc.moe_gate_dtype,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    if let Some((b_var, b_ng)) =
+                    if (24..=32).contains(&n_tok)
+                        && top_k_exp == 8
+                        && n_expert <= 256
+                        && matches!(desc.moe_gate_dtype, 16 | 29)
+                    {
+                        moe.encode_gate_up_silu_split_m12_5n_batch(
+                            enc,
+                            &gu_args,
+                            (weights, desc.ffn_gate_exps_off),
+                            (weights, desc.ffn_up_exps_off),
+                            (&batch.mixed, 0),
+                            (&batch.exp_ids, 0),
+                            &batch.moe_grp,
+                            (&batch.moe_mid, 0),
+                            nt,
+                        );
+                    } else if let Some((b_var, b_ng)) =
                         crate::moe::iq1_b01_gu_cfg(n_tok, desc.moe_gate_dtype)
                     {
                         moe.encode_gate_up_silu_iq1_b01_batch(
@@ -5504,7 +5539,24 @@ mod macos {
                     dtype: desc.moe_gate_dtype,
                     expert_bytes: desc.moe_gate_exp_bytes,
                 };
-                if let Some((b_var, b_ng)) = crate::moe::iq1_b01_gu_cfg(n_tok, desc.moe_gate_dtype)
+                if (24..=32).contains(&n_tok)
+                    && top_k_exp == 8
+                    && n_expert <= 256
+                    && matches!(desc.moe_gate_dtype, 16 | 29)
+                {
+                    moe.encode_gate_up_silu_split_m12_5n_batch(
+                        enc,
+                        &gu_args,
+                        (weights, desc.ffn_gate_exps_off),
+                        (weights, desc.ffn_up_exps_off),
+                        (&batch.mixed, 0),
+                        (&batch.exp_ids, 0),
+                        &batch.moe_grp,
+                        (&batch.moe_mid, 0),
+                        nt,
+                    );
+                } else if let Some((b_var, b_ng)) =
+                    crate::moe::iq1_b01_gu_cfg(n_tok, desc.moe_gate_dtype)
                 {
                     moe.encode_gate_up_silu_iq1_b01_batch(
                         enc,
