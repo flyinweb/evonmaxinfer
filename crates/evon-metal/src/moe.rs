@@ -4903,7 +4903,8 @@ pub fn iq1_b01_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
         (4, 29) => Some(("tg_b01_exact_r16", 128)),
         (5..=8, 19) => Some(("tg_b01_exact_r16", 96)),
         (5..=8, 29) => Some(("tg_b01_exact_r16", 114)),
-        (_, 19 | 29) => Some(("tg_b01_exact_r16", 76)),
+        (_, 19) => Some(("tg_b01_exact_r32", 38)),
+        (_, 29) => Some(("tg_b01_exact_r16", 76)),
         _ => None,
     }
 }
@@ -4932,7 +4933,7 @@ pub fn iq2_algsgn_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)
         3 => Some(("h4_r16", 96)),
         4 => Some(("h4_r16", 128)),
         5..=8 => Some(("h4_r16", 114)),
-        _ => Some(("h4_t64", 76)),
+        _ => Some(("h4_r16", 38)),
     }
 }
 
