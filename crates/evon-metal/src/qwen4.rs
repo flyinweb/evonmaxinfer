@@ -659,10 +659,16 @@ pub struct QsaPlePipelines {
     pub qsa_idx_score_mma: ComputePipelineState,
     /// Stage 2C-4W exact-FP32 `simdgroup_matrix` paged-KV QSA indexer pool scoring (`32×16` tile).
     pub qsa_idx_score_mma_paged: ComputePipelineState,
+    /// Stage 2C-4X exact-FP32 `simdgroup_matrix` QSA indexer pool scoring (`32×32` tile, `13.0 KiB`).
+    pub qsa_idx_score_mma32: ComputePipelineState,
+    /// Stage 2C-4X exact-FP32 `simdgroup_matrix` paged-KV QSA indexer pool scoring (`32×32` tile).
+    pub qsa_idx_score_mma32_paged: ComputePipelineState,
     /// Exact deterministic top-512 `SelectionVector` builder (radix select).
     pub qsa_selvec_top512: ComputePipelineState,
     /// 1-TG zero-spin-wait deterministic top-512 `SelectionVector` builder (batched or single).
     pub qsa_selvec_top512_1tg: ComputePipelineState,
+    /// Stage 2C-4X nibble-skip + fused single-pass `gt/eq` emit `SelectionVector` builder.
+    pub qsa_selvec_top512_1tg_fast: ComputePipelineState,
     /// Split-KV Flash-Decoding GQA (`F16` or `HyperHadamard-256 + Q4_0`).
     pub qsa_gqa_decode: ComputePipelineState,
     /// Shared-KV grouped GQA Flash-Decoding (loads K & V once per 8 query heads).
@@ -759,8 +765,11 @@ impl QsaPlePipelines {
             qsa_idx_score_tiled_paged: make("kernel_evon_qsa_idx_score_tiled_paged")?,
             qsa_idx_score_mma: make("kernel_evon_qsa_idx_score_mma")?,
             qsa_idx_score_mma_paged: make("kernel_evon_qsa_idx_score_mma_paged")?,
+            qsa_idx_score_mma32: make("kernel_evon_qsa_idx_score_mma32")?,
+            qsa_idx_score_mma32_paged: make("kernel_evon_qsa_idx_score_mma32_paged")?,
             qsa_selvec_top512: make("kernel_evon_qsa_selvec_top512")?,
             qsa_selvec_top512_1tg: make("kernel_evon_qsa_selvec_top512_1tg")?,
+            qsa_selvec_top512_1tg_fast: make("kernel_evon_qsa_selvec_top512_1tg_fast")?,
             qsa_gqa_decode: make("kernel_evon_qsa_gqa_decode")?,
             qsa_gqa_grouped: make("kernel_evon_qsa_gqa_grouped")?,
             qsa_gqa_grouped_v2: make("kernel_evon_qsa_gqa_grouped_v2")?,
@@ -1650,6 +1659,54 @@ impl QsaPlePipelines {
         enc.dispatch_thread_groups(MTLSize::new(n_tgs_x, 1, 1), MTLSize::new(128, 1, 1));
     }
 
+    /// Encodes Stage 2C-4X exact-FP32 `simdgroup_matrix` QSA indexer pool scoring (`32×32` tile).
+    pub fn encode_qsa_idx_score_mma32(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaIdxScoreBatchArgs,
+        idx_q_all: (&BufferRef, u64),
+        idx_k_pooled: (&BufferRef, u64),
+        pool_scores_all: (&BufferRef, u64),
+    ) {
+        let max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
+        let n_tgs_x = u64::from(max_n_pool.div_ceil(32).max(1));
+        enc.set_compute_pipeline_state(&self.qsa_idx_score_mma32);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaIdxScoreBatchArgs>() as u64,
+            (args as *const QsaIdxScoreBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(idx_q_all.0), idx_q_all.1);
+        enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
+        enc.set_buffer(3, Some(pool_scores_all.0), pool_scores_all.1);
+        enc.dispatch_thread_groups(MTLSize::new(n_tgs_x, 1, 1), MTLSize::new(128, 1, 1));
+    }
+
+    /// Encodes Stage 2C-4X exact-FP32 `simdgroup_matrix` paged-KV QSA indexer pool scoring (`32×32` tile).
+    pub fn encode_qsa_idx_score_mma32_paged(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &QsaIdxScoreBatchArgs,
+        idx_q_all: (&BufferRef, u64),
+        idx_k_pooled: (&BufferRef, u64),
+        pool_scores_all: (&BufferRef, u64),
+        page_table: (&BufferRef, u64),
+    ) {
+        let max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
+        let n_tgs_x = u64::from(max_n_pool.div_ceil(32).max(1));
+        enc.set_compute_pipeline_state(&self.qsa_idx_score_mma32_paged);
+        enc.set_bytes(
+            0,
+            mem::size_of::<QsaIdxScoreBatchArgs>() as u64,
+            (args as *const QsaIdxScoreBatchArgs).cast(),
+        );
+        enc.set_buffer(1, Some(idx_q_all.0), idx_q_all.1);
+        enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
+        enc.set_buffer(3, Some(pool_scores_all.0), pool_scores_all.1);
+        enc.set_buffer(4, Some(page_table.0), page_table.1);
+        enc.dispatch_thread_groups(MTLSize::new(n_tgs_x, 1, 1), MTLSize::new(128, 1, 1));
+    }
+
     /// Encodes 32-TG parallel deterministic exact top-K `SelectionVector` builder.
     pub fn encode_qsa_selvec(
         &self,
@@ -1679,7 +1736,12 @@ impl QsaPlePipelines {
         scores_all: (&BufferRef, u64),
         out_sel_all: (&BufferRef, u64),
     ) {
-        enc.set_compute_pipeline_state(&self.qsa_selvec_top512_1tg);
+        let use_fast = args.n_tok == 1 || (args.seq_pos0 + args.n_tok) / args.kpool >= 1536;
+        enc.set_compute_pipeline_state(if use_fast {
+            &self.qsa_selvec_top512_1tg_fast
+        } else {
+            &self.qsa_selvec_top512_1tg
+        });
         enc.set_bytes(
             0,
             mem::size_of::<QsaSelBatchArgs>() as u64,
@@ -6170,6 +6232,153 @@ mod tests {
                     assert!(
                         max_l < 1e-4 && max_p < 1e-4,
                         "idx_mma sp0={seq_pos0} nt={n_tok} err={max_l:.3e}/{max_p:.3e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stage2c4x_qsa_kernels_match_reference() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let qp = ctx.qsa_ple();
+        let opts = MTLResourceOptions::StorageModeShared;
+
+        // 1. idx_score_mma32(_paged) vs batch
+        let max_pools = 10_000usize;
+        let kpool = 4u32;
+        let n_pages = (max_pools * kpool as usize).div_ceil(64) + 1;
+        let pt: Vec<u32> = (0..n_pages as u32)
+            .map(|i| (n_pages as u32 - 1) - i)
+            .collect();
+        let b_pt = dev.new_buffer_with_data(pt.as_ptr().cast(), (pt.len() * 4) as u64, opts);
+        let idx_q: Vec<f32> = (0..32 * 512)
+            .map(|i| (i as f32 * 0.037).sin() * 0.5)
+            .collect();
+        let mut idx_k_lin = vec![0u16; max_pools * 128];
+        let mut idx_k_pag = vec![0u16; n_pages * 16 * 128];
+        for p in 0..max_pools {
+            let log_pos = p * (kpool as usize);
+            let phys_p = (pt[log_pos / 64] as usize) * 16 + (log_pos % 64) / (kpool as usize);
+            for d in 0..128 {
+                let h = f32_to_f16(((p * 17 + d * 13) as f32 * 0.019).cos() * 0.4);
+                idx_k_lin[p * 128 + d] = h;
+                idx_k_pag[phys_p * 128 + d] = h;
+            }
+        }
+        let b_iq = dev.new_buffer_with_data(idx_q.as_ptr().cast(), (idx_q.len() * 4) as u64, opts);
+        let b_kl = dev.new_buffer_with_data(
+            idx_k_lin.as_ptr().cast(),
+            (idx_k_lin.len() * 2) as u64,
+            opts,
+        );
+        let b_kp = dev.new_buffer_with_data(
+            idx_k_pag.as_ptr().cast(),
+            (idx_k_pag.len() * 2) as u64,
+            opts,
+        );
+        for seq_pos0 in [4096u32, 36_000u32] {
+            for n_tok in [8u32, 16, 32] {
+                let args = QsaIdxScoreBatchArgs {
+                    seq_pos0,
+                    n_tok,
+                    kpool,
+                    n_top_pool: 512,
+                    n_idx_head: 4,
+                    idx_dim: 128,
+                    score_stride: max_pools as u32,
+                    scale: 1.0 / 128.0f32.sqrt(),
+                };
+                let sc_r = dev.new_buffer((32 * max_pools * 4) as u64, opts);
+                let sc_l = dev.new_buffer((32 * max_pools * 4) as u64, opts);
+                let sc_p = dev.new_buffer((32 * max_pools * 4) as u64, opts);
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                qp.encode_qsa_idx_score_batch(enc, &args, (&b_iq, 0), (&b_kl, 0), (&sc_r, 0));
+                qp.encode_qsa_idx_score_mma32(enc, &args, (&b_iq, 0), (&b_kl, 0), (&sc_l, 0));
+                qp.encode_qsa_idx_score_mma32_paged(
+                    enc,
+                    &args,
+                    (&b_iq, 0),
+                    (&b_kp, 0),
+                    (&sc_p, 0),
+                    (&b_pt, 0),
+                );
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                unsafe {
+                    let sr =
+                        std::slice::from_raw_parts(sc_r.contents().cast::<f32>(), 32 * max_pools);
+                    let sl =
+                        std::slice::from_raw_parts(sc_l.contents().cast::<f32>(), 32 * max_pools);
+                    let sp =
+                        std::slice::from_raw_parts(sc_p.contents().cast::<f32>(), 32 * max_pools);
+                    let (mut ml, mut mp) = (0.0f32, 0.0f32);
+                    for b in 0..n_tok as usize {
+                        let np = ((seq_pos0 + b as u32 + 1) / kpool) as usize;
+                        for p in 0..np {
+                            let i = b * max_pools + p;
+                            ml = ml.max((sr[i] - sl[i]).abs());
+                            mp = mp.max((sr[i] - sp[i]).abs());
+                        }
+                    }
+                    println!("idx_mma32 sp0={seq_pos0} nt={n_tok}: lin={ml:.3e} pag={mp:.3e}");
+                    assert!(ml < 1e-4 && mp < 1e-4);
+                }
+            }
+        }
+
+        // 2. selvec_top512_1tg_fast strictly 0 diffs vs selvec_top512_1tg
+        for n_pool in [600usize, 1024usize, 4096usize, 16384usize] {
+            for mode in [0u32, 1u32, 2u32] {
+                let scores: Vec<f32> = (0..n_pool)
+                    .map(|i| match mode {
+                        0 => ((i as f32 * 0.137).sin() * 12.34) + ((i as f32 * 0.011).cos() * 3.21),
+                        1 => ((i * 37) % 13) as f32 - 6.0,
+                        _ => 1.25,
+                    })
+                    .collect();
+                let args = QsaSelBatchArgs {
+                    seq_pos0: (n_pool * 4 - 1) as u32,
+                    kpool: 4,
+                    n_top_pool: 512,
+                    n_tok: 1,
+                    score_stride: n_pool as u32,
+                    sel_stride: 2080,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let b_sc =
+                    dev.new_buffer_with_data(scores.as_ptr().cast(), (n_pool * 4) as u64, opts);
+                let run_s = |pso: &metal::ComputePipelineState| {
+                    let b_sel = dev.new_buffer(2080 * 4, opts);
+                    let cb = ctx.queue().new_command_buffer();
+                    let enc = cb.new_compute_command_encoder();
+                    enc.set_compute_pipeline_state(pso);
+                    enc.set_bytes(
+                        0,
+                        mem::size_of::<QsaSelBatchArgs>() as u64,
+                        (&args as *const QsaSelBatchArgs).cast(),
+                    );
+                    enc.set_buffer(1, Some(&b_sc), 0);
+                    enc.set_buffer(2, Some(&b_sel), 0);
+                    enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+                    enc.end_encoding();
+                    cb.commit();
+                    cb.wait_until_completed();
+                    b_sel
+                };
+                let a_buf = run_s(&qp.qsa_selvec_top512_1tg);
+                let b_buf = run_s(&qp.qsa_selvec_top512_1tg_fast);
+                unsafe {
+                    let a = std::slice::from_raw_parts(a_buf.contents().cast::<i32>(), 2080);
+                    let b = std::slice::from_raw_parts(b_buf.contents().cast::<i32>(), 2080);
+                    assert_eq!(
+                        a.iter().zip(b.iter()).filter(|(x, y)| x != y).count(),
+                        0,
+                        "selvec_fast mismatch n_pool={n_pool} mode={mode}"
                     );
                 }
             }

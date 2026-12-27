@@ -182,7 +182,7 @@ mod macos {
     #[inline]
     pub fn qsa_grouped_n_splits(n_tok: usize, max_n_sel: u32) -> u32 {
         if max_n_sel > 512 {
-            if n_tok >= 16 {
+            if n_tok > 16 {
                 8
             } else {
                 16
@@ -2724,7 +2724,16 @@ mod macos {
                             scale: 1.0 / 128.0f32.sqrt(),
                         };
                         if let Some(pt) = pt_buf {
-                            if nt >= 16 {
+                            if nt >= 16 && max_n_pool_idx >= 3072 {
+                                qsa_ple.encode_qsa_idx_score_mma32_paged(
+                                    enc,
+                                    &score_args,
+                                    (&batch.idx_q, 0),
+                                    (pooled_buf, qs * pooled_layer_bytes),
+                                    (&batch.idx_scores, 0),
+                                    (pt, 0),
+                                );
+                            } else if nt >= 16 {
                                 qsa_ple.encode_qsa_idx_score_mma_paged(
                                     enc,
                                     &score_args,
@@ -2743,6 +2752,14 @@ mod macos {
                                     (pt, 0),
                                 );
                             }
+                        } else if nt >= 16 && max_n_pool_idx >= 3072 {
+                            qsa_ple.encode_qsa_idx_score_mma32(
+                                enc,
+                                &score_args,
+                                (&batch.idx_q, 0),
+                                (pooled_buf, qs * pooled_layer_bytes),
+                                (&batch.idx_scores, 0),
+                            );
                         } else if nt >= 16 {
                             qsa_ple.encode_qsa_idx_score_mma(
                                 enc,
@@ -4886,7 +4903,8 @@ mod macos {
                         (&slot.idx_k_ring, qs * ring_layer_bytes),
                     );
                     bar_s2.push(&slot.idx_k_ring);
-                    if (run.seq_pos + rlen) / kpool > n_top_pool {
+                    let run_n_pool = (run.seq_pos + rlen) / kpool;
+                    if run_n_pool > n_top_pool {
                         let score_args = crate::QsaIdxScoreBatchArgs {
                             seq_pos0: run.seq_pos,
                             n_tok: rlen,
@@ -4898,7 +4916,16 @@ mod macos {
                             scale: 1.0 / 128.0f32.sqrt(),
                         };
                         if paged_kv.is_some() {
-                            if run.len >= 16 {
+                            if run.len >= 16 && run_n_pool >= 3072 {
+                                qsa_ple.encode_qsa_idx_score_mma32_paged(
+                                    enc,
+                                    &score_args,
+                                    (&batch.idx_q, off * 512 * 4),
+                                    (pooled_buf, qs * pooled_layer_bytes),
+                                    (&batch.idx_scores, off * (batch.n_pools_max as u64) * 4),
+                                    (&slot.page_table, 0),
+                                );
+                            } else if run.len >= 16 {
                                 qsa_ple.encode_qsa_idx_score_mma_paged(
                                     enc,
                                     &score_args,
@@ -4917,6 +4944,14 @@ mod macos {
                                     (&slot.page_table, 0),
                                 );
                             }
+                        } else if run.len >= 16 && run_n_pool >= 3072 {
+                            qsa_ple.encode_qsa_idx_score_mma32(
+                                enc,
+                                &score_args,
+                                (&batch.idx_q, off * 512 * 4),
+                                (pooled_buf, qs * pooled_layer_bytes),
+                                (&batch.idx_scores, off * (batch.n_pools_max as u64) * 4),
+                            );
                         } else if run.len >= 16 {
                             qsa_ple.encode_qsa_idx_score_mma(
                                 enc,
