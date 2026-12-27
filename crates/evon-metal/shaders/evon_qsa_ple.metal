@@ -4686,6 +4686,134 @@ kernel void kernel_evon_qsa_idx_score_tiled_paged(
         tg_id, n_tgs2, tid2.x, tpg2.x, sg, lane);
 }
 
+// ===========================================================================
+// Stage 2C-4W: Exact-FP32 simdgroup_matrix QSA indexer pool scoring
+//   Tile: 32 tokens x 16 pools (loads each pooled key ONCE for all 32 tokens!)
+//   Grid: (ceil(max_n_pool / 16), 1, 1) x (128, 1, 1) | 14.75 KiB SRAM
+// ===========================================================================
+template <bool PAGED>
+inline void evq_idx_score_mma_body(
+        constant EvonQsaIdxScoreBatchArgs &args,
+        device const float *idx_q_all,
+        device const half  *idx_k_pooled,
+        device float *pool_scores_all,
+        device const uint *page_table,
+        threadgroup float *tg_k,
+        threadgroup float *tg_q,
+        threadgroup float *tg_acc,
+        uint tg_x,
+        uint tid,
+        uint sg) {
+    if (args.idx_dim != 128u || args.n_idx_head != 4u) return;
+    const uint max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
+    const uint p_base = tg_x * 16u;
+    if (p_base >= max_n_pool || max_n_pool <= args.n_top_pool) return;
+
+    // 1. Load 16 pools x 128 dims ONCE into tg_k[16][132] (half4 -> float4)
+    const uint kp = tid >> 3u;       // 0..15
+    const uint kid = tid & 7u;       // 0..7
+    const uint p_idx = p_base + kp;
+    const bool valid_p = p_idx < max_n_pool;
+    const uint phys_p = (valid_p && PAGED) ? evq_paged_pool(page_table, p_idx, args.kpool) : p_idx;
+    device const half4 *kp4 = (device const half4 *)(idx_k_pooled + ulong(phys_p) * 128ul);
+    threadgroup float4 *dst_k4 = (threadgroup float4 *)(tg_k + kp * 132u);
+    #pragma unroll
+    for (uint u = 0u; u < 4u; ++u) {
+        const uint off4 = kid * 4u + u;
+        dst_k4[off4] = valid_p ? float4(kp4[off4]) : float4(0.0f);
+    }
+    for (uint i = tid; i < 512u; i += 128u) tg_acc[i] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sg_r = sg >> 1u;      // 0..1 (16 tokens/SG)
+    const uint sg_c = sg & 1u;       // 0..1 (8 pools/SG)
+    const uint qb = tid >> 2u;       // 0..31
+    const uint qk = (tid & 3u) << 3u; // 0,8,16,24
+    const bool valid_b = qb < args.n_tok;
+
+    // 2. For each of 4 indexer heads: [32x128] * [128x16] via simdgroup_matrix
+    for (uint h = 0u; h < 4u; ++h) {
+        simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma unroll
+        for (uint ks = 0u; ks < 128u; ks += 32u) {
+            threadgroup float4 *dq4 = (threadgroup float4 *)(tg_q + qb * 36u + qk);
+            if (valid_b) {
+                device const float4 *qp4 = (device const float4 *)(idx_q_all + ulong(qb) * 512ul + ulong(h) * 128ul + ks + qk);
+                dq4[0] = qp4[0];
+                dq4[1] = qp4[1];
+            } else {
+                dq4[0] = float4(0.0f);
+                dq4[1] = float4(0.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_matrix<float, 8, 8> mq0, mq1, mk;
+                simdgroup_load(mq0, tg_q + (sg_r * 16u + 0u) * 36u + kk, 36u);
+                simdgroup_load(mq1, tg_q + (sg_r * 16u + 8u) * 36u + kk, 36u);
+                simdgroup_load(mk, tg_k + (sg_c * 8u) * 132u + ks + kk, 132u, ulong2(0), true);
+                simdgroup_multiply_accumulate(acc0, mq0, mk, acc0);
+                simdgroup_multiply_accumulate(acc1, mq1, mk, acc1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        simdgroup_store(acc0, tg_q + (sg_r * 16u + 0u) * 16u + sg_c * 8u, 16u);
+        simdgroup_store(acc1, tg_q + (sg_r * 16u + 8u) * 16u + sg_c * 8u, 16u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 512u; i += 128u) {
+            tg_acc[i] += max(tg_q[i], 0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 3. Epilogue: write scaled scores respecting per-token causal n_pool_b
+    for (uint i = tid; i < 512u; i += 128u) {
+        const uint b = i >> 4u;
+        const uint pp = i & 15u;
+        const uint p = p_base + pp;
+        if (b < args.n_tok) {
+            const uint n_pool_b = (args.seq_pos0 + b + 1u) / args.kpool;
+            if (n_pool_b > args.n_top_pool && p < n_pool_b) {
+                pool_scores_all[ulong(b) * ulong(args.score_stride) + p] = tg_acc[i] * args.scale;
+            }
+        }
+    }
+}
+
+kernel void kernel_evon_qsa_idx_score_mma(
+        constant EvonQsaIdxScoreBatchArgs &args [[buffer(0)]],
+        device const float *idx_q_all           [[buffer(1)]],
+        device const half  *idx_k_pooled        [[buffer(2)]],
+        device float *pool_scores_all           [[buffer(3)]],
+        uint tg_x [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float tg_k[16u * 132u];  // 8.25 KiB
+    threadgroup float tg_q[32u * 36u];   // 4.50 KiB
+    threadgroup float tg_acc[32u * 16u]; // 2.00 KiB
+    evq_idx_score_mma_body<false>(
+        args, idx_q_all, idx_k_pooled, pool_scores_all, nullptr,
+        tg_k, tg_q, tg_acc, tg_x, tid, sg);
+}
+
+kernel void kernel_evon_qsa_idx_score_mma_paged(
+        constant EvonQsaIdxScoreBatchArgs &args [[buffer(0)]],
+        device const float *idx_q_all           [[buffer(1)]],
+        device const half  *idx_k_pooled        [[buffer(2)]],
+        device float *pool_scores_all           [[buffer(3)]],
+        device const uint *page_table           [[buffer(4)]],
+        uint tg_x [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float tg_k[16u * 132u];  // 8.25 KiB
+    threadgroup float tg_q[32u * 36u];   // 4.50 KiB
+    threadgroup float tg_acc[32u * 16u]; // 2.00 KiB
+    evq_idx_score_mma_body<true>(
+        args, idx_q_all, idx_k_pooled, pool_scores_all, page_table,
+        tg_k, tg_q, tg_acc, tg_x, tid, sg);
+}
+
 template <bool PAGED>
 inline void evq_gqa_grouped_v2_body(
         constant EvonQsaAttnBatchArgs &args,

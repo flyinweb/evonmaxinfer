@@ -799,22 +799,33 @@ fn main() {
                 );
                 let max_n_pool_idx = (seq_pos + nt) / kpool;
                 if max_n_pool_idx > n_top_pool {
-                    qsa_ple.encode_qsa_idx_score_batch(
-                        enc,
-                        &evon_metal::QsaIdxScoreBatchArgs {
-                            seq_pos0: seq_pos,
-                            n_tok: nt,
-                            kpool,
-                            n_top_pool,
-                            n_idx_head: 4,
-                            idx_dim: 128,
-                            score_stride: batch.n_pools_max as u32,
-                            scale: 1.0 / 128.0f32.sqrt(),
-                        },
-                        (&batch.idx_q, 0),
-                        (&state.idx_k_pooled, qs * pooled_layer_bytes),
-                        (&batch.idx_scores, 0),
-                    );
+                    let score_args = evon_metal::QsaIdxScoreBatchArgs {
+                        seq_pos0: seq_pos,
+                        n_tok: nt,
+                        kpool,
+                        n_top_pool,
+                        n_idx_head: 4,
+                        idx_dim: 128,
+                        score_stride: batch.n_pools_max as u32,
+                        scale: 1.0 / 128.0f32.sqrt(),
+                    };
+                    if nt >= 16 {
+                        qsa_ple.encode_qsa_idx_score_mma(
+                            enc,
+                            &score_args,
+                            (&batch.idx_q, 0),
+                            (&state.idx_k_pooled, qs * pooled_layer_bytes),
+                            (&batch.idx_scores, 0),
+                        );
+                    } else {
+                        qsa_ple.encode_qsa_idx_score_batch(
+                            enc,
+                            &score_args,
+                            (&batch.idx_q, 0),
+                            (&state.idx_k_pooled, qs * pooled_layer_bytes),
+                            (&batch.idx_scores, 0),
+                        );
+                    }
                 }
                 let n_kv_0 = seq_pos + 1;
                 let n_pool_0 = n_kv_0 / kpool;

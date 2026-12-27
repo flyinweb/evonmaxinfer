@@ -751,10 +751,16 @@ mod macos {
                     2 => (&self.hc_down_q8_0_b2, u64::from(total_n), 1u64, 256u64),
                     3 => (&self.hc_down_q8_0_b3, u64::from(total_n), 1u64, 256u64),
                     4 => (&self.hc_down_q8_0_b4, u64::from(total_n), 1u64, 256u64),
-                    5..=8 => (
+                    5..=7 => (
                         &self.hc_down_q8_0_batch_b8,
                         u64::from(total_n),
                         1u64,
+                        256u64,
+                    ),
+                    8 => (
+                        &self.hc_down_q8_0_tile4_2d_b32,
+                        u64::from(total_n.div_ceil(4)),
+                        u64::from(args.n_tok.div_ceil(4)),
                         256u64,
                     ),
                     _ => (
@@ -2718,8 +2724,8 @@ mod macos {
                             scale: 1.0 / 128.0f32.sqrt(),
                         };
                         if let Some(pt) = pt_buf {
-                            if max_n_pool_idx >= 4096 && nt >= 16 {
-                                qsa_ple.encode_qsa_idx_score_tiled_paged(
+                            if nt >= 16 {
+                                qsa_ple.encode_qsa_idx_score_mma_paged(
                                     enc,
                                     &score_args,
                                     (&batch.idx_q, 0),
@@ -2737,6 +2743,14 @@ mod macos {
                                     (pt, 0),
                                 );
                             }
+                        } else if nt >= 16 {
+                            qsa_ple.encode_qsa_idx_score_mma(
+                                enc,
+                                &score_args,
+                                (&batch.idx_q, 0),
+                                (pooled_buf, qs * pooled_layer_bytes),
+                                (&batch.idx_scores, 0),
+                            );
                         } else {
                             qsa_ple.encode_qsa_idx_score_batch(
                                 enc,
@@ -4884,8 +4898,8 @@ mod macos {
                             scale: 1.0 / 128.0f32.sqrt(),
                         };
                         if paged_kv.is_some() {
-                            if (run.seq_pos + run.len as u32) / kpool >= 4096 && run.len >= 16 {
-                                qsa_ple.encode_qsa_idx_score_tiled_paged(
+                            if run.len >= 16 {
+                                qsa_ple.encode_qsa_idx_score_mma_paged(
                                     enc,
                                     &score_args,
                                     (&batch.idx_q, off * 512 * 4),
@@ -4903,6 +4917,14 @@ mod macos {
                                     (&slot.page_table, 0),
                                 );
                             }
+                        } else if run.len >= 16 {
+                            qsa_ple.encode_qsa_idx_score_mma(
+                                enc,
+                                &score_args,
+                                (&batch.idx_q, off * 512 * 4),
+                                (pooled_buf, qs * pooled_layer_bytes),
+                                (&batch.idx_scores, off * (batch.n_pools_max as u64) * 4),
+                            );
                         } else {
                             qsa_ple.encode_qsa_idx_score_batch(
                                 enc,
