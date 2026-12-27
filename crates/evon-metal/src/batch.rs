@@ -346,6 +346,7 @@ mod macos {
         pub mm_bf16_f32: ComputePipelineState,
         pub mm_bf16_f32_b16: ComputePipelineState,
         pub mm_bf16_f32_b32: ComputePipelineState,
+        pub mm_bf16_f32_nr4_bt4: ComputePipelineState,
         pub mm_bf16_mma_b32: ComputePipelineState,
         pub gdn_conv_batch: ComputePipelineState,
         pub gdn_ssm_batch: ComputePipelineState,
@@ -357,6 +358,7 @@ mod macos {
         pub gdn_conv_ssm_evdn_v2_t1024: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v3_t512: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v3_t1024: ComputePipelineState,
+        pub gdn_conv_ssm_evdn_v4b_t512: ComputePipelineState,
         pub gdn_evdn_batch: ComputePipelineState,
         pub gdn_evdn_ssm_out_b1: ComputePipelineState,
         pub gdn_evdn_ssm_out_b2: ComputePipelineState,
@@ -524,6 +526,7 @@ mod macos {
                 mm_bf16_f32: p("kernel_evon_mm_bf16_f32")?,
                 mm_bf16_f32_b16: p("kernel_evon_mm_bf16_f32_b16")?,
                 mm_bf16_f32_b32: p("kernel_evon_mm_bf16_f32_b32")?,
+                mm_bf16_f32_nr4_bt4: p("kernel_evon_mm_bf16_f32_nr4_bt4")?,
                 mm_bf16_mma_b32: p("kernel_evon_mm_bf16_mma_b32")?,
                 gdn_conv_batch: p("kernel_evon_gdn_conv_batch")?,
                 gdn_ssm_batch: p("kernel_evon_gdn_ssm_batch")?,
@@ -535,6 +538,7 @@ mod macos {
                 gdn_conv_ssm_evdn_v2_t1024: p("kernel_evon_gdn_conv_ssm_evdn_v2_t1024")?,
                 gdn_conv_ssm_evdn_v3_t512: p("kernel_evon_gdn_conv_ssm_evdn_v3_t512")?,
                 gdn_conv_ssm_evdn_v3_t1024: p("kernel_evon_gdn_conv_ssm_evdn_v3_t1024")?,
+                gdn_conv_ssm_evdn_v4b_t512: p("kernel_evon_gdn_conv_ssm_evdn_v4b_t512")?,
                 gdn_evdn_batch: p("kernel_evon_gdn_evdn_batch")?,
                 gdn_evdn_ssm_out_b1: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b1")?,
                 gdn_evdn_ssm_out_b2: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b2")?,
@@ -1023,7 +1027,16 @@ mod macos {
                 n,
                 _pad: 0,
             };
-            enc.set_compute_pipeline_state(&self.mm_bf16_f32);
+            let (pso, gx, gy) = if n_tok >= 4 {
+                (
+                    &self.mm_bf16_f32_nr4_bt4,
+                    u64::from(n.div_ceil(16)),
+                    u64::from(n_tok.div_ceil(4)),
+                )
+            } else {
+                (&self.mm_bf16_f32, u64::from(n.div_ceil(4)), 1u64)
+            };
+            enc.set_compute_pipeline_state(pso);
             enc.set_bytes(
                 0,
                 mem::size_of::<EvbMmArgs>() as u64,
@@ -1032,10 +1045,7 @@ mod macos {
             enc.set_buffer(1, Some(w.0), w.1);
             enc.set_buffer(2, Some(x.0), x.1);
             enc.set_buffer(3, Some(y.0), y.1);
-            enc.dispatch_thread_groups(
-                MTLSize::new(u64::from(n.div_ceil(4)), u64::from(n_tok.div_ceil(8)), 1),
-                MTLSize::new(128, 1, 1),
-            );
+            enc.dispatch_thread_groups(MTLSize::new(gx, gy, 1), MTLSize::new(128, 1, 1));
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1121,7 +1131,9 @@ mod macos {
             conv_snap: (&BufferRef, u64),
             ssm_snap: (&BufferRef, u64),
         ) {
-            let (pso, tpg) = if use_1024
+            let (pso, tpg) = if args.n_tok >= 3 {
+                (&self.gdn_conv_ssm_evdn_v4b_t512, 512u64)
+            } else if use_1024
                 && self
                     .gdn_conv_ssm_evdn_v3_t1024
                     .max_total_threads_per_threadgroup()
@@ -9777,16 +9789,18 @@ mod tests {
             MTLSize::new(u64::from(n.div_ceil(32)), 1, 1),
             MTLSize::new(128, 1, 1),
         );
-        bt.encode_mm(
-            enc,
-            &bt.mm_q4_k_f32,
-            false,
-            nt,
-            k,
-            n,
-            (&bw, 0),
-            (&bx, 0),
-            (&yn, 0),
+        enc.set_compute_pipeline_state(&bt.mm_q4_k_mma32_nox_k64_b32);
+        enc.set_bytes(
+            0,
+            mem::size_of::<EvbMmArgs>() as u64,
+            (&args as *const EvbMmArgs).cast(),
+        );
+        enc.set_buffer(1, Some(&bw), 0);
+        enc.set_buffer(2, Some(&bx), 0);
+        enc.set_buffer(3, Some(&yn), 0);
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(n.div_ceil(32)), 1, 1),
+            MTLSize::new(128, 1, 1),
         );
         enc.end_encoding();
         cb.commit();
@@ -9804,5 +9818,234 @@ mod tests {
             ma, 0.0,
             "q4k mma32_nox_k64_b32 must be 0.0e0 bit-exact vs mma32_2x2_b32"
         );
+    }
+
+    #[test]
+    fn stage2c5d_gdn_v4b_parity() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let bt = ctx.batch();
+        let dev = ctx.device();
+        let opts = MTLResourceOptions::StorageModeShared;
+        let mut seed = 0x5D5D_2026_1227_0002u64;
+        let mut rng = || -> u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let rf = |r: &mut dyn FnMut() -> u32, s: f32| -> f32 {
+            ((r() & 0xFFFF) as f32 / 65535.0 - 0.5) * s
+        };
+
+        // GDN v4b vs v3 across B=4, 8, 32 with snapshots!
+        let (nk, nv, d, cvd) = (16usize, 32usize, 128usize, 8192usize);
+        let qz_v: Vec<f32> = (0..32 * 12288).map(|_| rf(&mut rng, 0.3)).collect();
+        let ba_v: Vec<f32> = (0..32 * 64).map(|_| rf(&mut rng, 0.5)).collect();
+        let ci_v: Vec<f32> = (0..3 * cvd).map(|_| rf(&mut rng, 0.2)).collect();
+        let cw_v: Vec<f32> = (0..cvd * 4).map(|_| rf(&mut rng, 0.2)).collect();
+        let dt_v: Vec<f32> = (0..nv).map(|_| rf(&mut rng, 0.2)).collect();
+        let sa_v: Vec<f32> = (0..nv).map(|_| -0.1f32).collect();
+        let sn_v: Vec<f32> = (0..d).map(|_| 1.0f32).collect();
+        let st_v: Vec<f32> = (0..nv * 16384).map(|_| rf(&mut rng, 0.05)).collect();
+        let b_qz = dev.new_buffer_with_data(qz_v.as_ptr().cast(), (qz_v.len() * 4) as u64, opts);
+        let b_ba = dev.new_buffer_with_data(ba_v.as_ptr().cast(), (ba_v.len() * 4) as u64, opts);
+        let b_ci = dev.new_buffer_with_data(ci_v.as_ptr().cast(), (ci_v.len() * 4) as u64, opts);
+        let b_cw = dev.new_buffer_with_data(cw_v.as_ptr().cast(), (cw_v.len() * 4) as u64, opts);
+        let b_dt = dev.new_buffer_with_data(dt_v.as_ptr().cast(), (dt_v.len() * 4) as u64, opts);
+        let b_sa = dev.new_buffer_with_data(sa_v.as_ptr().cast(), (sa_v.len() * 4) as u64, opts);
+        let b_sn = dev.new_buffer_with_data(sn_v.as_ptr().cast(), (sn_v.len() * 4) as u64, opts);
+        for &bnt in &[4u32, 8, 32] {
+            let co_r = dev.new_buffer((3 * cvd * 4) as u64, opts);
+            let co_t = dev.new_buffer((3 * cvd * 4) as u64, opts);
+            let st_r =
+                dev.new_buffer_with_data(st_v.as_ptr().cast(), (st_v.len() * 4) as u64, opts);
+            let st_t =
+                dev.new_buffer_with_data(st_v.as_ptr().cast(), (st_v.len() * 4) as u64, opts);
+            let go_r = dev.new_buffer((bnt as usize * 4096 * 4) as u64, opts);
+            let go_t = dev.new_buffer((bnt as usize * 4096 * 4) as u64, opts);
+            let cs_r = dev.new_buffer((2 * 3 * cvd * 4) as u64, opts);
+            let cs_t = dev.new_buffer((2 * 3 * cvd * 4) as u64, opts);
+            let ss_r = dev.new_buffer((2 * nv * 16384 * 4) as u64, opts);
+            let ss_t = dev.new_buffer((2 * nv * 16384 * 4) as u64, opts);
+            let ga = EvbGdnConvSsmArgs {
+                n_tok: bnt,
+                n_k_heads: nk as u32,
+                n_v_heads: nv as u32,
+                head_dim: d as u32,
+                qkvz_stride: 12288,
+                n_snaps: 2,
+                conv_snap_stride: (3 * cvd) as u32,
+                ssm_snap_stride: (nv * 16384) as u32,
+                layer_conv_off: 0,
+                layer_ssm_off: 0,
+                eps: 1e-6,
+                _pad0: 0,
+            };
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&bt.gdn_conv_ssm_evdn_v3_t512);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbGdnConvSsmArgs>() as u64,
+                (&ga as *const EvbGdnConvSsmArgs).cast(),
+            );
+            for (idx, b) in [
+                (&b_qz, 0u64),
+                (&b_ba, 0),
+                (&b_ci, 0),
+                (&co_r, 0),
+                (&b_cw, 0),
+                (&b_dt, 0),
+                (&b_sa, 0),
+                (&b_sn, 0),
+                (&st_r, 0),
+                (&go_r, 0),
+                (&cs_r, 0),
+                (&ss_r, 0),
+            ]
+            .iter()
+            .enumerate()
+            {
+                enc.set_buffer((idx + 1) as u64, Some(b.0), b.1);
+            }
+            enc.dispatch_thread_groups(MTLSize::new(nv as u64, 1, 1), MTLSize::new(512, 1, 1));
+            bt.encode_gdn_conv_ssm_evdn_batch(
+                enc,
+                false,
+                &ga,
+                (&b_qz, 0),
+                (&b_ba, 0),
+                (&b_ci, 0),
+                (&co_t, 0),
+                (&b_cw, 0),
+                (&b_dt, 0),
+                (&b_sa, 0),
+                (&b_sn, 0),
+                (&st_t, 0),
+                (&go_t, 0),
+                (&cs_t, 0),
+                (&ss_t, 0),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let len = (bnt as usize) * 4096;
+            let gr = unsafe { std::slice::from_raw_parts(go_r.contents().cast::<f32>(), len) };
+            let gt = unsafe { std::slice::from_raw_parts(go_t.contents().cast::<f32>(), len) };
+            let e_out = gr
+                .iter()
+                .zip(gt.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let sr2 =
+                unsafe { std::slice::from_raw_parts(st_r.contents().cast::<f32>(), nv * 16384) };
+            let st2 =
+                unsafe { std::slice::from_raw_parts(st_t.contents().cast::<f32>(), nv * 16384) };
+            let e_st = sr2
+                .iter()
+                .zip(st2.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(
+                e_out, 0.0,
+                "gdn v4b B={bnt} e_out={e_out:.3e} must be 0.0e0"
+            );
+            assert_eq!(e_st, 0.0, "gdn v4b B={bnt} e_st={e_st:.3e} must be 0.0e0");
+        }
+    }
+
+    #[test]
+    fn stage2c5d_bf16_nr4_bt4_bit_exact() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let queue = ctx.queue();
+        let bt = ctx.batch();
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+        let k = 256u32;
+        let mut seed_w = 0xBF16_5D5D_1234_5678u64;
+        let mut rng_u16 = || -> u16 {
+            seed_w ^= seed_w << 13;
+            seed_w ^= seed_w >> 7;
+            seed_w ^= seed_w << 17;
+            // finite BF16 exponent in [0x38..0x42]
+            let sign = ((seed_w >> 63) as u16) << 15;
+            let exp = (0x38 + ((seed_w >> 40) % 10) as u16) << 7;
+            let mant = ((seed_w >> 32) & 0x7f) as u16;
+            sign | exp | mant
+        };
+        let mut seed_x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rng_f = || -> f32 {
+            seed_x ^= seed_x << 13;
+            seed_x ^= seed_x >> 7;
+            seed_x ^= seed_x << 17;
+            (((seed_x >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 0.5
+        };
+        for &n in &[131u32, 256u32] {
+            let wb = dev.new_buffer((n * k * 2) as u64, opts);
+            let xb = dev.new_buffer((32 * k * 4) as u64, opts);
+            let yr = dev.new_buffer((32 * n * 4) as u64, opts);
+            let yt = dev.new_buffer((32 * n * 4) as u64, opts);
+            unsafe {
+                let wp = wb.contents().cast::<u16>();
+                for i in 0..(n * k) as usize {
+                    *wp.add(i) = rng_u16();
+                }
+                let xp = xb.contents().cast::<f32>();
+                for i in 0..(32 * k) as usize {
+                    *xp.add(i) = rng_f();
+                }
+            }
+            for &nt in &[4u32, 7, 8, 16, 25, 32] {
+                let args = EvbMmArgs {
+                    n_tok: nt,
+                    k,
+                    n,
+                    _pad: 0,
+                };
+                let cb = queue.new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                enc.set_compute_pipeline_state(&bt.mm_bf16_f32);
+                enc.set_bytes(
+                    0,
+                    std::mem::size_of::<EvbMmArgs>() as u64,
+                    (&args as *const EvbMmArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&wb), 0);
+                enc.set_buffer(2, Some(&xb), 0);
+                enc.set_buffer(3, Some(&yr), 0);
+                enc.dispatch_thread_groups(
+                    MTLSize::new(u64::from(n.div_ceil(4)), u64::from(nt.div_ceil(8)), 1),
+                    MTLSize::new(128, 1, 1),
+                );
+                enc.set_compute_pipeline_state(&bt.mm_bf16_f32_nr4_bt4);
+                enc.set_bytes(
+                    0,
+                    std::mem::size_of::<EvbMmArgs>() as u64,
+                    (&args as *const EvbMmArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&wb), 0);
+                enc.set_buffer(2, Some(&xb), 0);
+                enc.set_buffer(3, Some(&yt), 0);
+                enc.dispatch_thread_groups(
+                    MTLSize::new(u64::from(n.div_ceil(16)), u64::from(nt.div_ceil(4)), 1),
+                    MTLSize::new(128, 1, 1),
+                );
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                let len = (nt * n) as usize;
+                let r = unsafe { std::slice::from_raw_parts(yr.contents().cast::<f32>(), len) };
+                let t = unsafe { std::slice::from_raw_parts(yt.contents().cast::<f32>(), len) };
+                let diff_bits = r
+                    .iter()
+                    .zip(t.iter())
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(
+                    diff_bits, 0,
+                    "bf16 nr4_bt4 n={n} nt={nt} diff_bits={diff_bits} must be 0"
+                );
+            }
+        }
     }
 }
