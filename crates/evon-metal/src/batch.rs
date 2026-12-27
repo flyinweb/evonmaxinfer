@@ -307,6 +307,7 @@ mod macos {
         pub mm_q4_k_mma32_2x2_k64_b32: ComputePipelineState,
         pub mm_q4_k_mma32_nox_k64_b32: ComputePipelineState,
         pub mm_q4_k_mma32_32x8_k64_b32: ComputePipelineState,
+        pub mm_q4_k_16x8_k64_b8: ComputePipelineState,
         pub mm_q4_k_mma16_b32: ComputePipelineState,
         pub mm_q4_k_mma16_k64_b32: ComputePipelineState,
         pub mm_q4_k_mma32_2x2_db_b32: ComputePipelineState,
@@ -374,6 +375,7 @@ mod macos {
         pub ffn_router_shexp_mma_b32: ComputePipelineState,
         pub ffn_router_shexp_mma8_b32: ComputePipelineState,
         pub ffn_router_shexp_mma8_2d_b32: ComputePipelineState,
+        pub ffn_router_shexp_mma8_2d_nox_k64_b32: ComputePipelineState,
         pub ffn_router_shexp_mma_hw_b32: ComputePipelineState,
         pub ffn_router_shexp_mma_f16_b32: ComputePipelineState,
         pub ffn_shexp_down_q8_0_b1: ComputePipelineState,
@@ -381,6 +383,7 @@ mod macos {
         pub ffn_shexp_down_q8_0_b3: ComputePipelineState,
         pub ffn_shexp_down_q8_0_b8: ComputePipelineState,
         pub ffn_shexp_down_q8_0_mma_b32: ComputePipelineState,
+        pub ffn_shexp_down_q8_0_16x8_2d_k64_b32: ComputePipelineState,
         pub ffn_shexp_down_q8_0_mma_hw_b32: ComputePipelineState,
         pub ffn_shexp_down_q8_0_mma_f16_b32: ComputePipelineState,
         pub ffn_router_shexp_q4_k_batch: ComputePipelineState,
@@ -491,6 +494,7 @@ mod macos {
                 mm_q4_k_mma32_2x2_k64_b32: p("kernel_evon_mm_q4_k_mma32_2x2_k64_b32")?,
                 mm_q4_k_mma32_nox_k64_b32: p("kernel_evon_mm_q4_k_mma32_nox_k64_b32")?,
                 mm_q4_k_mma32_32x8_k64_b32: p("kernel_evon_mm_q4_k_mma32_32x8_k64_b32")?,
+                mm_q4_k_16x8_k64_b8: p("kernel_evon_mm_q4_k_16x8_k64_b8")?,
                 mm_q4_k_mma16_b32: p("kernel_evon_mm_q4_k_mma16_b32")?,
                 mm_q4_k_mma16_k64_b32: p("kernel_evon_mm_q4_k_mma16_k64_b32")?,
                 mm_q4_k_mma32_2x2_db_b32: p("kernel_evon_mm_q4_k_mma32_2x2_db_b32")?,
@@ -558,6 +562,9 @@ mod macos {
                 ffn_router_shexp_mma_b32: p("kernel_evon_ffn_router_shexp_mma_b32")?,
                 ffn_router_shexp_mma8_b32: p("kernel_evon_ffn_router_shexp_mma8_b32")?,
                 ffn_router_shexp_mma8_2d_b32: p("kernel_evon_ffn_router_shexp_mma8_2d_b32")?,
+                ffn_router_shexp_mma8_2d_nox_k64_b32: p(
+                    "kernel_evon_ffn_router_shexp_mma8_2d_nox_k64_b32",
+                )?,
                 ffn_router_shexp_mma_hw_b32: p("kernel_evon_ffn_router_shexp_mma_hw_b32")?,
                 ffn_router_shexp_mma_f16_b32: p("kernel_evon_ffn_router_shexp_mma_f16_b32")?,
                 ffn_shexp_down_q8_0_b1: p("kernel_evon_ffn_shexp_down_q8_0_batch_b1")?,
@@ -565,6 +572,9 @@ mod macos {
                 ffn_shexp_down_q8_0_b3: p("kernel_evon_ffn_shexp_down_q8_0_batch_b3")?,
                 ffn_shexp_down_q8_0_b8: p("kernel_evon_ffn_shexp_down_q8_0_batch_b8")?,
                 ffn_shexp_down_q8_0_mma_b32: p("kernel_evon_ffn_shexp_down_q8_0_mma_b32")?,
+                ffn_shexp_down_q8_0_16x8_2d_k64_b32: p(
+                    "kernel_evon_ffn_shexp_down_q8_0_16x8_2d_k64_b32",
+                )?,
                 ffn_shexp_down_q8_0_mma_hw_b32: p("kernel_evon_ffn_shexp_down_q8_0_mma_hw_b32")?,
                 ffn_shexp_down_q8_0_mma_f16_b32: p("kernel_evon_ffn_shexp_down_q8_0_mma_f16_b32")?,
                 ffn_router_shexp_q4_k_batch: p("kernel_evon_ffn_router_shexp_q4_k_batch")?,
@@ -912,6 +922,17 @@ mod macos {
                                 u64::from(n.div_ceil(32)),
                                 1u64,
                                 128u64,
+                            )
+                        } else if n_tok == 8
+                            && n >= 1024
+                            && k.is_multiple_of(256)
+                            && n.is_multiple_of(16)
+                        {
+                            (
+                                &self.mm_q4_k_16x8_k64_b8,
+                                u64::from(n.div_ceil(16)),
+                                1u64,
+                                64u64,
                             )
                         } else {
                             (
@@ -1304,7 +1325,12 @@ mod macos {
             if !is_q4k && args.n_tok >= 9 {
                 let gx = u64::from(args.n_expert.div_ceil(8) + args.n_ff_shexp.div_ceil(8));
                 let gy = u64::from(args.n_tok.div_ceil(16));
-                enc.set_compute_pipeline_state(&self.ffn_router_shexp_mma8_2d_b32);
+                let pso = if args.n_embd.is_multiple_of(64) && args.n_embd >= 64 {
+                    &self.ffn_router_shexp_mma8_2d_nox_k64_b32
+                } else {
+                    &self.ffn_router_shexp_mma8_2d_b32
+                };
+                enc.set_compute_pipeline_state(pso);
                 enc.set_bytes(
                     0,
                     mem::size_of::<EvbRouterShexpArgs>() as u64,
@@ -1367,6 +1393,22 @@ mod macos {
             blk_out: (&BufferRef, u64),
         ) {
             if !is_q4k && args.n_tok >= 9 {
+                if args.n_ff_shexp.is_multiple_of(64) && args.n_ff_shexp >= 64 {
+                    let gx = u64::from(args.n_embd.div_ceil(16));
+                    let gy = u64::from(args.n_tok.div_ceil(16));
+                    enc.set_compute_pipeline_state(&self.ffn_shexp_down_q8_0_16x8_2d_k64_b32);
+                    enc.set_bytes(
+                        0,
+                        mem::size_of::<EvbRouterShexpArgs>() as u64,
+                        (args as *const EvbRouterShexpArgs).cast(),
+                    );
+                    enc.set_buffer(1, Some(wd_shexp.0), wd_shexp.1);
+                    enc.set_buffer(2, Some(shexp_mid.0), shexp_mid.1);
+                    enc.set_buffer(3, Some(shexp_gate.0), shexp_gate.1);
+                    enc.set_buffer(4, Some(blk_out.0), blk_out.1);
+                    enc.dispatch_thread_groups(MTLSize::new(gx, gy, 1), MTLSize::new(64, 1, 1));
+                    return;
+                }
                 let gx = u64::from(args.n_embd.div_ceil(32));
                 enc.set_compute_pipeline_state(&self.ffn_shexp_down_q8_0_mma_b32);
                 enc.set_bytes(
@@ -10245,6 +10287,220 @@ mod tests {
             assert_eq!(md(&in_r, &in_e, nt as usize * hc_m), 0.0);
             assert!(md(&lo_r, &lo_s, nt as usize * hc_nlo) < 1e-5);
             assert!(md(&in_r, &in_s, nt as usize * hc_m) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn stage2c5g_b8_16x8_and_shexp_bit_exact() {
+        let ctx = crate::EvonMetalContext::new().expect("Metal context");
+        let bt = ctx.batch();
+        let dev = ctx.device();
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+        let mut seed = 0x5657_2C57_1234_5678u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+
+        // 1) Q4_K B=8 16x8_k64_b8 bit-exact (0.0) vs mma32_b8
+        let k = 4096usize;
+        let n = 2048usize;
+        let nb = k / 256;
+        let wb = dev.new_buffer((n * nb * 144) as u64, opts);
+        let wp = wb.contents().cast::<u32>();
+        for i in 0..(n * nb * 144 / 4) {
+            unsafe {
+                *wp.add(i) = next_u32();
+            }
+        }
+        let bp = wb.contents().cast::<u8>();
+        for r in 0..n {
+            for b in 0..nb {
+                let off = (r * nb + b) * 144;
+                unsafe {
+                    *bp.add(off) = 0x00;
+                    *bp.add(off + 1) = 0x20;
+                    *bp.add(off + 2) = 0x00;
+                    *bp.add(off + 3) = 0x1C;
+                }
+            }
+        }
+        let xv: Vec<f32> = (0..8 * k)
+            .map(|_| ((next_u32() & 0xFFFF) as f32 / 65535.0) - 0.5)
+            .collect();
+        let xb = dev.new_buffer_with_data(xv.as_ptr().cast(), (xv.len() * 4) as u64, opts);
+        let yr = dev.new_buffer((8 * n * 4) as u64, opts);
+        let yt = dev.new_buffer((8 * n * 4) as u64, opts);
+        let args = EvbMmArgs {
+            n_tok: 8,
+            k: k as u32,
+            n: n as u32,
+            _pad: 0,
+        };
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&bt.mm_q4_k_mma32_b8);
+        enc.set_bytes(
+            0,
+            std::mem::size_of::<EvbMmArgs>() as u64,
+            (&args as *const EvbMmArgs).cast(),
+        );
+        enc.set_buffer(1, Some(&wb), 0);
+        enc.set_buffer(2, Some(&xb), 0);
+        enc.set_buffer(3, Some(&yr), 0);
+        enc.dispatch_thread_groups(MTLSize::new((n / 32) as u64, 1, 1), MTLSize::new(128, 1, 1));
+        enc.set_compute_pipeline_state(&bt.mm_q4_k_16x8_k64_b8);
+        enc.set_bytes(
+            0,
+            std::mem::size_of::<EvbMmArgs>() as u64,
+            (&args as *const EvbMmArgs).cast(),
+        );
+        enc.set_buffer(1, Some(&wb), 0);
+        enc.set_buffer(2, Some(&xb), 0);
+        enc.set_buffer(3, Some(&yt), 0);
+        enc.dispatch_thread_groups(MTLSize::new((n / 16) as u64, 1, 1), MTLSize::new(64, 1, 1));
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let r = unsafe { std::slice::from_raw_parts(yr.contents().cast::<f32>(), 8 * n) };
+        let t = unsafe { std::slice::from_raw_parts(yt.contents().cast::<f32>(), 8 * n) };
+        let diff_bits = r
+            .iter()
+            .zip(t.iter())
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(diff_bits, 0, "q4k 16x8_k64_b8 diff_bits={diff_bits}");
+
+        // 2) router+shexp mma8_2d_nox_k64 and shexp_down 16x8_2d_k64 bit-exact (0.0)
+        let n_embd = 512usize;
+        let n_exp = 64usize;
+        let n_ff = 128usize;
+        let nb_e = n_embd / 32;
+        let nb_f = n_ff / 32;
+        let w_router: Vec<f32> = (0..n_exp * n_embd)
+            .map(|_| ((next_u32() & 0xFFFF) as f32 / 65535.0) - 0.5)
+            .collect();
+        let w_gate: Vec<f32> = (0..n_embd)
+            .map(|_| ((next_u32() & 0xFFFF) as f32 / 65535.0) - 0.5)
+            .collect();
+        let b_wr =
+            dev.new_buffer_with_data(w_router.as_ptr().cast(), (w_router.len() * 4) as u64, opts);
+        let b_wg =
+            dev.new_buffer_with_data(w_gate.as_ptr().cast(), (w_gate.len() * 4) as u64, opts);
+        let make_q8 = |rows: usize, nb_q: usize, rng: &mut dyn FnMut() -> u32| {
+            let b = dev.new_buffer((rows * nb_q * 34) as u64, opts);
+            let p = b.contents().cast::<u8>();
+            for i in 0..(rows * nb_q * 34) {
+                unsafe {
+                    *p.add(i) = (rng() & 0xFF) as u8;
+                }
+            }
+            for r in 0..rows {
+                for ib in 0..nb_q {
+                    let off = (r * nb_q + ib) * 34;
+                    unsafe {
+                        *p.add(off) = 0x00;
+                        *p.add(off + 1) = 0x20;
+                    }
+                }
+            }
+            b
+        };
+        let b_wg_s = make_q8(n_ff, nb_e, &mut next_u32);
+        let b_wu_s = make_q8(n_ff, nb_e, &mut next_u32);
+        let b_wd_s = make_q8(n_embd, nb_f, &mut next_u32);
+        for nt in [9u32, 17u32, 32u32] {
+            let xv: Vec<f32> = (0..nt as usize * n_embd)
+                .map(|_| ((next_u32() & 0xFFFF) as f32 / 65535.0) - 0.5)
+                .collect();
+            let b_x = dev.new_buffer_with_data(xv.as_ptr().cast(), (xv.len() * 4) as u64, opts);
+            let ra = EvbRouterShexpArgs {
+                n_tok: nt,
+                n_embd: n_embd as u32,
+                n_expert: n_exp as u32,
+                n_ff_shexp: n_ff as u32,
+            };
+            let gx_rs = u64::from(ra.n_expert.div_ceil(8) + ra.n_ff_shexp.div_ceil(8));
+            let gy_rs = u64::from(nt.div_ceil(16));
+            let gx_sd = u64::from(ra.n_embd.div_ceil(16));
+            let b_rl_r = dev.new_buffer((nt as usize * n_exp * 4) as u64, opts);
+            let b_rl_t = dev.new_buffer((nt as usize * n_exp * 4) as u64, opts);
+            let b_sg_r = dev.new_buffer((nt as usize * 4) as u64, opts);
+            let b_sg_t = dev.new_buffer((nt as usize * 4) as u64, opts);
+            let b_sm_r = dev.new_buffer((nt as usize * n_ff * 4) as u64, opts);
+            let b_sm_t = dev.new_buffer((nt as usize * n_ff * 4) as u64, opts);
+            let b_sd_r = dev.new_buffer((nt as usize * n_embd * 4) as u64, opts);
+            let b_sd_t = dev.new_buffer((nt as usize * n_embd * 4) as u64, opts);
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            for (pso, rl, sg, sm) in [
+                (&bt.ffn_router_shexp_mma8_2d_b32, &b_rl_r, &b_sg_r, &b_sm_r),
+                (
+                    &bt.ffn_router_shexp_mma8_2d_nox_k64_b32,
+                    &b_rl_t,
+                    &b_sg_t,
+                    &b_sm_t,
+                ),
+            ] {
+                enc.set_compute_pipeline_state(pso);
+                enc.set_bytes(
+                    0,
+                    std::mem::size_of::<EvbRouterShexpArgs>() as u64,
+                    (&ra as *const EvbRouterShexpArgs).cast(),
+                );
+                enc.set_buffer(1, Some(&b_wr), 0);
+                enc.set_buffer(2, Some(&b_wg), 0);
+                enc.set_buffer(3, Some(&b_wg_s), 0);
+                enc.set_buffer(4, Some(&b_wu_s), 0);
+                enc.set_buffer(5, Some(&b_x), 0);
+                enc.set_buffer(6, Some(rl), 0);
+                enc.set_buffer(7, Some(sg), 0);
+                enc.set_buffer(8, Some(sm), 0);
+                enc.dispatch_thread_groups(MTLSize::new(gx_rs, gy_rs, 1), MTLSize::new(64, 1, 1));
+            }
+            enc.memory_barrier_with_resources(&[&b_sm_r, &b_sg_r]);
+            enc.set_compute_pipeline_state(&bt.ffn_shexp_down_q8_0_mma_b32);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<EvbRouterShexpArgs>() as u64,
+                (&ra as *const EvbRouterShexpArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&b_wd_s), 0);
+            enc.set_buffer(2, Some(&b_sm_r), 0);
+            enc.set_buffer(3, Some(&b_sg_r), 0);
+            enc.set_buffer(4, Some(&b_sd_r), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(ra.n_embd.div_ceil(32)), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+            enc.set_compute_pipeline_state(&bt.ffn_shexp_down_q8_0_16x8_2d_k64_b32);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<EvbRouterShexpArgs>() as u64,
+                (&ra as *const EvbRouterShexpArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&b_wd_s), 0);
+            enc.set_buffer(2, Some(&b_sm_r), 0);
+            enc.set_buffer(3, Some(&b_sg_r), 0);
+            enc.set_buffer(4, Some(&b_sd_t), 0);
+            enc.dispatch_thread_groups(MTLSize::new(gx_sd, gy_rs, 1), MTLSize::new(64, 1, 1));
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let md = |a: &metal::BufferRef, b: &metal::BufferRef, len: usize| unsafe {
+                let sa = std::slice::from_raw_parts(a.contents().cast::<f32>(), len);
+                let sb = std::slice::from_raw_parts(b.contents().cast::<f32>(), len);
+                sa.iter()
+                    .zip(sb.iter())
+                    .map(|(&x, &y)| (x - y).abs())
+                    .fold(0.0f32, f32::max)
+            };
+            assert_eq!(md(&b_rl_r, &b_rl_t, nt as usize * n_exp), 0.0);
+            assert_eq!(md(&b_sg_r, &b_sg_t, nt as usize), 0.0);
+            assert_eq!(md(&b_sm_r, &b_sm_t, nt as usize * n_ff), 0.0);
+            assert_eq!(md(&b_sd_r, &b_sd_t, nt as usize * n_embd), 0.0);
         }
     }
 }
