@@ -170,7 +170,6 @@ kernel void kernel_evon_token_embd_batch(
 
     threadgroup float tg_emb[2048];
     threadgroup float tg_red[32];
-    threadgroup float tg_inv;
 
     float sum_sq = 0.0f;
     for (uint ib = tid; ib < nb; ib += tpg) {
@@ -192,11 +191,11 @@ kernel void kernel_evon_token_embd_batch(
     if (sg == 0u) {
         const uint n_sg = tpg >> 5u;
         const float tot = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
-        if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
+        if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float inv_rms = tg_inv;
+    const float inv_rms = tg_red[0];
     const uint hc_dim = n_embd * args.hc_mult;
     device float *res_b = res_hc_out + ulong(b) * ulong(hc_dim);
     device float *xn_b = xn_out + ulong(b) * ulong(hc_dim);
@@ -238,7 +237,6 @@ kernel void kernel_evon_hc_norm_batch(
     device float *dst = xn_out + ulong(b) * ulong(hc_dim) + base;
     const uint n_sg = tpg >> 5u;
     threadgroup float tg_red[32];
-    threadgroup float tg_inv;
 
     float sq = 0.0f;
     for (uint j = tid; j < n_embd; j += tpg) {
@@ -250,10 +248,10 @@ kernel void kernel_evon_hc_norm_batch(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
         const float tot = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
-        if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
+        if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms = tg_inv;
+    const float inv_rms = tg_red[0];
     for (uint j = tid; j < n_embd; j += tpg) {
         dst[j] = (src[j] * inv_rms) * w_norm[base + j];
     }
@@ -286,7 +284,6 @@ kernel void kernel_evon_hc_post_norm_batch(
     device float *h_b = (args.save_h_out != 0u) ? (h_out + ulong(b) * ulong(hc_dim) + base) : res_b;
     const uint n_sg = tpg >> 5u;
     threadgroup float tg_red[32];
-    threadgroup float tg_inv;
 
     float sq = 0.0f;
     for (uint j = tid; j < n_embd; j += tpg) {
@@ -302,10 +299,10 @@ kernel void kernel_evon_hc_post_norm_batch(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
         const float tot = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
-        if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
+        if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms = tg_inv;
+    const float inv_rms = tg_red[0];
     device float *xn_b = xn_out + ulong(b) * ulong(hc_dim) + base;
     for (uint j = tid; j < n_embd; j += tpg) {
         xn_b[j] = (res_b[j] * inv_rms) * w_norm[base + j];
@@ -1339,7 +1336,6 @@ kernel void kernel_evon_mtp_eh_norm_batch(
     const uint eh_stride = n_embd + hc_dim;
     const uint n_sg = tpg >> 5u;
     threadgroup float tg_red[32];
-    threadgroup float tg_inv;
 
     device float *eh_b = eh_buf + ulong(b) * ulong(eh_stride);
     if (tg_id.x == 0u) {
@@ -1366,10 +1362,10 @@ kernel void kernel_evon_mtp_eh_norm_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             const float tot = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float inv = tg_inv;
+        const float inv = tg_red[0];
         for (uint j = tid; j < n_embd; j += tpg) {
             eh_b[j] = (tg_e[j] * inv) * w_enorm[j];
         }
@@ -1385,10 +1381,10 @@ kernel void kernel_evon_mtp_eh_norm_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             const float tot = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(hc_dim) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(hc_dim) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float inv = tg_inv;
+        const float inv = tg_red[0];
         device float *dst = eh_b + n_embd;
         for (uint j = tid; j < hc_dim; j += tpg) {
             dst[j] = (h_b[j] * inv) * w_hnorm[j];
@@ -5353,7 +5349,7 @@ template [[host_name("kernel_evon_gdn_conv_ssm_evdn_v6_bt16_snap_t512")]] kernel
 //              for gdn_out/qsa_out (n<=4096, n_tok>=17) and hc_up_mix (80x).
 // ===========================================================================
 // v0.1.3: Upgraded in-place from 16x8_k128+tg_out to 32x8_k64_reg (8.7 KiB = 3 TGs/core, NO tg_out, -22.0% cold-80L, diff_bits==0!)
-kernel void kernel_evon_hc_up_mix_q4_k_16x8_k128_b32(
+kernel void kernel_evon_hc_up_mix_q4_k_32x8_k64_reg_b32(
         constant EvbHcUpArgs &args [[buffer(0)]],
         device const uchar *w_up   [[buffer(1)]],
         device const float *lo     [[buffer(2)]],

@@ -385,8 +385,8 @@ pub struct MoePipelines {
     pub dn_iq2_xs_pre_r32_ilp2: ComputePipelineState,
     /// Stage 2C-5M: `dn_iq2_xs_pre_r64`.
     pub dn_iq2_xs_pre_r64: ComputePipelineState,
-    /// Stage 2C-5N: overflow-safe deterministic 1-TG pair/single sort for `B=24..32`.
-    pub moe_pair_sort_5n: ComputePipelineState,
+    /// Stage 2C-5N/5P/v0.1.4: fused top-8 routing + unified 5N/5P sort (`1` TG, `~5.1 KiB` SRAM).
+    pub moe_route_sort_5np: ComputePipelineState,
     /// Stage 2C-5N: `IQ2_XXS` `M=2` paired GU (`0.000e0`).
     pub gu_iq2_xxs_m2_5n: ComputePipelineState,
     /// Stage 2C-5N: `IQ2_XXS` `M=1` singleton GU (`0.000e0`).
@@ -399,8 +399,6 @@ pub struct MoePipelines {
     pub gu_iq1_s_m2_5o: ComputePipelineState,
     /// Stage 2C-5O: `IQ1_S` `M=1` singleton GU (`0.000e0`).
     pub gu_iq1_s_m1_5o: ComputePipelineState,
-    /// Stage 2C-5P: overflow-safe deterministic 1-TG capped-pair/singleton sort for `B=24..32`.
-    pub moe_cap_sort_5p: ComputePipelineState,
     /// Stage 2C-5P: `IQ2_XXS` DN capped L1-hot `M=2` (`6 KiB` SRAM, `0.000e0`).
     pub dn_iq2_xxs_cap_hot_5p: ComputePipelineState,
     /// Stage 2C-5P: `IQ2_XS` DN capped L1-hot `M=2` (`10 KiB` SRAM, `0.000e0`).
@@ -416,6 +414,11 @@ pub struct MoePipelines {
 }
 
 #[cfg(target_os = "macos")]
+/// 256-byte-aligned disjoint offset inside `moe_grp` (`>= 12288 B`) for the
+/// Stage 2C-5P sort region (`6400..11552`), allowing `moe_pair_sort_5n` (`0..6176`)
+/// and `moe_cap_sort_5p` to run concurrently behind a single barrier.
+pub const MOE_GRP_5P_OFF: u64 = 6400;
+
 impl MoePipelines {
     /// Compiles Stage 2B-2 MoE pipelines from `evon_moe_iq.metal` and combined persistent MoE source.
     pub fn from_libraries(
@@ -520,14 +523,13 @@ impl MoePipelines {
             dn_iq2_xxs_pre_r32: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_pre_r32")?,
             dn_iq2_xs_pre_r32_ilp2: make(lib_moe, "kernel_evon_moe_dn_iq2_xs_pre_r32_ilp2")?,
             dn_iq2_xs_pre_r64: make(lib_moe, "kernel_evon_moe_dn_iq2_xs_pre_r64")?,
-            moe_pair_sort_5n: make(lib_moe, "kernel_evon_moe_pair_sort_5n")?,
+            moe_route_sort_5np: make(lib_moe, "kernel_evon_moe_route_sort_5np")?,
             gu_iq2_xxs_m2_5n: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_m2_5n")?,
             gu_iq2_xxs_m1_5n: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_m1_5n")?,
             gu_iq1_m_m2_5n: make(lib_moe, "kernel_evon_moe_gu_iq1_m_m2_5n")?,
             gu_iq1_m_m1_5n: make(lib_moe, "kernel_evon_moe_gu_iq1_m_m1_5n")?,
             gu_iq1_s_m2_5o: make(lib_moe, "kernel_evon_moe_gu_iq1_s_m2_5o")?,
             gu_iq1_s_m1_5o: make(lib_moe, "kernel_evon_moe_gu_iq1_s_m1_5o")?,
-            moe_cap_sort_5p: make(lib_moe, "kernel_evon_moe_cap_sort_5p")?,
             dn_iq2_xxs_cap_hot_5p: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_cap_hot_5p")?,
             dn_iq2_xs_cap_hot_5p: make(lib_moe, "kernel_evon_moe_dn_iq2_xs_cap_hot_5p")?,
             dn_iq2_xxs_reg_m1_5p: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_reg_m1_5p")?,
@@ -536,35 +538,51 @@ impl MoePipelines {
         })
     }
 
-    /// Stage 2C-5N/5O: Encodes overflow-safe pair/single sort + indirect `M=2`/`M=1` GU
-    /// for `IQ2_XXS` (16), `IQ1_S` (19), and `IQ1_M` (29) at `n_tok = 24..=32, top_k = 8, n_expert <= 256`.
-    /// Reuses `moe_grp` (`>= 8192 B`): `+0` pairs, `+2048` singles, `+6144` indirect args.
+    /// Stage 2C-5N/5P/v0.1.4: Encodes the fused top-8 routing + unified `5N`/`5P` sort
+    /// into disjoint 256B-aligned regions `moe_grp[0..6176]` (`5N`) and `moe_grp[6400..11552]` (`5P`).
+    /// When `from_exp_ids` is `false`, routes from `router_logits` (bit-exact with
+    /// `kernel_evon_moe_route_top8_batch`) and writes `exp_ids` and `exp_w`.
+    /// When `from_exp_ids` is `true`, reads precomputed `exp_ids` and skips `router_logits`/`exp_w`.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_gate_up_silu_split_m12_5n_batch(
+    pub fn encode_route_sort_5np(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        router_logits: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        exp_w: (&BufferRef, u64),
+        moe_grp: &BufferRef,
+        n_tok: u32,
+        top_k: u32,
+        n_expert: u32,
+        from_exp_ids: bool,
+    ) {
+        debug_assert!((1..=32).contains(&n_tok) && top_k == 8 && n_expert <= 256);
+        debug_assert!(moe_grp.length() >= MOE_GRP_5P_OFF + 5152);
+        let ps_args: [u32; 4] = [n_tok, top_k, n_expert, u32::from(from_exp_ids)];
+        enc.set_compute_pipeline_state(&self.moe_route_sort_5np);
+        enc.set_bytes(0, 16, ps_args.as_ptr().cast());
+        enc.set_buffer(1, Some(router_logits.0), router_logits.1);
+        enc.set_buffer(2, Some(exp_ids.0), exp_ids.1);
+        enc.set_buffer(3, Some(exp_w.0), exp_w.1);
+        enc.set_buffer(4, Some(moe_grp), 0);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+    }
+
+    /// Stage 2C-5N: Dispatches split `M=2`/`M=1` gate+up+SiLU assuming `moe_grp[0..6176]`
+    /// has already been sorted and synchronized via a memory barrier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gate_up_silu_split_m12_5n_presorted_batch(
         &self,
         enc: &ComputeCommandEncoderRef,
         args: &MoeGateUpArgs,
         w_gate: (&BufferRef, u64),
         w_up: (&BufferRef, u64),
         mixed_in: (&BufferRef, u64),
-        exp_ids: (&BufferRef, u64),
         moe_grp: &BufferRef,
         moe_mid_out: (&BufferRef, u64),
-        n_tok: u32,
     ) {
-        debug_assert!(
-            (1..=32).contains(&n_tok) && args.top_k == 8 && matches!(args.dtype, 16 | 19 | 29)
-        );
+        debug_assert!(args.top_k == 8 && matches!(args.dtype, 16 | 19 | 29));
         debug_assert!(moe_grp.length() >= 6176);
-        let ps_args: [u32; 4] = [n_tok, args.top_k, 8, 8];
-        enc.set_compute_pipeline_state(&self.moe_pair_sort_5n);
-        enc.set_bytes(0, 16, ps_args.as_ptr().cast());
-        enc.set_buffer(1, Some(exp_ids.0), exp_ids.1);
-        enc.set_buffer(2, Some(moe_grp), 0);
-        enc.set_buffer(3, Some(moe_grp), 2048);
-        enc.set_buffer(4, Some(moe_grp), 6144);
-        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
-        enc.memory_barrier_with_resources(&[moe_grp]);
 
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -606,20 +624,50 @@ impl MoePipelines {
         }
     }
 
-    /// Stage 2C-5P: Encodes overflow-safe capped (`cap=3`) pair/singleton sort + indirect
-    /// `IQ2_XXS`/`IQ2_XS` DN L1-hot `M=2` + register-only `M=1` (`ng=12`) + exact `sum8`
-    /// (`0.000e0`). Reuses `moe_grp` (`>= 5152 B`) and `part_out` (`>= n_tok * 8 * n_embd * 4 B`).
-    /// Safe in-place when `shexp_in == blk_out`.
+    /// Stage 2C-5N: Encodes pair/singleton sort + split `M=2`/`M=1` gate+up+SiLU
+    /// for `IQ2_XXS` (16), `IQ1_S` (19), and `IQ1_M` (29) at `n_tok = 24..=32, top_k = 8, n_expert <= 256`.
+    /// Reuses `moe_grp` (`>= 8192 B`): `+0` pairs, `+2048` singles, `+6144` indirect args.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_down_merge_cap_5p_batch(
+    pub fn encode_gate_up_silu_split_m12_5n_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeGateUpArgs,
+        w_gate: (&BufferRef, u64),
+        w_up: (&BufferRef, u64),
+        mixed_in: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        moe_grp: &BufferRef,
+        moe_mid_out: (&BufferRef, u64),
+        n_tok: u32,
+    ) {
+        self.encode_route_sort_5np(
+            enc, exp_ids, exp_ids, exp_ids, moe_grp, n_tok, args.top_k, 256, true,
+        );
+        enc.memory_barrier_with_resources(&[moe_grp]);
+        self.encode_gate_up_silu_split_m12_5n_presorted_batch(
+            enc,
+            args,
+            w_gate,
+            w_up,
+            mixed_in,
+            moe_grp,
+            moe_mid_out,
+        );
+    }
+
+    /// Stage 2C-5P: Dispatches capped L1-hot `M=2` + register-only `M=1` (`ng=12`) + exact
+    /// `sum8` (`0.000e0`) assuming `moe_grp[moe_grp_off .. moe_grp_off + 5152]` has already
+    /// been sorted and synchronized via a memory barrier. Safe in-place when `shexp_in == blk_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_down_merge_cap_5p_presorted_batch(
         &self,
         enc: &ComputeCommandEncoderRef,
         args: &MoeDownMergeArgs,
         w_down: (&BufferRef, u64),
         moe_mid: (&BufferRef, u64),
-        exp_ids: (&BufferRef, u64),
         exp_w: (&BufferRef, u64),
         moe_grp: &BufferRef,
+        moe_grp_off: u64,
         part_out: &BufferRef,
         shexp_in: (&BufferRef, u64),
         blk_out: (&BufferRef, u64),
@@ -632,15 +680,8 @@ impl MoePipelines {
                 && matches!(args.dtype, 16 | 17)
                 && args.has_shexp == 1
         );
-        debug_assert!(moe_grp.length() >= 5152);
+        debug_assert!(moe_grp_off.is_multiple_of(256) && moe_grp.length() >= moe_grp_off + 5152);
         debug_assert!(part_out.length() >= u64::from(n_tok) * 8 * u64::from(args.n) * 4);
-        let ps_args: [u32; 4] = [n_tok, args.top_k, 12, 3];
-        enc.set_compute_pipeline_state(&self.moe_cap_sort_5p);
-        enc.set_bytes(0, 16, ps_args.as_ptr().cast());
-        enc.set_buffer(1, Some(exp_ids.0), exp_ids.1);
-        enc.set_buffer(2, Some(moe_grp), 0);
-        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
-        enc.memory_barrier_with_resources(&[moe_grp]);
 
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -679,12 +720,12 @@ impl MoePipelines {
         );
         enc.set_buffer(1, Some(w_down.0), w_down.1);
         enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
-        enc.set_buffer(3, Some(moe_grp), 1024);
-        enc.set_buffer(4, Some(moe_grp), 0);
+        enc.set_buffer(3, Some(moe_grp), moe_grp_off + 1024);
+        enc.set_buffer(4, Some(moe_grp), moe_grp_off);
         enc.set_buffer(5, Some(exp_w.0), exp_w.1);
         enc.set_buffer(6, Some(part_out), 0);
         enc.set_buffer(7, Some(lut_buf), 0);
-        enc.dispatch_thread_groups_indirect(moe_grp, 5120, MTLSize::new(128, 1, 1));
+        enc.dispatch_thread_groups_indirect(moe_grp, moe_grp_off + 5120, MTLSize::new(128, 1, 1));
 
         enc.set_compute_pipeline_state(p_m1);
         enc.set_bytes(
@@ -694,12 +735,12 @@ impl MoePipelines {
         );
         enc.set_buffer(1, Some(w_down.0), w_down.1);
         enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
-        enc.set_buffer(3, Some(moe_grp), 3072);
-        enc.set_buffer(4, Some(moe_grp), 4096);
+        enc.set_buffer(3, Some(moe_grp), moe_grp_off + 3072);
+        enc.set_buffer(4, Some(moe_grp), moe_grp_off + 4096);
         enc.set_buffer(5, Some(exp_w.0), exp_w.1);
         enc.set_buffer(6, Some(part_out), 0);
         enc.set_buffer(7, Some(lut_buf), 0);
-        enc.dispatch_thread_groups_indirect(moe_grp, 5136, MTLSize::new(128, 1, 1));
+        enc.dispatch_thread_groups_indirect(moe_grp, moe_grp_off + 5136, MTLSize::new(128, 1, 1));
 
         enc.memory_barrier_with_resources(&[part_out]);
         let n_embd = args.n;
@@ -711,6 +752,44 @@ impl MoePipelines {
         enc.dispatch_thread_groups(
             MTLSize::new(u64::from(n_embd.div_ceil(256)), u64::from(n_tok), 1),
             MTLSize::new(256, 1, 1),
+        );
+    }
+
+    /// Stage 2C-5P: Encodes overflow-safe capped (`cap=3`) pair/singleton sort + indirect
+    /// `IQ2_XXS`/`IQ2_XS` DN L1-hot `M=2` + register-only `M=1` (`ng=12`) + exact `sum8`
+    /// (`0.000e0`). Reuses `moe_grp` (`>= 5152 B`) and `part_out` (`>= n_tok * 8 * n_embd * 4 B`).
+    /// Safe in-place when `shexp_in == blk_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_down_merge_cap_5p_batch(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        args: &MoeDownMergeArgs,
+        w_down: (&BufferRef, u64),
+        moe_mid: (&BufferRef, u64),
+        exp_ids: (&BufferRef, u64),
+        exp_w: (&BufferRef, u64),
+        moe_grp: &BufferRef,
+        part_out: &BufferRef,
+        shexp_in: (&BufferRef, u64),
+        blk_out: (&BufferRef, u64),
+        n_tok: u32,
+    ) {
+        self.encode_route_sort_5np(
+            enc, exp_ids, exp_ids, exp_ids, moe_grp, n_tok, args.top_k, 256, true,
+        );
+        enc.memory_barrier_with_resources(&[moe_grp]);
+        self.encode_down_merge_cap_5p_presorted_batch(
+            enc,
+            args,
+            w_down,
+            moe_mid,
+            exp_w,
+            moe_grp,
+            MOE_GRP_5P_OFF,
+            part_out,
+            shexp_in,
+            blk_out,
+            n_tok,
         );
     }
 
@@ -2150,7 +2229,7 @@ mod tests {
             dev.new_buffer_with_data(v.as_ptr().cast(), nb as u64, opts)
         };
         let x = fill_f32(&mut seed, 32 * 2048);
-        let moe_grp = dev.new_buffer(2048 * 4, opts);
+        let moe_grp = dev.new_buffer(3072 * 4, opts);
         let mid_r = dev.new_buffer((32 * top_k * n_ff * 4) as u64, opts);
         let mid_a = dev.new_buffer((32 * top_k * n_ff * 4) as u64, opts);
         for (dt, bb, var_ref) in [
@@ -2285,7 +2364,7 @@ mod tests {
         let moe_mid_in = fill_f32(&mut seed, 32 * top_k * n_ff);
         let exp_w = fill_f32(&mut seed, 32 * 16);
         let shexp = fill_f32(&mut seed, 32 * n_embd);
-        let moe_grp = dev.new_buffer(2048 * 4, opts);
+        let moe_grp = dev.new_buffer(3072 * 4, opts);
         let part_out = dev.new_buffer((32 * 8 * n_embd * 4) as u64, opts);
         let mid_r = dev.new_buffer((32 * top_k * n_ff * 4) as u64, opts);
         let mid_a = dev.new_buffer((32 * top_k * n_ff * 4) as u64, opts);
@@ -2403,14 +2482,36 @@ mod tests {
                     nt,
                     24,
                 );
-                moe.encode_down_merge_cap_5p_batch(
+                // Fused 5N+5P sort (from_exp_ids=true) behind a single barrier.
+                moe.encode_route_sort_5np(
+                    enc2,
+                    (&ids, 0),
+                    (&ids, 0),
+                    (&ids, 0),
+                    &moe_grp,
+                    nt,
+                    top_k as u32,
+                    n_exp,
+                    true,
+                );
+                enc2.memory_barrier_with_resources(&[&moe_grp]);
+                moe.encode_gate_up_silu_split_m12_5n_presorted_batch(
+                    enc2,
+                    &ga_1s,
+                    (&wg_1s, 0),
+                    (&wu_1s, 0),
+                    (&x, 0),
+                    &moe_grp,
+                    (&mid_a, 0),
+                );
+                moe.encode_down_merge_cap_5p_presorted_batch(
                     enc2,
                     &da_dn,
                     (wd, 0),
                     (&moe_mid_in, 0),
-                    (&ids, 0),
                     (&exp_w, 0),
                     &moe_grp,
+                    MOE_GRP_5P_OFF,
                     &part_out,
                     (&out_a, 0),
                     (&out_a, 0),
@@ -2420,6 +2521,18 @@ mod tests {
                 cb2.commit();
                 cb2.wait_until_completed();
                 unsafe {
+                    let pa = mid_r.contents().cast::<f32>();
+                    let pb = mid_a.contents().cast::<f32>();
+                    let mut d_gu = 0usize;
+                    for i in 0..(nt as usize * top_k * n_ff) {
+                        if (*pa.add(i)).to_bits() != (*pb.add(i)).to_bits() {
+                            d_gu += 1;
+                        }
+                    }
+                    assert_eq!(
+                        d_gu, 0,
+                        "5N+5P concurrent disjoint GU dt={dt} {case}: {d_gu} bit diffs"
+                    );
                     let qa = out_r.contents().cast::<f32>();
                     let qb = out_a.contents().cast::<f32>();
                     let mut d_dn = 0usize;
@@ -2430,9 +2543,156 @@ mod tests {
                     }
                     assert_eq!(
                         d_dn, 0,
-                        "5P DN dt={dt} cap3_reg in-place {case}: {d_dn} bit diffs"
+                        "5P DN dt={dt} cap3_reg concurrent disjoint {case}: {d_dn} bit diffs"
                     );
                 }
+            }
+        }
+
+        // Verify v0.1.4 fused routing + unified 5N/5P sort (from_exp_ids=false) is bit-exact
+        // against encode_moe_route_top8_batch for exp_ids, exp_w, 5N GU, and 5P DN at B=24 and B=32.
+        let bt = ctx.batch();
+        for nt in [24u32, 32u32] {
+            let logits = fill_f32(&mut seed, nt as usize * n_exp as usize);
+            let r_ids = dev.new_buffer((nt as usize * 16 * 4) as u64, opts);
+            let r_ew = dev.new_buffer((nt as usize * 16 * 4) as u64, opts);
+            let f_ids = dev.new_buffer((nt as usize * 16 * 4) as u64, opts);
+            let f_ew = dev.new_buffer((nt as usize * 16 * 4) as u64, opts);
+            let cb = ctx.queue().new_command_buffer();
+            let enc =
+                cb.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
+            bt.encode_moe_route_top8_batch(
+                enc,
+                &crate::batch::EvbRouteTop8Args {
+                    n_tok: nt,
+                    n_expert: n_exp,
+                    top_k: top_k as u32,
+                    _pad: 0,
+                },
+                (&logits, 0),
+                (&r_ids, 0),
+                (&r_ew, 0),
+            );
+            moe.encode_route_sort_5np(
+                enc,
+                (&logits, 0),
+                (&f_ids, 0),
+                (&f_ew, 0),
+                &moe_grp,
+                nt,
+                top_k as u32,
+                n_exp,
+                false,
+            );
+            enc.memory_barrier_with_resources(&[&r_ids, &r_ew, &f_ids, &f_ew, &moe_grp]);
+            moe.encode_gate_up_silu_iq1_b01_batch(
+                enc,
+                "p81h_i2_r32",
+                &ga_1s,
+                (&wg_1s, 0),
+                (&wu_1s, 0),
+                (&x, 0),
+                (&r_ids, 0),
+                (&mid_r, 0),
+                nt,
+                38,
+            );
+            moe.encode_gate_up_silu_split_m12_5n_presorted_batch(
+                enc,
+                &ga_1s,
+                (&wg_1s, 0),
+                (&wu_1s, 0),
+                (&x, 0),
+                &moe_grp,
+                (&mid_a, 0),
+            );
+            let da_xxs = MoeDownMergeArgs {
+                k: n_ff as u32,
+                n: n_embd as u32,
+                top_k: top_k as u32,
+                dtype: 16,
+                has_shexp: 1,
+                _pad: 0,
+                expert_bytes: eb_xxs,
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    shexp.contents().cast::<f32>(),
+                    out_r.contents().cast::<f32>(),
+                    nt as usize * n_embd,
+                );
+                std::ptr::copy_nonoverlapping(
+                    shexp.contents().cast::<f32>(),
+                    out_a.contents().cast::<f32>(),
+                    nt as usize * n_embd,
+                );
+            }
+            moe.encode_down_merge_r32_batch(
+                enc,
+                &da_xxs,
+                (&wd_xxs, 0),
+                (&moe_mid_in, 0),
+                (&r_ids, 0),
+                (&r_ew, 0),
+                (&out_r, 0),
+                (&out_r, 0),
+                nt,
+                24,
+            );
+            moe.encode_down_merge_cap_5p_presorted_batch(
+                enc,
+                &da_xxs,
+                (&wd_xxs, 0),
+                (&moe_mid_in, 0),
+                (&f_ew, 0),
+                &moe_grp,
+                MOE_GRP_5P_OFF,
+                &part_out,
+                (&out_a, 0),
+                (&out_a, 0),
+                nt,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            unsafe {
+                let p_ri = r_ids.contents().cast::<u32>();
+                let p_fi = f_ids.contents().cast::<u32>();
+                let p_rw = r_ew.contents().cast::<f32>();
+                let p_fw = f_ew.contents().cast::<f32>();
+                for b in 0..nt as usize {
+                    for k in 0..top_k {
+                        let idx = b * 16 + k;
+                        assert_eq!(
+                            *p_ri.add(idx),
+                            *p_fi.add(idx),
+                            "fused route_sort_5np exp_ids mismatch nt={nt} b={b} k={k}"
+                        );
+                        assert_eq!(
+                            (*p_rw.add(idx)).to_bits(),
+                            (*p_fw.add(idx)).to_bits(),
+                            "fused route_sort_5np exp_w mismatch nt={nt} b={b} k={k}"
+                        );
+                    }
+                }
+                let pa = mid_r.contents().cast::<f32>();
+                let pb = mid_a.contents().cast::<f32>();
+                let mut d_gu = 0usize;
+                for i in 0..(nt as usize * top_k * n_ff) {
+                    if (*pa.add(i)).to_bits() != (*pb.add(i)).to_bits() {
+                        d_gu += 1;
+                    }
+                }
+                assert_eq!(d_gu, 0, "fused route_sort_5np GU nt={nt}: {d_gu} bit diffs");
+                let qa = out_r.contents().cast::<f32>();
+                let qb = out_a.contents().cast::<f32>();
+                let mut d_dn = 0usize;
+                for i in 0..(nt as usize * n_embd) {
+                    if (*qa.add(i)).to_bits() != (*qb.add(i)).to_bits() {
+                        d_dn += 1;
+                    }
+                }
+                assert_eq!(d_dn, 0, "fused route_sort_5np DN nt={nt}: {d_dn} bit diffs");
             }
         }
     }

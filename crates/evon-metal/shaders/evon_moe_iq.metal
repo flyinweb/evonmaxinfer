@@ -6770,78 +6770,166 @@ struct EvonMoeSplitGuArgs {
     uint64_t expert_bytes;
 };
 
-kernel void kernel_evon_moe_pair_sort_5n(
-        constant uint4 &ps_args    [[buffer(0)]], // (n_tok, top_k, ng_p, ng_s)
-        device const uint *exp_ids [[buffer(1)]],
-        device uint4 *out_pairs    [[buffer(2)]],
-        device uint4 *out_singles  [[buffer(3)]],
-        device uint *ind_args      [[buffer(4)]],
+// ===========================================================================
+// Stage 2C-5N/5P/v0.1.4: Fused top-8 routing + unified 5N/5P sort (1 PSO, -80 barriers/40L)
+//   ps_args = (n_tok, top_k=8, n_expert<=256, flags):
+//     flags & 1 == 0 : routes from router_logits (bit-exact eviq_route_top8_sg0 across 8 SGs),
+//                      writes exp_ids & exp_w, and populates both 5N & 5P sort buffers.
+//     flags & 1 == 1 : loads precomputed exp_ids (skips router_logits & exp_w).
+//   Outputs inside moe_grp (>= 12288 B, strictly disjoint 256B-aligned regions):
+//     5N (+0..6176)    : pairs[+0], singles[+2048], ind_5n[+6144] = {8,np,1,0, 8,ns,1,0}
+//     5P (+6400..11552): pks_p[+0], ed_p[+1024], e1[+3072], p1[+4096], ind_5p[+5120] = {12,n_ed,1,0, 12,n1,1,0}
+// ===========================================================================
+kernel void kernel_evon_moe_route_sort_5np(
+        constant uint4 &ps_args          [[buffer(0)]],
+        device const float *router_logits [[buffer(1)]],
+        device uint *exp_ids             [[buffer(2)]],
+        device float *exp_w              [[buffer(3)]],
+        device uint *moe_grp             [[buffer(4)]],
         uint tid  [[thread_index_in_threadgroup]],
         uint sg   [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
+    const uint n_tok = ps_args.x;
+    const uint top_k = ps_args.y;
+    const uint n_expert = ps_args.z;
+    const uint flags = ps_args.w;
+    const uint n_total = n_tok * top_k;
+    constexpr uint CAP_5P = 3u;
+    constexpr uint NG_5N_P = 8u;
+    constexpr uint NG_5N_S = 8u;
+    constexpr uint NG_5P = 12u;
+
+    threadgroup uint tg_r_ids[8][16];
+    threadgroup float tg_r_w[8][16];
+    threadgroup uint tg_tok_ids[256];
     threadgroup atomic_uint cnt[256];
     threadgroup uint pref[256];
     threadgroup uint sorted_pk[256];
     threadgroup uint sg_sum[8];
     threadgroup uint sg_p[8];
-    threadgroup uint sg_s[8];
+    threadgroup uint sg_ed[8];
+    threadgroup uint sg_1[8];
+
     atomic_store_explicit(&cnt[tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint n_total = ps_args.x * ps_args.y;
+    if ((flags & 1u) == 0u) {
+        for (uint b = sg; b < n_tok; b += 8u) {
+            device const float *lb = router_logits + ulong(b) * ulong(n_expert);
+            eviq_route_top8_sg0(lb, n_expert, top_k, tg_r_ids[sg], tg_r_w[sg], lane);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane < top_k) {
+                const uint id = tg_r_ids[sg][lane];
+                exp_ids[ulong(b) * 16ul + lane] = id;
+                exp_w[ulong(b) * 16ul + lane] = tg_r_w[sg][lane];
+                tg_tok_ids[b * top_k + lane] = id;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        if (tid < n_total) {
+            const uint tok = tid >> 3u, slot = tid & 7u;
+            tg_tok_ids[tid] = exp_ids[tok * 16u + slot];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     const uint tok = tid >> 3u, slot = tid & 7u;
     uint eid = 0u, local_off = 0u;
     if (tid < n_total) {
-        eid = exp_ids[tok * 16u + slot];
+        eid = tg_tok_ids[tid];
         local_off = atomic_fetch_add_explicit(&cnt[eid], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
     const uint c = atomic_load_explicit(&cnt[tid], memory_order_relaxed);
-    const uint sp = simd_prefix_exclusive_sum(c);
-    const uint st = simd_sum(c);
-    const uint np_e = c >> 1u, ns_e = c & 1u;
-    const uint spp = simd_prefix_exclusive_sum(np_e), spt = simd_sum(np_e);
-    const uint ssp = simd_prefix_exclusive_sum(ns_e), sst = simd_sum(ns_e);
+    const uint np_e = c >> 1u;
+    const uint n_ed_e = (np_e + CAP_5P - 1u) / CAP_5P;
+    const uint n1_e = c & 1u;
+
+    const uint sp = simd_prefix_exclusive_sum(c), st = simd_sum(c);
+    const uint spp = simd_prefix_exclusive_sum(np_e), stp = simd_sum(np_e);
+    const uint sped = simd_prefix_exclusive_sum(n_ed_e), sted = simd_sum(n_ed_e);
+    const uint sp1 = simd_prefix_exclusive_sum(n1_e), st1 = simd_sum(n1_e);
     if (lane == 0u) {
         sg_sum[sg] = st;
-        sg_p[sg] = spt;
-        sg_s[sg] = sst;
+        sg_p[sg] = stp;
+        sg_ed[sg] = sted;
+        sg_1[sg] = st1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
     if (sg == 0u) {
         const uint sv = (lane < 8u) ? sg_sum[lane] : 0u;
         const uint pv = (lane < 8u) ? sg_p[lane] : 0u;
-        const uint qv = (lane < 8u) ? sg_s[lane] : 0u;
+        const uint ev = (lane < 8u) ? sg_ed[lane] : 0u;
+        const uint v1 = (lane < 8u) ? sg_1[lane] : 0u;
         const uint sgp = simd_prefix_exclusive_sum(sv);
         const uint pgp = simd_prefix_exclusive_sum(pv);
-        const uint qgp = simd_prefix_exclusive_sum(qv);
+        const uint egp = simd_prefix_exclusive_sum(ev);
+        const uint g1p = simd_prefix_exclusive_sum(v1);
         if (lane < 8u) {
             sg_sum[lane] = sgp;
             sg_p[lane] = pgp;
-            sg_s[lane] = qgp;
+            sg_ed[lane] = egp;
+            sg_1[lane] = g1p;
         }
         if (lane == 7u) {
-            ind_args[0] = ps_args.z;
-            ind_args[1] = pgp + pv;
-            ind_args[2] = 1u;
-            ind_args[3] = 0u;
-            ind_args[4] = ps_args.w;
-            ind_args[5] = qgp + qv;
-            ind_args[6] = 1u;
-            ind_args[7] = 0u;
+            const uint tot_p = pgp + pv;
+            const uint tot_ed = egp + ev;
+            const uint tot_1 = g1p + v1;
+            // 5N indirect args at +6144 B (+1536 uints)
+            device uint *ind_5n = moe_grp + 1536u;
+            ind_5n[0] = NG_5N_P; ind_5n[1] = tot_p; ind_5n[2] = 1u; ind_5n[3] = 0u;
+            ind_5n[4] = NG_5N_S; ind_5n[5] = tot_1; ind_5n[6] = 1u; ind_5n[7] = 0u;
+            // 5P indirect args at +6400 + 5120 = +11520 B (+2880 uints)
+            device uint *ind_5p = moe_grp + (1600u + 1280u);
+            ind_5p[0] = NG_5P; ind_5p[1] = tot_ed; ind_5p[2] = 1u; ind_5p[3] = 0u;
+            ind_5p[4] = NG_5P; ind_5p[5] = tot_1;  ind_5p[6] = 1u; ind_5p[7] = 0u;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
     const uint base = sg_sum[sg] + sp;
     pref[tid] = base;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < n_total) sorted_pk[pref[eid] + local_off] = (tok << 8u) | slot;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint p_off = sg_p[sg] + spp;
+
+    // Emit 5N pairs (+0) and singles (+2048 B)
+    device uint4 *out_pairs_5n = (device uint4 *)(moe_grp + 0u);
+    device uint4 *out_singles_5n = (device uint4 *)(moe_grp + 512u);
+    const uint p_off_5n = sg_p[sg] + spp;
     for (uint j = 0u; j < np_e; ++j) {
-        out_pairs[p_off + j] = uint4(tid, sorted_pk[base + 2u * j], sorted_pk[base + 2u * j + 1u], 0u);
+        out_pairs_5n[p_off_5n + j] = uint4(tid, sorted_pk[base + 2u * j], sorted_pk[base + 2u * j + 1u], 0u);
     }
-    if (ns_e != 0u) {
-        out_singles[sg_s[sg] + ssp] = uint4(tid, sorted_pk[base + c - 1u], 0xFFFFFFFFu, 0u);
+    if (n1_e != 0u) {
+        const uint o1 = sg_1[sg] + sp1;
+        out_singles_5n[o1] = uint4(tid, sorted_pk[base + c - 1u], 0xFFFFFFFFu, 0u);
+    }
+
+    // Emit 5P capped pairs/descriptors/singletons at +6400 B (+1600 uints)
+    device uint *grp_5p = moe_grp + 1600u;
+    device uint *pks_p = grp_5p + 0u;
+    device uint4 *ed_p = (device uint4 *)(grp_5p + 256u);
+    device uint *e1 = grp_5p + 768u;
+    device uint *p1 = grp_5p + 1024u;
+    uint p_cur = p_off_5n * 2u;
+    uint ed_cur = sg_ed[sg] + sped;
+    uint j = 0u;
+    while (j < np_e) {
+        const uint take = min(np_e - j, CAP_5P);
+        ed_p[ed_cur] = uint4(tid, p_cur, take, 0u);
+        for (uint q = 0u; q < take; ++q) {
+            pks_p[p_cur + 2u * q + 0u] = sorted_pk[base + 2u * (j + q) + 0u];
+            pks_p[p_cur + 2u * q + 1u] = sorted_pk[base + 2u * (j + q) + 1u];
+        }
+        p_cur += 2u * take;
+        ed_cur += 1u;
+        j += take;
+    }
+    if (n1_e != 0u) {
+        const uint o1 = sg_1[sg] + sp1;
+        e1[o1] = tid;
+        p1[o1] = sorted_pk[base + c - 1u];
     }
 }
 
@@ -7335,103 +7423,7 @@ struct EvonMoeDnCapArgs {
 // ===========================================================================
 // Stage 2C-5P: Strictly 0.000e0 capped L1-hot M=2 + register-only M=1 MoE DN
 //              for IQ2_XXS (32L, 6 KiB SRAM) and IQ2_XS (8L, 10 KiB SRAM).
-//   Fixed 256B-aligned layout inside batch.moe_grp (8192 B, uses first 5152 B):
-//     +0    pks_p[256] (1024 B) | +1024 ed_p[128] (uint4, 2048 B)
-//     +3072 e1[256]    (1024 B) | +4096 p1[256]   (1024 B)
-//     +5120 ind[2*4]   (32 B: {ng, n_ed, 1, 0}, {ng, n1, 1, 0})
-// ===========================================================================
-kernel void kernel_evon_moe_cap_sort_5p(
-        constant uint4 &ps_args    [[buffer(0)]], // (n_tok, top_k, ng, cap)
-        device const uint *exp_ids [[buffer(1)]],
-        device uint *moe_grp       [[buffer(2)]],
-        uint tid  [[thread_index_in_threadgroup]],
-        uint sg   [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup atomic_uint cnt[256];
-    threadgroup uint pref[256];
-    threadgroup uint sorted_pk[256];
-    threadgroup uint sg_sum[8];
-    threadgroup uint sg_p[8];
-    threadgroup uint sg_ed[8];
-    threadgroup uint sg_1[8];
-    atomic_store_explicit(&cnt[tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint n_total = ps_args.x * ps_args.y;
-    const uint cap = ps_args.w;
-    const uint tok = tid >> 3u, slot = tid & 7u;
-    uint eid = 0u, local_off = 0u;
-    if (tid < n_total) {
-        eid = exp_ids[tok * 16u + slot];
-        local_off = atomic_fetch_add_explicit(&cnt[eid], 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint c = atomic_load_explicit(&cnt[tid], memory_order_relaxed);
-    const uint np_e = c >> 1u;
-    const uint n_ed_e = (np_e + cap - 1u) / cap;
-    const uint n1_e = c & 1u;
-    const uint sp = simd_prefix_exclusive_sum(c), st = simd_sum(c);
-    const uint spp = simd_prefix_exclusive_sum(np_e), stp = simd_sum(np_e);
-    const uint sped = simd_prefix_exclusive_sum(n_ed_e), sted = simd_sum(n_ed_e);
-    const uint sp1 = simd_prefix_exclusive_sum(n1_e), st1 = simd_sum(n1_e);
-    if (lane == 0u) {
-        sg_sum[sg] = st;
-        sg_p[sg] = stp;
-        sg_ed[sg] = sted;
-        sg_1[sg] = st1;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        const uint sv = (lane < 8u) ? sg_sum[lane] : 0u;
-        const uint pv = (lane < 8u) ? sg_p[lane] : 0u;
-        const uint ev = (lane < 8u) ? sg_ed[lane] : 0u;
-        const uint v1 = (lane < 8u) ? sg_1[lane] : 0u;
-        const uint sgp = simd_prefix_exclusive_sum(sv);
-        const uint pgp = simd_prefix_exclusive_sum(pv);
-        const uint egp = simd_prefix_exclusive_sum(ev);
-        const uint g1p = simd_prefix_exclusive_sum(v1);
-        if (lane < 8u) {
-            sg_sum[lane] = sgp;
-            sg_p[lane] = pgp;
-            sg_ed[lane] = egp;
-            sg_1[lane] = g1p;
-        }
-        if (lane == 7u) {
-            device uint *ind = moe_grp + 1280u;
-            ind[0] = ps_args.z; ind[1] = egp + ev; ind[2] = 1u; ind[3] = 0u;
-            ind[4] = ps_args.z; ind[5] = g1p + v1; ind[6] = 1u; ind[7] = 0u;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint base = sg_sum[sg] + sp;
-    pref[tid] = base;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < n_total) sorted_pk[pref[eid] + local_off] = (tok << 8u) | slot;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    device uint *pks_p = moe_grp + 0u;
-    device uint4 *ed_p = (device uint4 *)(moe_grp + 256u);
-    device uint *e1 = moe_grp + 768u;
-    device uint *p1 = moe_grp + 1024u;
-    uint p_cur = (sg_p[sg] + spp) * 2u;
-    uint ed_cur = sg_ed[sg] + sped;
-    uint j = 0u;
-    while (j < np_e) {
-        const uint take = min(np_e - j, cap);
-        ed_p[ed_cur] = uint4(tid, p_cur, take, 0u);
-        for (uint q = 0u; q < take; ++q) {
-            pks_p[p_cur + 2u * q + 0u] = sorted_pk[base + 2u * (j + q) + 0u];
-            pks_p[p_cur + 2u * q + 1u] = sorted_pk[base + 2u * (j + q) + 1u];
-        }
-        p_cur += 2u * take;
-        ed_cur += 1u;
-        j += take;
-    }
-    if (n1_e != 0u) {
-        const uint o1 = sg_1[sg] + sp1;
-        e1[o1] = tid;
-        p1[o1] = sorted_pk[base + c - 1u];
-    }
-}
+//              (Sort is fused into kernel_evon_moe_route_sort_5np at moe_grp + 6400 B.)
 
 template <bool IS_XS>
 kernel void kernel_evon_moe_dn_cap_hot_5p_t(
