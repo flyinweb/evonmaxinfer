@@ -970,13 +970,6 @@ fn main() {
         let moe_gu_ms = bench_cb(&ctx, 10, |enc| {
             for desc in &layer_descs {
                 if nt <= 8 {
-                    let (gu_var, gu_ng) = match nt {
-                        1 => ("t256", 64u64),
-                        2 => ("t256", 32u64),
-                        3 => ("t256", 64u64),
-                        4 => ("r32", 32u64),
-                        _ => ("base", 128u64),
-                    };
                     let gu_rargs = MoeGateUpRoutedArgs {
                         k: 2048,
                         n_ff: desc.n_ff_exp,
@@ -1021,19 +1014,9 @@ fn main() {
                             a_ng,
                         );
                     } else {
-                        moe.encode_gate_up_silu_routed_t64_ex_batch(
-                            enc,
-                            gu_var,
-                            &gu_rargs,
-                            (&weights, desc.ffn_gate_exps_off),
-                            (&weights, desc.ffn_up_exps_off),
-                            (&batch.mixed, 0),
-                            (&batch.router_logits, 0),
-                            (&batch.exp_ids, 0),
-                            (&batch.exp_w, 0),
-                            (&batch.moe_mid, 0),
-                            nt,
-                            gu_ng,
+                        unreachable!(
+                            "unexpected moe_gate_dtype {} in profile_stage2c3e",
+                            desc.moe_gate_dtype
                         );
                     }
                 } else {
@@ -1044,7 +1027,7 @@ fn main() {
                         dtype: desc.moe_gate_dtype,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    if (24..=32).contains(&(nt as usize))
+                    if (12..=32).contains(&(nt as usize))
                         && top_k_exp == 8
                         && n_expert <= 256
                         && matches!(desc.moe_gate_dtype, 16 | 19 | 29)
@@ -1091,17 +1074,9 @@ fn main() {
                             a_ng,
                         );
                     } else {
-                        moe.encode_gate_up_silu_t64_ex_batch(
-                            enc,
-                            "r32",
-                            &gu_args,
-                            (&weights, desc.ffn_gate_exps_off),
-                            (&weights, desc.ffn_up_exps_off),
-                            (&batch.mixed, 0),
-                            (&batch.exp_ids, 0),
-                            (&batch.moe_mid, 0),
-                            nt,
-                            64,
+                        unreachable!(
+                            "unexpected moe_gate_dtype {} in profile_stage2c3e",
+                            desc.moe_gate_dtype
                         );
                     }
                 }
@@ -1120,7 +1095,7 @@ fn main() {
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
                 let dn_ng = evon_metal::moe::moe_dn_ng_dt(nt as usize, desc.moe_down_dtype);
-                if (24..=32).contains(&(nt as usize))
+                if (12..=32).contains(&(nt as usize))
                     && top_k_exp == 8
                     && n_expert <= 256
                     && desc.n_ff_exp == 512
@@ -1138,36 +1113,6 @@ fn main() {
                         (&batch.blk_out, 0),
                         (&batch.blk_out, 0),
                         nt,
-                    );
-                } else if let Some((a_var, a_ng)) =
-                    evon_metal::moe::iq2_algsgn_dn_cfg(nt as usize, desc.moe_down_dtype)
-                {
-                    moe.encode_down_merge_algsgn_batch(
-                        enc,
-                        a_var,
-                        &dn_args,
-                        (&weights, desc.ffn_down_exps_off),
-                        (&batch.moe_mid, 0),
-                        (&batch.exp_ids, 0),
-                        (&batch.exp_w, 0),
-                        (&batch.blk_out, 0),
-                        (&batch.blk_out, 0),
-                        nt,
-                        a_ng,
-                    );
-                } else if nt <= 4 {
-                    moe.encode_down_merge_batch(
-                        enc,
-                        &dn_args,
-                        (&weights, desc.ffn_down_exps_off),
-                        (&batch.moe_mid, 0),
-                        (&batch.exp_ids, 0),
-                        (&batch.exp_w, 0),
-                        (&batch.blk_out, 0),
-                        (&batch.blk_out, 0),
-                        nt,
-                        dn_ng,
-                        128,
                     );
                 } else {
                     moe.encode_down_merge_r32_batch(

@@ -1663,6 +1663,11 @@ impl QsaPlePipelines {
         scores_all: (&BufferRef, u64),
         out_sel_all: (&BufferRef, u64),
     ) {
+        debug_assert_eq!(
+            args.sel_stride % 4,
+            0,
+            "sel_stride must be 4-aligned for int4 emit"
+        );
         enc.set_compute_pipeline_state(&self.qsa_selvec_top512_1tg_r256_t1024);
         enc.set_bytes(
             0,
