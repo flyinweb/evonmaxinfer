@@ -6470,7 +6470,7 @@ mod tests {
                     .fold(0.0f32, f32::max);
                 assert!(
                     max_rel < 1e-4 && sb.iter().all(|v| v.is_finite()),
-                    "q5 fold nt={nt} mr={max_rel}"
+                    "q5 exact nt={nt} mr={max_rel}"
                 );
             }
         }
