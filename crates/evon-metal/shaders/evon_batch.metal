@@ -5096,28 +5096,22 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t(
     const uint kh = h % n_k;
     const float scale = 1.0f / sqrt(128.0f);
 
-    float qk_s0 = 0.0f, qk_s1 = 0.0f, qk_s2 = 0.0f;
-    float4 qk_w = float4(0.0f);
-    uint qk_ch = 0u;
-    if (tid < 256u) {
-        qk_ch = (tid < 128u) ? (kh * D + tid) : (key_dim + kh * D + (tid - 128u));
-        qk_s0 = conv_in[qk_ch];
-        qk_s1 = conv_in[conv_dim + qk_ch];
-        qk_s2 = conv_in[2u * conv_dim + qk_ch];
-        if (!HAS_SNAPS) qk_w = *(device const float4 *)(conv_w + ulong(qk_ch) * 4ul);
+    // v0.1.11: Parallelize conv1d across tid 0..383 (q/k 0..255, v 256..383) & ba on tid 384.
+    // Frees v_s0..v_s2 + v_w[4] in tid 0..127 (max_tg 512->576), -7.1% @ B=32 (12/12, diff_bits==0).
+    float c_s0 = 0.0f, c_s1 = 0.0f, c_s2 = 0.0f;
+    float4 c_w = float4(0.0f);
+    uint c_ch = 0u;
+    if (tid < 384u) {
+        if (tid < 128u)      c_ch = kh * D + tid;
+        else if (tid < 256u) c_ch = key_dim + kh * D + (tid - 128u);
+        else                 c_ch = 2u * key_dim + h * D + (tid - 256u);
+        c_s0 = conv_in[c_ch];
+        c_s1 = conv_in[conv_dim + c_ch];
+        c_s2 = conv_in[2u * conv_dim + c_ch];
+        if (!HAS_SNAPS) c_w = *(device const float4 *)(conv_w + ulong(c_ch) * 4ul);
     }
-    float v_s0 = 0.0f, v_s1 = 0.0f, v_s2 = 0.0f;
-    float4 v_w = float4(0.0f);
-    uint v_ch = 0u;
-    if (tid < 128u) {
-        v_ch = 2u * key_dim + h * D + tid;
-        v_s0 = conv_in[v_ch];
-        v_s1 = conv_in[conv_dim + v_ch];
-        v_s2 = conv_in[2u * conv_dim + v_ch];
-        if (!HAS_SNAPS) v_w = *(device const float4 *)(conv_w + ulong(v_ch) * 4ul);
-    }
-    const float dt_h = (!HAS_SNAPS && tid == 0u) ? ssm_dt[h] : 0.0f;
-    const float a_h = (!HAS_SNAPS && tid == 0u) ? ssm_a[h] : 0.0f;
+    const float dt_h = (!HAS_SNAPS && tid == 384u) ? ssm_dt[h] : 0.0f;
+    const float a_h = (!HAS_SNAPS && tid == 384u) ? ssm_a[h] : 0.0f;
     const float sn_val = (!HAS_SNAPS) ? ssm_norm[(sg & 3u) * 32u + lane] : 0.0f;
 
     device float *s_head = state + ulong(h) * 16384ul;
@@ -5142,39 +5136,31 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t(
             const uint b = b0 + bi;
             device const float *qz_b = qkvz + ulong(b) * ulong(args.qkvz_stride);
             device const float *ba_b = ba + ulong(b) * ulong(2u * n_v);
-            if (tid < 256u) {
-                const float x3 = qz_b[qk_ch];
-                const float4 cw = HAS_SNAPS ? *(device const float4 *)(conv_w + ulong(qk_ch) * 4ul) : qk_w;
-                const float raw = evb_silu(dot(float4(qk_s0, qk_s1, qk_s2, x3), cw));
-                qk_s0 = qk_s1;
-                qk_s1 = qk_s2;
-                qk_s2 = x3;
-                if (tid < 128u) tg_q[bi][tid] = raw;
-                else            tg_k[bi][tid - 128u] = raw;
-                if (HAS_SNAPS && b < args.n_snaps && h < n_k) {
-                    device float *csp = conv_snap + ulong(b) * ulong(args.conv_snap_stride) + ulong(args.layer_conv_off);
-                    csp[qk_ch] = qk_s0;
-                    csp[conv_dim + qk_ch] = qk_s1;
-                    csp[2u * conv_dim + qk_ch] = qk_s2;
+            if (tid < 384u) {
+                const float x3 = qz_b[c_ch];
+                const float4 cw = HAS_SNAPS ? *(device const float4 *)(conv_w + ulong(c_ch) * 4ul) : c_w;
+                const float raw = evb_silu(dot(float4(c_s0, c_s1, c_s2, x3), cw));
+                c_s0 = c_s1;
+                c_s1 = c_s2;
+                c_s2 = x3;
+                if (tid < 128u) {
+                    tg_q[bi][tid] = raw;
+                    const float sq = simd_sum(raw * raw);
+                    if (lane == 0u) tg_red[bi][sg] = sq;
+                } else if (tid < 256u) {
+                    tg_k[bi][tid - 128u] = raw;
+                    const float sq = simd_sum(raw * raw);
+                    if (lane == 0u) tg_red[bi][sg] = sq;
+                } else {
+                    tg_v[bi][tid - 256u] = raw;
                 }
-                const float sq = simd_sum(raw * raw);
-                if (lane == 0u) tg_red[bi][sg] = sq;
-            }
-            if (tid < 128u) {
-                const float x3 = qz_b[v_ch];
-                const float4 vw = HAS_SNAPS ? *(device const float4 *)(conv_w + ulong(v_ch) * 4ul) : v_w;
-                tg_v[bi][tid] = evb_silu(dot(float4(v_s0, v_s1, v_s2, x3), vw));
-                v_s0 = v_s1;
-                v_s1 = v_s2;
-                v_s2 = x3;
-                if (HAS_SNAPS && b < args.n_snaps) {
+                if (HAS_SNAPS && b < args.n_snaps && (tid >= 256u || h < n_k)) {
                     device float *csp = conv_snap + ulong(b) * ulong(args.conv_snap_stride) + ulong(args.layer_conv_off);
-                    csp[v_ch] = v_s0;
-                    csp[conv_dim + v_ch] = v_s1;
-                    csp[2u * conv_dim + v_ch] = v_s2;
+                    csp[c_ch] = c_s0;
+                    csp[conv_dim + c_ch] = c_s1;
+                    csp[2u * conv_dim + c_ch] = c_s2;
                 }
-            }
-            if (tid == 0u) {
+            } else if (tid == 384u) {
                 tg_sc[bi][0] = evb_sigmoid(ba_b[h]);
                 const float dt_v = HAS_SNAPS ? ssm_dt[h] : dt_h;
                 const float a_v = HAS_SNAPS ? ssm_a[h] : a_h;
@@ -5234,15 +5220,10 @@ kernel void kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t(
         if (b0 + BT < nt) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (tid < 256u && h < n_k) {
-        conv_out[qk_ch] = qk_s0;
-        conv_out[conv_dim + qk_ch] = qk_s1;
-        conv_out[2u * conv_dim + qk_ch] = qk_s2;
-    }
-    if (tid < 128u) {
-        conv_out[v_ch] = v_s0;
-        conv_out[conv_dim + v_ch] = v_s1;
-        conv_out[2u * conv_dim + v_ch] = v_s2;
+    if (tid < 384u && (tid >= 256u || h < n_k)) {
+        conv_out[c_ch] = c_s0;
+        conv_out[conv_dim + c_ch] = c_s1;
+        conv_out[2u * conv_dim + c_ch] = c_s2;
     }
     #pragma unroll
     for (uint r = 0u; r < ROWS_PER_SG; ++r) {

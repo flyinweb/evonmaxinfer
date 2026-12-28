@@ -5344,12 +5344,20 @@ mod tests {
                     )
                 };
                 assert_eq!(piq_last, miq_last, "pad0=2 last idx_q mismatch");
-                // Confirm b=0 was truly skipped (still 0x7f sentinel).
+                // Confirm b=0 was truly skipped (still 0x7f sentinel) across q, gate, idx_q.
                 let mq_0 = unsafe { std::slice::from_raw_parts(m_q.contents().cast::<u8>(), 16) };
+                let mg_0 = unsafe { std::slice::from_raw_parts(m_g.contents().cast::<u8>(), 16) };
+                let miq_0 = unsafe { std::slice::from_raw_parts(m_iq.contents().cast::<u8>(), 16) };
                 assert!(mq_0.iter().all(|&x| x == 0x7f), "pad0=2 wrote b=0 q");
+                assert!(mg_0.iter().all(|&x| x == 0x7f), "pad0=2 wrote b=0 gate");
+                assert!(miq_0.iter().all(|&x| x == 0x7f), "pad0=2 wrote b=0 idx_q");
             } else {
                 let mq_0 = unsafe { std::slice::from_raw_parts(m_q.contents().cast::<u8>(), 16) };
+                let mg_0 = unsafe { std::slice::from_raw_parts(m_g.contents().cast::<u8>(), 16) };
+                let miq_0 = unsafe { std::slice::from_raw_parts(m_iq.contents().cast::<u8>(), 16) };
                 assert!(mq_0.iter().all(|&x| x == 0x7f), "pad0=1 wrote q");
+                assert!(mg_0.iter().all(|&x| x == 0x7f), "pad0=1 wrote gate");
+                assert!(miq_0.iter().all(|&x| x == 0x7f), "pad0=1 wrote idx_q");
             }
         }
     }
