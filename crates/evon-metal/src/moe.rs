@@ -415,8 +415,8 @@ pub struct MoePipelines {
 
 #[cfg(target_os = "macos")]
 /// 256-byte-aligned disjoint offset inside `moe_grp` (`>= 12288 B`) for the
-/// Stage 2C-5P sort region (`6400..11552`), allowing `moe_pair_sort_5n` (`0..6176`)
-/// and `moe_cap_sort_5p` to run concurrently behind a single barrier.
+/// Stage 2C-5P sort region (`6400..11552`), after the Stage 2C-5N region (`0..6176`),
+/// populated together by fused `kernel_evon_moe_route_sort_5np`.
 pub const MOE_GRP_5P_OFF: u64 = 6400;
 
 impl MoePipelines {
@@ -624,9 +624,9 @@ impl MoePipelines {
         }
     }
 
-    /// Stage 2C-5N: Encodes pair/singleton sort + split `M=2`/`M=1` gate+up+SiLU
-    /// for `IQ2_XXS` (16), `IQ1_S` (19), and `IQ1_M` (29) at `n_tok = 24..=32, top_k = 8, n_expert <= 256`.
-    /// Reuses `moe_grp` (`>= 8192 B`): `+0` pairs, `+2048` singles, `+6144` indirect args.
+    /// Stage 2C-5N: Encodes fused `5N`/`5P` sort (`from_exp_ids = true`) + split `M=2`/`M=1`
+    /// gate+up+SiLU for `IQ2_XXS` (16), `IQ1_S` (19), and `IQ1_M` (29) at `n_tok = 24..=32,
+    /// top_k = 8, n_expert <= 256`. Requires `moe_grp >= 12288 B` (`5N`: `0..6176`, `5P`: `6400..11552`).
     #[allow(clippy::too_many_arguments)]
     pub fn encode_gate_up_silu_split_m12_5n_batch(
         &self,
@@ -755,9 +755,9 @@ impl MoePipelines {
         );
     }
 
-    /// Stage 2C-5P: Encodes overflow-safe capped (`cap=3`) pair/singleton sort + indirect
+    /// Stage 2C-5P: Encodes fused `5N`/`5P` sort (`from_exp_ids = true`, `cap=3`) + indirect
     /// `IQ2_XXS`/`IQ2_XS` DN L1-hot `M=2` + register-only `M=1` (`ng=12`) + exact `sum8`
-    /// (`0.000e0`). Reuses `moe_grp` (`>= 5152 B`) and `part_out` (`>= n_tok * 8 * n_embd * 4 B`).
+    /// (`0.000e0`). Requires `moe_grp >= 12288 B` (`5P` at `+6400`) and `part_out >= n_tok * 8 * n_embd * 4 B`.
     /// Safe in-place when `shexp_in == blk_out`.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_down_merge_cap_5p_batch(

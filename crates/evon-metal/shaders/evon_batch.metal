@@ -4186,8 +4186,6 @@ template [[host_name("kernel_evon_mm_q4_k_nr2h_b3")]] kernel void kernel_evon_mm
 template [[host_name("kernel_evon_mm_q4_k_nr2h_b4")]] kernel void kernel_evon_mm_q4_k_nr2h_t<4u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
 template [[host_name("kernel_evon_mm_q4_k_nr2h_b5")]] kernel void kernel_evon_mm_q4_k_nr2h_t<5u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
 template [[host_name("kernel_evon_mm_q4_k_nr2h_b6")]] kernel void kernel_evon_mm_q4_k_nr2h_t<6u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
-template [[host_name("kernel_evon_mm_q4_k_nr2h_b7")]] kernel void kernel_evon_mm_q4_k_nr2h_t<7u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
-template [[host_name("kernel_evon_mm_q4_k_nr2h_b8")]] kernel void kernel_evon_mm_q4_k_nr2h_t<8u>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint);
 
 template <uint BT>
 kernel void kernel_evon_hc_down_q8_0_nr2_t(
@@ -4332,8 +4330,6 @@ template [[host_name("kernel_evon_hc_up_mix_q4_k_h_b3")]] kernel void kernel_evo
 template [[host_name("kernel_evon_hc_up_mix_q4_k_h_b4")]] kernel void kernel_evon_hc_up_mix_q4_k_h_t<4u>(constant EvbHcUpArgs&, device const uchar*, device const float*, device const float*, device float*, uint, uint, uint);
 template [[host_name("kernel_evon_hc_up_mix_q4_k_h_b5")]] kernel void kernel_evon_hc_up_mix_q4_k_h_t<5u>(constant EvbHcUpArgs&, device const uchar*, device const float*, device const float*, device float*, uint, uint, uint);
 template [[host_name("kernel_evon_hc_up_mix_q4_k_h_b6")]] kernel void kernel_evon_hc_up_mix_q4_k_h_t<6u>(constant EvbHcUpArgs&, device const uchar*, device const float*, device const float*, device float*, uint, uint, uint);
-template [[host_name("kernel_evon_hc_up_mix_q4_k_h_b7")]] kernel void kernel_evon_hc_up_mix_q4_k_h_t<7u>(constant EvbHcUpArgs&, device const uchar*, device const float*, device const float*, device float*, uint, uint, uint);
-template [[host_name("kernel_evon_hc_up_mix_q4_k_h_b8")]] kernel void kernel_evon_hc_up_mix_q4_k_h_t<8u>(constant EvbHcUpArgs&, device const uchar*, device const float*, device const float*, device float*, uint, uint, uint);
 
 // ===========================================================================
 // Stage 2C-5C: Exact-FP32 (0.000e0 bit-exact) Q4_K 32x32 MMA, NO tg_x staging,
@@ -4787,100 +4783,9 @@ kernel void kernel_evon_hc_down_q8_0_sg2x2_sk8_b32(
 
 // ===========================================================================
 // Stage 2C-5G (strictly bit-exact 0.000e0 vs production MMA):
-//   - Q4_K 16x8_k64 B=8 (128 TGs x 64 threads for N=2048, K=4096)
-//   - router+shexp mma8_2d_nox_k64_b32 (exact 0.000e0, zero tg_x staging)
-//   - shexp_down q8_0 16x8_2d_k64_b32 (exact 0.000e0, 2D occupancy)
 // ===========================================================================
-// v0.1.2: tg_x-staged 16x8 Q4_K k_chunk=64 b8 (7.25 KiB SRAM -> 3 TGs/core, -15.7% on gdn_out vs direct-global load, diff_bits==0!)
-kernel void kernel_evon_mm_q4_k_16x8_k64_b8(
-        constant EvbMmArgs &args [[buffer(0)]],
-        device const uchar *w    [[buffer(1)]],
-        device const float *x    [[buffer(2)]],
-        device float *y          [[buffer(3)]],
-        uint tg  [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]],
-        uint sg  [[simdgroup_index_in_threadgroup]]) {
-    const uint row_base = tg * 16u;
-    if (row_base >= args.n) return;
-    const uint nb = args.k >> 8u;
-    const ulong rb = ulong(nb) * 144ul;
-    threadgroup float tg_w[16u * 68u];
-    threadgroup float tg_x[64u * 12u];
-    simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    const uint wr = tid >> 2u, wc = (tid & 3u) << 3u;
-    const uint row = min(row_base + wr, args.n - 1u);
-    const bool valid_r = (row_base + wr) < args.n;
-    device const uchar *w_row = w + ulong(row) * rb;
-    const uint xb = tid >> 3u, xk = (tid & 7u) << 3u;
-    const bool valid_b = xb < args.n_tok;
-    threadgroup float4 *dst0 = (threadgroup float4 *)(tg_w + wr * 68u + wc);
-    threadgroup float4 *dst1 = dst0 + 8u;
-
-    for (uint ib = 0u; ib < nb; ++ib) {
-        device const uchar *blk = w_row + ulong(ib) * 144ul;
-        const float2 dm = float2(*(device const half2 *)blk);
-        const uchar4 sc0 = *(device const uchar4 *)(blk + 4u);
-        const uchar4 sc1 = *(device const uchar4 *)(blk + 8u);
-        const uchar4 sc2 = *(device const uchar4 *)(blk + 12u);
-        float ds[8], ms[8];
-        if (valid_r) {
-            ds[0] = dm.x * float(sc0.x & 63u); ms[0] = -dm.y * float(sc1.x & 63u);
-            ds[1] = dm.x * float(sc0.y & 63u); ms[1] = -dm.y * float(sc1.y & 63u);
-            ds[2] = dm.x * float(sc0.z & 63u); ms[2] = -dm.y * float(sc1.z & 63u);
-            ds[3] = dm.x * float(sc0.w & 63u); ms[3] = -dm.y * float(sc1.w & 63u);
-            ds[4] = dm.x * float((sc2.x & 15u) | ((sc0.x >> 6u) << 4u)); ms[4] = -dm.y * float((sc2.x >> 4u) | ((sc1.x >> 6u) << 4u));
-            ds[5] = dm.x * float((sc2.y & 15u) | ((sc0.y >> 6u) << 4u)); ms[5] = -dm.y * float((sc2.y >> 4u) | ((sc1.y >> 6u) << 4u));
-            ds[6] = dm.x * float((sc2.z & 15u) | ((sc0.z >> 6u) << 4u)); ms[6] = -dm.y * float((sc2.z >> 4u) | ((sc1.z >> 6u) << 4u));
-            ds[7] = dm.x * float((sc2.w & 15u) | ((sc0.w >> 6u) << 4u)); ms[7] = -dm.y * float((sc2.w >> 4u) | ((sc1.w >> 6u) << 4u));
-        }
-        uint2 qc = valid_r ? *(device const uint2 *)(blk + 16u + wc) : uint2(0u);
-        #pragma unroll
-        for (uint ch = 0u; ch < 4u; ++ch) {
-            const uint k_base = (ib << 8u) + (ch << 6u);
-            if (valid_b) {
-                device const float4 *xp = (device const float4 *)(x + ulong(xb) * ulong(args.k) + k_base + xk);
-                const float4 x0 = xp[0], x1 = xp[1];
-                tg_x[(xk + 0u) * 12u + xb] = x0.x; tg_x[(xk + 1u) * 12u + xb] = x0.y;
-                tg_x[(xk + 2u) * 12u + xb] = x0.z; tg_x[(xk + 3u) * 12u + xb] = x0.w;
-                tg_x[(xk + 4u) * 12u + xb] = x1.x; tg_x[(xk + 5u) * 12u + xb] = x1.y;
-                tg_x[(xk + 6u) * 12u + xb] = x1.z; tg_x[(xk + 7u) * 12u + xb] = x1.w;
-            } else {
-                #pragma unroll
-                for (uint j = 0u; j < 8u; ++j) tg_x[(xk + j) * 12u + xb] = 0.0f;
-            }
-            if (valid_r) {
-                const uchar4 q0 = as_type<uchar4>(qc.x), q1 = as_type<uchar4>(qc.y);
-                const float d0 = ds[ch * 2u], m0 = ms[ch * 2u];
-                const float d1 = ds[ch * 2u + 1u], m1 = ms[ch * 2u + 1u];
-                dst0[0] = fma(float4(q0 & 15u), d0, m0);
-                dst0[1] = fma(float4(q1 & 15u), d0, m0);
-                dst1[0] = fma(float4(q0 >> 4u), d1, m1);
-                dst1[1] = fma(float4(q1 >> 4u), d1, m1);
-            } else {
-                dst0[0] = float4(0.0f); dst0[1] = float4(0.0f);
-                dst1[0] = float4(0.0f); dst1[1] = float4(0.0f);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (ch < 3u && valid_r) qc = *(device const uint2 *)(blk + 16u + ((ch + 1u) << 5u) + wc);
-            #pragma unroll
-            for (uint ks = 0u; ks < 64u; ks += 8u) {
-                simdgroup_matrix<float, 8, 8> mw, mx;
-                simdgroup_load(mw, tg_w + (sg * 8u) * 68u + ks, 68u);
-                simdgroup_load(mx, tg_x + ks * 12u, 12u);
-                simdgroup_multiply_accumulate(acc, mw, mx, acc);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-    simdgroup_store(acc, tg_w + (sg * 8u) * 8u, 8u);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < 128u; i += 64u) {
-        const uint rr = i >> 3u, bb = i & 7u;
-        if (bb < args.n_tok && (row_base + rr) < args.n) {
-            y[ulong(bb) * ulong(args.n) + row_base + rr] = tg_w[i];
-        }
-    }
-}
+// (v0.1.5: pruned kernel_evon_mm_q4_k_16x8_k64_b8 — mma32_b8 wins -0.118 ms at B=8 cold-30L!)
+// ===========================================================================
 
 // ===========================================================================
 // v0.1.2: Lossless Greedy FR-Spec Q5_K Draft lm_head + True-ID Argmax Part
@@ -5345,10 +5250,7 @@ template [[host_name("kernel_evon_gdn_conv_ssm_evdn_v6_bt16_snap_t512")]] kernel
     constant EvbGdnConvSsmArgs&, device const float*, device const float*, device const float*, device float*, device const float*, device const float*, device const float*, device const float*, device float*, device float*, device float*, device float*, uint, uint, uint, uint);
 
 // ===========================================================================
-// Stage 2C-5N: Strictly 0.000e0 Q4_K 16x8_k128 direct-X (8.45 KiB, 3 TGs/core!)
-//              for gdn_out/qsa_out (n<=4096, n_tok>=17) and hc_up_mix (80x).
-// ===========================================================================
-// v0.1.3: Upgraded in-place from 16x8_k128+tg_out to 32x8_k64_reg (8.7 KiB = 3 TGs/core, NO tg_out, -22.0% cold-80L, diff_bits==0!)
+// Stage 2C-5N: Upgraded in-place to 32x8_k64_reg in v0.1.3 (8.7 KiB = 3 TGs/core, NO tg_out, -22.0% cold-80L, diff_bits==0!)
 kernel void kernel_evon_hc_up_mix_q4_k_32x8_k64_reg_b32(
         constant EvbHcUpArgs &args [[buffer(0)]],
         device const uchar *w_up   [[buffer(1)]],

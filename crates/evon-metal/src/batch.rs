@@ -265,13 +265,12 @@ mod macos {
         pub output_hc_up_mix_q8_0_batch: ComputePipelineState,
         pub mm_q4_k_f32: ComputePipelineState,
         pub mm_q4_k_nr4_b1: ComputePipelineState,
-        pub mm_q4_k_nr2h: [ComputePipelineState; 7],
+        pub mm_q4_k_nr2h: [ComputePipelineState; 5],
         pub hc_down_q8_0_nr2: [ComputePipelineState; 7],
-        pub hc_up_mix_q4_k_h: [ComputePipelineState; 7],
+        pub hc_up_mix_q4_k_h: [ComputePipelineState; 5],
         pub mm_q4_k_mma32_b8: ComputePipelineState,
         pub mm_q4_k_mma32_2x2_b32: ComputePipelineState,
         pub mm_q4_k_mma32_32x8_k64_b32: ComputePipelineState,
-        pub mm_q4_k_16x8_k64_b8: ComputePipelineState,
         pub mm_q4_k_mma16_b32: ComputePipelineState,
         pub mm_q5_k_mma16_b32: ComputePipelineState,
         pub mm_q5_k_mma32_32x8_k64_b32: ComputePipelineState,
@@ -351,8 +350,6 @@ mod macos {
                     p("kernel_evon_mm_q4_k_nr2h_b4")?,
                     p("kernel_evon_mm_q4_k_nr2h_b5")?,
                     p("kernel_evon_mm_q4_k_nr2h_b6")?,
-                    p("kernel_evon_mm_q4_k_nr2h_b7")?,
-                    p("kernel_evon_mm_q4_k_nr2h_b8")?,
                 ],
                 hc_down_q8_0_nr2: [
                     p("kernel_evon_hc_down_q8_0_nr2_b2")?,
@@ -369,13 +366,10 @@ mod macos {
                     p("kernel_evon_hc_up_mix_q4_k_h_b4")?,
                     p("kernel_evon_hc_up_mix_q4_k_h_b5")?,
                     p("kernel_evon_hc_up_mix_q4_k_h_b6")?,
-                    p("kernel_evon_hc_up_mix_q4_k_h_b7")?,
-                    p("kernel_evon_hc_up_mix_q4_k_h_b8")?,
                 ],
                 mm_q4_k_mma32_b8: p("kernel_evon_mm_q4_k_mma32_b8")?,
                 mm_q4_k_mma32_2x2_b32: p("kernel_evon_mm_q4_k_mma32_2x2_b32")?,
                 mm_q4_k_mma32_32x8_k64_b32: p("kernel_evon_mm_q4_k_mma32_32x8_k64_b32")?,
-                mm_q4_k_16x8_k64_b8: p("kernel_evon_mm_q4_k_16x8_k64_b8")?,
                 mm_q4_k_mma16_b32: p("kernel_evon_mm_q4_k_mma16_b32")?,
                 mm_q5_k_mma16_b32: p("kernel_evon_mm_q5_k_mma16_b32")?,
                 mm_q5_k_mma32_32x8_k64_b32: p("kernel_evon_mm_q5_k_mma32_32x8_k64_b32")?,
@@ -756,13 +750,13 @@ mod macos {
                     u64::from(args.n_embd.div_ceil(16)),
                     128u64,
                 )
-            } else if args.n_tok == 8 {
+            } else if (7..=8).contains(&args.n_tok) {
                 (
                     &self.hc_up_mix_q4_k_mma16_b8,
                     u64::from(args.n_embd.div_ceil(16)),
                     64u64,
                 )
-            } else if (2..=7).contains(&args.n_tok) {
+            } else if (2..=6).contains(&args.n_tok) {
                 (
                     &self.hc_up_mix_q4_k_h[(args.n_tok - 2) as usize],
                     u64::from(args.n_embd.div_ceil(4)),
@@ -820,23 +814,12 @@ mod macos {
                         128u64,
                     ),
                     2..=8 => {
-                        if n > 4096 && n_tok >= 7 {
+                        if n_tok >= 7 {
                             (
                                 &self.mm_q4_k_mma32_b8,
                                 u64::from(n.div_ceil(32)),
                                 1u64,
                                 128u64,
-                            )
-                        } else if n_tok == 8
-                            && n >= 1024
-                            && k.is_multiple_of(256)
-                            && n.is_multiple_of(16)
-                        {
-                            (
-                                &self.mm_q4_k_16x8_k64_b8,
-                                u64::from(n.div_ceil(16)),
-                                1u64,
-                                64u64,
                             )
                         } else {
                             (
@@ -3192,8 +3175,7 @@ mod macos {
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
                 let dn_ng = crate::moe::moe_dn_ng_dt(n_tok, desc.moe_down_dtype);
-                let use_5n_5p_dn = !(n_tok <= 8 && is_iq_moe)
-                    && (24..=32).contains(&n_tok)
+                let use_5n_5p_dn = (24..=32).contains(&n_tok)
                     && top_k_exp == 8
                     && n_expert <= 256
                     && desc.n_ff_exp == 512
@@ -5643,8 +5625,7 @@ mod macos {
                 expert_bytes: desc.moe_down_exp_bytes,
             };
             let dn_ng = crate::moe::moe_dn_ng_dt(n_tok, desc.moe_down_dtype);
-            let use_5n_5p_dn = !(n_tok <= 8 && is_iq_moe)
-                && (24..=32).contains(&n_tok)
+            let use_5n_5p_dn = (24..=32).contains(&n_tok)
                 && top_k_exp == 8
                 && n_expert <= 256
                 && desc.n_ff_exp == 512
@@ -6077,20 +6058,20 @@ mod tests {
             }
         }
 
-        // 3. Q4_K tg_x-staged 16x8_k64_b8 bit-exact vs mma32_b8
+        // 3. Q4_K mm_q4_k_mma32_b8 smoke parity vs mm_q4_k_nr2h_b4 at nt=4 (16x8_k64_b8 pruned in v0.1.5)
         let w_q4 = fill_pseudo_bytes(2048 * (4096 / 256) * 144, 0x2026_0123, 144, 0x2000);
         let w_q4_buf = dev.new_buffer_with_data(w_q4.as_ptr().cast(), w_q4.len() as u64, opts);
         let y_a = dev.new_buffer(8 * 2048 * 4, opts);
         let y_b = dev.new_buffer(8 * 2048 * 4, opts);
         let q4_args = EvbMmArgs {
-            n_tok: 8,
+            n_tok: 4,
             k: 4096,
             n: 2048,
             _pad: 0,
         };
         let cb3 = ctx.queue().new_command_buffer();
         let e3 = cb3.new_compute_command_encoder();
-        e3.set_compute_pipeline_state(&bt.mm_q4_k_mma32_b8);
+        e3.set_compute_pipeline_state(&bt.mm_q4_k_nr2h[2]);
         e3.set_bytes(
             0,
             mem::size_of::<EvbMmArgs>() as u64,
@@ -6099,8 +6080,8 @@ mod tests {
         e3.set_buffer(1, Some(&w_q4_buf), 0);
         e3.set_buffer(2, Some(&x_buf), 0);
         e3.set_buffer(3, Some(&y_a), 0);
-        e3.dispatch_thread_groups(MTLSize::new(2048 / 32, 1, 1), MTLSize::new(128, 1, 1));
-        e3.set_compute_pipeline_state(&bt.mm_q4_k_16x8_k64_b8);
+        e3.dispatch_thread_groups(MTLSize::new(2048 / 8, 1, 1), MTLSize::new(128, 1, 1));
+        e3.set_compute_pipeline_state(&bt.mm_q4_k_mma32_b8);
         e3.set_bytes(
             0,
             mem::size_of::<EvbMmArgs>() as u64,
@@ -6109,19 +6090,29 @@ mod tests {
         e3.set_buffer(1, Some(&w_q4_buf), 0);
         e3.set_buffer(2, Some(&x_buf), 0);
         e3.set_buffer(3, Some(&y_b), 0);
-        e3.dispatch_thread_groups(MTLSize::new(2048 / 16, 1, 1), MTLSize::new(64, 1, 1));
+        e3.dispatch_thread_groups(MTLSize::new(2048 / 32, 1, 1), MTLSize::new(128, 1, 1));
         e3.end_encoding();
         cb3.commit();
         cb3.wait_until_completed();
         unsafe {
-            let sa = std::slice::from_raw_parts(y_a.contents().cast::<f32>(), 8 * 2048);
-            let sb = std::slice::from_raw_parts(y_b.contents().cast::<f32>(), 8 * 2048);
-            let diffs = sa
+            let sa = std::slice::from_raw_parts(y_a.contents().cast::<f32>(), 4 * 2048);
+            let sb = std::slice::from_raw_parts(y_b.contents().cast::<f32>(), 4 * 2048);
+            let max_abs = sa
                 .iter()
                 .zip(sb.iter())
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
-            assert_eq!(diffs, 0, "tg_x 16x8_k64_b8 vs mma32_b8 diff_bits={diffs}");
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_rel = sa
+                .iter()
+                .zip(sb.iter())
+                .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            // FP32 accumulation order differs between scalar nr2h and hardware simdgroup_matrix MMA
+            // (which is why LAW-010 keeps nr2h for n_tok=5..6 and switches to mma32_b8 at n_tok>=7).
+            assert!(
+                max_rel < 5e-4,
+                "mma32_b8 vs nr2h_b4 max_abs={max_abs} max_rel={max_rel}"
+            );
         }
 
         // 4. router_shexp b4 & shexp_down b4/b6 bit-exact vs batch_b8

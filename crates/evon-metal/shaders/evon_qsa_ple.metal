@@ -20,7 +20,6 @@ constant uint EVQ_OFF_XN     =  8192u;
 constant uint EVQ_OFF_LO     = 16384u;
 constant uint EVQ_OFF_INJ    = 16640u;
 constant uint EVQ_OFF_MIXED  = 16656u;
-constant uint EVQ_OFF_BLKOUT = 35152u;
 
 inline float evq_silu(float x) {
     return x / (1.0f + exp(-x));
@@ -307,7 +306,6 @@ inline void evq_hadamard_256_tg(
     if (tid < 64u) {
         const uint idx0 = tid << 2u;
         const uint lane = tid & 31u;
-        const uint sg = tid >> 5u;
         const float4 sgn = float4(
             evq_rademacher_sign(idx0 + 0u),
             evq_rademacher_sign(idx0 + 1u),
@@ -405,7 +403,6 @@ kernel void kernel_evon_token_embd_iq4_nl(
 
     threadgroup float tg_emb[2048];
     threadgroup float tg_red[32];
-    threadgroup float tg_inv;
 
     float sum_sq = 0.0f;
     for (uint ib = tid; ib < nb; ib += tpg) {
@@ -427,11 +424,11 @@ kernel void kernel_evon_token_embd_iq4_nl(
     if (sg == 0u) {
         const uint n_sg = tpg >> 5u;
         const float tot = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
-        if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
+        if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float inv_rms = tg_inv;
+    const float inv_rms = tg_red[0];
     device float *res_hc = scratch + EVQ_OFF_RES_HC;
     device float *xn = scratch + EVQ_OFF_XN;
     for (uint s = 0u; s < args.hc_mult; ++s) {
@@ -776,7 +773,6 @@ kernel void kernel_evon_qsa_prep_kv_and_pool(
     threadgroup float tg_vec[256];
     threadgroup float4 tg_had[64];
     threadgroup float tg_red[8];
-    threadgroup float tg_inv;
 
     if (tg_id < n_h) {
         // Q head `h` (interleaved [Q_h(256), gate_h(256)])
@@ -788,10 +784,10 @@ kernel void kernel_evon_qsa_prep_kv_and_pool(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 8u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        tg_vec[tid] = (qv * tg_inv) * q_norm_w[tid];
+        tg_vec[tid] = (qv * tg_red[0]) * q_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, args.pos, args.sections, args.rope_freq_base);
         if (args.kv_mode == 1u) {
@@ -807,10 +803,10 @@ kernel void kernel_evon_qsa_prep_kv_and_pool(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 8u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        tg_vec[tid] = (kv * tg_inv) * k_norm_w[tid];
+        tg_vec[tid] = (kv * tg_red[0]) * k_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, args.pos, args.sections, args.rope_freq_base);
         device uchar *dst = kv_k_cache + (ulong(kh) * ulong(args.max_ctx) + ulong(args.seq_pos)) * kv_elem_bytes;
@@ -841,10 +837,10 @@ kernel void kernel_evon_qsa_prep_kv_and_pool(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 4u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(id) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(id) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < id) tg_vec[tid] = (qv * tg_inv) * iq_norm_w[tid];
+        if (tid < id) tg_vec[tid] = (qv * tg_red[0]) * iq_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, args.pos, args.sections, args.rope_freq_base);
         if (tid < id) idx_q_out[ih * id + tid] = tg_vec[tid];
@@ -863,10 +859,10 @@ kernel void kernel_evon_qsa_prep_kv_and_pool(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 4u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(id) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(id) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < id) tg_vec[tid] = (mv * tg_inv) * ik_norm_w[tid];
+        if (tid < id) tg_vec[tid] = (mv * tg_red[0]) * ik_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int off = int(args.kpool - 1u);
         const int4 first_pos = int4(args.pos.x - off, args.pos.y - off, args.pos.z - off, args.pos.w - off);
@@ -1494,7 +1490,6 @@ kernel void kernel_evon_output_hc_norm(
     const uint base = s * n_embd;
     const uint n_sg = tpg >> 5u;
     threadgroup float tg_red[32];
-    threadgroup float tg_inv;
     device const float *res_hc = scratch + EVQ_OFF_RES_HC + base;
     device float *xn = scratch + EVQ_OFF_XN + base;
     float sq = 0.0f;
@@ -1507,10 +1502,10 @@ kernel void kernel_evon_output_hc_norm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
         const float tot = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
-        if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
+        if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_rms = tg_inv;
+    const float inv_rms = tg_red[0];
     for (uint j = tid; j < n_embd; j += tpg) {
         xn[j] = (res_hc[j] * inv_rms) * w_norm[base + j];
     }
@@ -2386,7 +2381,6 @@ kernel void kernel_evon_mtp_eh_norm(
     const uint hc_dim = n_embd * args.hc_mult;
     const uint n_sg = tpg >> 5u;
     threadgroup float tg_red[32];
-    threadgroup float tg_inv;
 
     if (tg_id == 0u) {
         const uint nb = n_embd >> 5u;
@@ -2412,10 +2406,10 @@ kernel void kernel_evon_mtp_eh_norm(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             const float tot = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(n_embd) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float inv = tg_inv;
+        const float inv = tg_red[0];
         for (uint j = tid; j < n_embd; j += tpg) {
             eh_buf[j] = (tg_e[j] * inv) * w_enorm[j];
         }
@@ -2430,10 +2424,10 @@ kernel void kernel_evon_mtp_eh_norm(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             const float tot = simd_sum(lane < n_sg ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(hc_dim) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(hc_dim) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float inv = tg_inv;
+        const float inv = tg_red[0];
         device float *h_out = eh_buf + n_embd;
         for (uint j = tid; j < hc_dim; j += tpg) {
             h_out[j] = (h_in[j] * inv) * w_hnorm[j];
@@ -3462,7 +3456,6 @@ kernel void kernel_evon_qsa_prep_batch(
     threadgroup float tg_vec[256];
     threadgroup float4 tg_had[64];
     threadgroup float tg_red[8];
-    threadgroup float tg_inv;
 
     if (ht < n_h) {
         const uint h = ht;
@@ -3473,10 +3466,10 @@ kernel void kernel_evon_qsa_prep_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 8u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        tg_vec[tid] = (qv * tg_inv) * q_norm_w[tid];
+        tg_vec[tid] = (qv * tg_red[0]) * q_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, pos, args.sections, args.rope_freq_base);
         if (args.kv_mode == 1u) {
@@ -3491,10 +3484,10 @@ kernel void kernel_evon_qsa_prep_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 8u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        tg_vec[tid] = (kv * tg_inv) * k_norm_w[tid];
+        tg_vec[tid] = (kv * tg_red[0]) * k_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, pos, args.sections, args.rope_freq_base);
         device uchar *dst = kv_k_cache + (ulong(kh) * ulong(args.max_ctx) + ulong(p_b)) * kv_elem_bytes;
@@ -3523,10 +3516,10 @@ kernel void kernel_evon_qsa_prep_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 4u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(id) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(id) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < id) tg_vec[tid] = (qv * tg_inv) * iq_norm_w[tid];
+        if (tid < id) tg_vec[tid] = (qv * tg_red[0]) * iq_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, pos, args.sections, args.rope_freq_base);
         if (tid < id) idx_q_out[ih * id + tid] = tg_vec[tid];
@@ -3549,10 +3542,10 @@ kernel void kernel_evon_qsa_prep_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 4u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(id) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(id) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < id) tg_vec[tid] = (mv * tg_inv) * ik_norm_w[tid];
+        if (tid < id) tg_vec[tid] = (mv * tg_red[0]) * ik_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int off = int(args.kpool - 1u);
         const int4 first_pos = int4(pos.x - off, pos.y - off, pos.z - off, pos.w - off);
@@ -3693,7 +3686,6 @@ kernel void kernel_evon_qsa_prep_paged(
     threadgroup float tg_vec[256];
     threadgroup float4 tg_had[64];
     threadgroup float tg_red[8];
-    threadgroup float tg_inv;
 
     if (tg_id < n_h) {
         const uint h = tg_id;
@@ -3704,10 +3696,10 @@ kernel void kernel_evon_qsa_prep_paged(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 8u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        tg_vec[tid] = (qv * tg_inv) * q_norm_w[tid];
+        tg_vec[tid] = (qv * tg_red[0]) * q_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, args.pos, args.sections, args.rope_freq_base);
         if (args.kv_mode == 1u) {
@@ -3722,10 +3714,10 @@ kernel void kernel_evon_qsa_prep_paged(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 8u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        tg_vec[tid] = (kv * tg_inv) * k_norm_w[tid];
+        tg_vec[tid] = (kv * tg_red[0]) * k_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, args.pos, args.sections, args.rope_freq_base);
         const uint phys_pos = evq_paged_pos(page_table, args.seq_pos);
@@ -3756,10 +3748,10 @@ kernel void kernel_evon_qsa_prep_paged(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 4u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(id) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(id) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < id) tg_vec[tid] = (qv * tg_inv) * iq_norm_w[tid];
+        if (tid < id) tg_vec[tid] = (qv * tg_red[0]) * iq_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, args.pos, args.sections, args.rope_freq_base);
         if (tid < id) idx_q_out[ih * id + tid] = tg_vec[tid];
@@ -3777,10 +3769,10 @@ kernel void kernel_evon_qsa_prep_paged(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 4u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(id) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(id) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < id) tg_vec[tid] = (mv * tg_inv) * ik_norm_w[tid];
+        if (tid < id) tg_vec[tid] = (mv * tg_red[0]) * ik_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int off = int(args.kpool - 1u);
         const int4 first_pos = int4(args.pos.x - off, args.pos.y - off, args.pos.z - off, args.pos.w - off);
@@ -3841,7 +3833,6 @@ kernel void kernel_evon_qsa_prep_batch_paged(
     threadgroup float tg_vec[256];
     threadgroup float4 tg_had[64];
     threadgroup float tg_red[8];
-    threadgroup float tg_inv;
 
     if (ht < n_h) {
         const uint h = ht;
@@ -3852,10 +3843,10 @@ kernel void kernel_evon_qsa_prep_batch_paged(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 8u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        tg_vec[tid] = (qv * tg_inv) * q_norm_w[tid];
+        tg_vec[tid] = (qv * tg_red[0]) * q_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, pos, args.sections, args.rope_freq_base);
         if (args.kv_mode == 1u) {
@@ -3870,10 +3861,10 @@ kernel void kernel_evon_qsa_prep_batch_paged(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 8u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(hd) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        tg_vec[tid] = (kv * tg_inv) * k_norm_w[tid];
+        tg_vec[tid] = (kv * tg_red[0]) * k_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, pos, args.sections, args.rope_freq_base);
         const uint phys_pos = evq_paged_pos(page_table, p_b);
@@ -3904,10 +3895,10 @@ kernel void kernel_evon_qsa_prep_batch_paged(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 4u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(id) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(id) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < id) tg_vec[tid] = (qv * tg_inv) * iq_norm_w[tid];
+        if (tid < id) tg_vec[tid] = (qv * tg_red[0]) * iq_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         evq_imrope_tg(tg_vec, tid, args.n_rot, pos, args.sections, args.rope_freq_base);
         if (tid < id) idx_q_out[ih * id + tid] = tg_vec[tid];
@@ -3930,10 +3921,10 @@ kernel void kernel_evon_qsa_prep_batch_paged(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float tot = simd_sum(lane < 4u ? tg_red[lane] : 0.0f);
-            if (lane == 0u) tg_inv = 1.0f / sqrt(tot / float(id) + args.rms_eps);
+            if (lane == 0u) tg_red[0] = 1.0f / sqrt(tot / float(id) + args.rms_eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < id) tg_vec[tid] = (mv * tg_inv) * ik_norm_w[tid];
+        if (tid < id) tg_vec[tid] = (mv * tg_red[0]) * ik_norm_w[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int off = int(args.kpool - 1u);
         const int4 first_pos = int4(pos.x - off, pos.y - off, pos.z - off, pos.w - off);
