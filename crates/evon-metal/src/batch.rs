@@ -740,8 +740,8 @@ mod macos {
             } else if (2..=6).contains(&args.n_tok) {
                 (
                     &self.hc_up_mix_q4_k_h[(args.n_tok - 2) as usize],
-                    u64::from(args.n_embd.div_ceil(4)),
-                    128u64,
+                    u64::from(args.n_embd.div_ceil(2)),
+                    64u64,
                 )
             } else if args.n_tok == 1
                 && args.n_embd == 2048
@@ -802,6 +802,13 @@ mod macos {
                                 1u64,
                                 128u64,
                             )
+                        } else if n_tok <= 3 {
+                            (
+                                &self.mm_q4_k_nr2h[(n_tok - 2) as usize],
+                                u64::from(n.div_ceil(4)),
+                                1u64,
+                                64u64,
+                            )
                         } else {
                             (
                                 &self.mm_q4_k_nr2h[(n_tok - 2) as usize],
@@ -849,15 +856,15 @@ mod macos {
                     1 => (&self.mm_q5_k_b1, u64::from(n.div_ceil(8)), 1u64, 128u64),
                     2 => (
                         &self.mm_q5_k_l1_nr2_b2,
-                        u64::from(n.div_ceil(8)),
+                        u64::from(n.div_ceil(4)),
                         1u64,
-                        128u64,
+                        64u64,
                     ),
                     3 => (
                         &self.mm_q5_k_l1_nr2_b3,
-                        u64::from(n.div_ceil(8)),
+                        u64::from(n.div_ceil(4)),
                         1u64,
-                        128u64,
+                        64u64,
                     ),
                     4..=8 if n <= 2048 => (
                         &self.mm_q5_k_32x8_k64_b8,
@@ -6244,7 +6251,7 @@ mod tests {
             eh.set_buffer(2, Some(&lo_buf), 0);
             eh.set_buffer(3, Some(&xn_buf), 0);
             eh.set_buffer(4, Some(&y_a), 0);
-            eh.dispatch_thread_groups(MTLSize::new(2048 / 4, 1, 1), MTLSize::new(128, 1, 1));
+            eh.dispatch_thread_groups(MTLSize::new(2048 / 2, 1, 1), MTLSize::new(64, 1, 1));
             eh.set_compute_pipeline_state(&bt.hc_up_mix_q4_k_mma16_b8);
             eh.set_bytes(
                 0,
@@ -6306,7 +6313,7 @@ mod tests {
             e5.set_buffer(1, Some(&w_q5_buf), 0);
             e5.set_buffer(2, Some(&x_buf), 0);
             e5.set_buffer(3, Some(&y_b), 0);
-            e5.dispatch_thread_groups(MTLSize::new(1024 / 8, 1, 1), MTLSize::new(128, 1, 1));
+            e5.dispatch_thread_groups(MTLSize::new(1024 / 4, 1, 1), MTLSize::new(64, 1, 1));
             e5.end_encoding();
             cb5.commit();
             cb5.wait_until_completed();
@@ -6322,7 +6329,57 @@ mod tests {
                     .fold(0.0f32, f32::max);
                 assert!(
                     max_rel < 1e-4 && sb.iter().all(|v| v.is_finite()),
-                    "q5 exact nt={nt} mr={max_rel}"
+                    "q5k l1_nr2 nt={nt} mr={max_rel}"
+                );
+            }
+        }
+        // 4. v0.1.16 narrow-M Q4_K s64 (nt=2,3) parity vs mm_q4_k_mma32_b8
+        for nt in [2u32, 3u32] {
+            let args = EvbMmArgs {
+                n_tok: nt,
+                k: 2048,
+                n: 1024,
+                _pad: 0,
+            };
+            let cb4 = ctx.queue().new_command_buffer();
+            let e4 = cb4.new_compute_command_encoder();
+            bt.encode_mm(
+                e4,
+                &bt.mm_q4_k_f32,
+                false,
+                nt,
+                2048,
+                1024,
+                (&w_q4_buf, 0),
+                (&x_buf, 0),
+                (&y_a, 0),
+            );
+            e4.set_compute_pipeline_state(&bt.mm_q4_k_mma32_b8);
+            e4.set_bytes(
+                0,
+                mem::size_of::<EvbMmArgs>() as u64,
+                (&args as *const EvbMmArgs).cast(),
+            );
+            e4.set_buffer(1, Some(&w_q4_buf), 0);
+            e4.set_buffer(2, Some(&x_buf), 0);
+            e4.set_buffer(3, Some(&y_b), 0);
+            e4.dispatch_thread_groups(MTLSize::new(1024 / 32, 1, 1), MTLSize::new(128, 1, 1));
+            e4.end_encoding();
+            cb4.commit();
+            cb4.wait_until_completed();
+            unsafe {
+                let sa =
+                    std::slice::from_raw_parts(y_a.contents().cast::<f32>(), (nt * 1024) as usize);
+                let sb =
+                    std::slice::from_raw_parts(y_b.contents().cast::<f32>(), (nt * 1024) as usize);
+                let max_rel = sa
+                    .iter()
+                    .zip(sb.iter())
+                    .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_rel < 5e-4 && sa.iter().all(|v| v.is_finite()),
+                    "q4k nr2h s64 nt={nt} mr={max_rel}"
                 );
             }
         }

@@ -1559,7 +1559,7 @@ mod tests {
         let b_mid = dev.new_buffer_with_data(mid.as_ptr().cast(), (mid.len() * 4) as u64, opts);
         let scale_f16 = 0x2C00u16.to_le_bytes();
 
-        // 2) IQ2_XXS moe_gu (direct + routed) bit-exact vs t64_r32
+        // 2) IQ2_XXS moe_gu (direct + routed) bit-exact vs reference
         {
             let blk_bytes = 66usize;
             let row_bytes = (k / 256) * blk_bytes;
@@ -2575,9 +2575,7 @@ pub fn iq2_algsgn_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)
     }
 }
 
-/// Stage 2C-4R: Optimal zero-LUT-init `constant EVON_IQ1S_GRID_GPU` MoE `gate+up+SiLU` config
-/// for `IQ1_S` (19) and `IQ1_M` (29) across all batch sizes `B = 1..=32` (0.000e0 bit-exact).
-/// Returns `None` for `IQ2_XXS` (16), which stays on 32-bank threadgroup SRAM (`t64_ex`).
+/// Builds the pre-expanded FP16 `IQ2_XXS` grid & sign LUT buffer used by MoE kernels.
 #[must_use]
 #[cfg(target_os = "macos")]
 fn build_iq2_lut_u4_buf(device: &DeviceRef, grid: &[u64]) -> metal::Buffer {
