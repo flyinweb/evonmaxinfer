@@ -6059,7 +6059,9 @@ mod tests {
                 >= 640,
             "NB-05: 5Q max_tg must be >= 640"
         );
-        for nt in [16u32, 17u32, 23u32, 24u32, 25u32, 31u32, 32u32] {
+        for nt in [
+            1u32, 7u32, 9u32, 15u32, 16u32, 17u32, 23u32, 24u32, 25u32, 31u32, 32u32,
+        ] {
             for paged in [false, true] {
                 let sc_scalar = dev.new_buffer((32 * max_pools as u64) * 4, opts);
                 unsafe {

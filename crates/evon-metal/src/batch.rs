@@ -176,19 +176,6 @@ mod macos {
         pub _pad: u32,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct EvbGdnEvdnSsmOutArgs {
-        pub n_tok: u32,
-        pub k: u32,
-        pub n: u32,
-        pub qkvz_stride: u32,
-        pub eps: f32,
-        pub _pad0: u32,
-        pub _pad1: u32,
-        pub _pad2: u32,
-    }
-
     #[inline]
     pub fn qsa_grouped_n_splits(n_tok: usize, max_n_sel: u32) -> u32 {
         if max_n_sel > 512 {
@@ -295,9 +282,6 @@ mod macos {
         pub gdn_conv_ssm_evdn_v4b_t512: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v6_bt16_t512: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v6_bt16_snap_t512: ComputePipelineState,
-        pub gdn_evdn_ssm_out_b1: ComputePipelineState,
-        pub gdn_evdn_ssm_out_b2: ComputePipelineState,
-        pub gdn_evdn_ssm_out_b3: ComputePipelineState,
         pub ffn_router_shexp_b1: ComputePipelineState,
         pub ffn_router_shexp_b2: ComputePipelineState,
         pub ffn_router_shexp_b3: ComputePipelineState,
@@ -396,9 +380,6 @@ mod macos {
                 gdn_conv_ssm_evdn_v6_bt16_snap_t512: p(
                     "kernel_evon_gdn_conv_ssm_evdn_v6_bt16_snap_t512",
                 )?,
-                gdn_evdn_ssm_out_b1: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b1")?,
-                gdn_evdn_ssm_out_b2: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b2")?,
-                gdn_evdn_ssm_out_b3: p("kernel_evon_gdn_evdn_ssm_out_q4_k_b3")?,
                 ffn_router_shexp_b1: p("kernel_evon_ffn_router_shexp_batch_b1")?,
                 ffn_router_shexp_b2: p("kernel_evon_ffn_router_shexp_batch_b2")?,
                 ffn_router_shexp_b3: p("kernel_evon_ffn_router_shexp_batch_b3")?,
@@ -1038,41 +1019,6 @@ mod macos {
                 MTLSize::new(u64::from(args.n_v_heads), 1, 1),
                 MTLSize::new(tpg, 1, 1),
             );
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        pub fn encode_gdn_evdn_ssm_out_q4_k(
-            &self,
-            enc: &ComputeCommandEncoderRef,
-            args: &EvbGdnEvdnSsmOutArgs,
-            w: (&BufferRef, u64),
-            y_raw: (&BufferRef, u64),
-            y_sq_part: (&BufferRef, u64),
-            qkvz: (&BufferRef, u64),
-            ssm_norm: (&BufferRef, u64),
-            out: (&BufferRef, u64),
-        ) {
-            let (pso, gx) = match args.n_tok {
-                1 => (&self.gdn_evdn_ssm_out_b1, u64::from(args.n.div_ceil(8))),
-                2 => (&self.gdn_evdn_ssm_out_b2, u64::from(args.n.div_ceil(4))),
-                3 => (&self.gdn_evdn_ssm_out_b3, u64::from(args.n.div_ceil(4))),
-                other => {
-                    panic!("encode_gdn_evdn_ssm_out_q4_k only supports n_tok 1..=3, got {other}")
-                }
-            };
-            enc.set_compute_pipeline_state(pso);
-            enc.set_bytes(
-                0,
-                mem::size_of::<EvbGdnEvdnSsmOutArgs>() as u64,
-                (args as *const EvbGdnEvdnSsmOutArgs).cast(),
-            );
-            enc.set_buffer(1, Some(w.0), w.1);
-            enc.set_buffer(2, Some(y_raw.0), y_raw.1);
-            enc.set_buffer(3, Some(y_sq_part.0), y_sq_part.1);
-            enc.set_buffer(4, Some(qkvz.0), qkvz.1);
-            enc.set_buffer(5, Some(ssm_norm.0), ssm_norm.1);
-            enc.set_buffer(6, Some(out.0), out.1);
-            enc.dispatch_thread_groups(MTLSize::new(gx, 1, 1), MTLSize::new(128, 1, 1));
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -2196,8 +2142,8 @@ mod macos {
                         );
                         b1(enc, &batch.blk_out);
                     } else {
-                        if n_tok <= 3 {
-                            // Stage 2C-4S: launch small gdn_ba before gdn_qkvz so it overlaps wave 1 (-0.141/-0.179 ms at B=2/3).
+                        if n_tok <= 4 {
+                            // Stage 2C-4S / v0.1.13 Probe B: launch small gdn_ba before gdn_qkvz so it overlaps wave 1 (-0.416 ms est 30L at B=4, 14/16).
                             bt.encode_mm(
                                 enc,
                                 &bt.mm_q8_0_f32,
@@ -2403,61 +2349,121 @@ mod macos {
                             ],
                         );
                     } else {
-                        bt.encode_mm(
-                            enc,
-                            &bt.mm_q5_k_f32,
-                            true,
-                            nt,
-                            2048,
-                            8192,
-                            (weights, q.attn_q_off),
-                            (&batch.mixed, 0),
-                            (&batch.q_full, 0),
-                        );
-                        bt.encode_mm(
-                            enc,
-                            &bt.mm_q5_k_f32,
-                            true,
-                            nt,
-                            2048,
-                            512,
-                            (weights, q.attn_k_off),
-                            (&batch.mixed, 0),
-                            (&batch.k, 0),
-                        );
-                        bt.encode_mm(
-                            enc,
-                            &bt.mm_q5_k_f32,
-                            true,
-                            nt,
-                            2048,
-                            512,
-                            (weights, q.attn_v_off),
-                            (&batch.mixed, 0),
-                            (&batch.v, 0),
-                        );
-                        bt.encode_mm(
-                            enc,
-                            &bt.mm_bf16_f32,
-                            false,
-                            nt,
-                            2048,
-                            512,
-                            (weights, q.idx_q_off),
-                            (&batch.mixed, 0),
-                            (&batch.idx_q_raw, 0),
-                        );
-                        bt.encode_mm(
-                            enc,
-                            &bt.mm_bf16_f32,
-                            false,
-                            nt,
-                            2048,
-                            128,
-                            (weights, q.idx_k_off),
-                            (&batch.mixed, 0),
-                            (&batch.idx_k_raw, 0),
-                        );
+                        // v0.1.13 Probe B: small_first hides wave tails at B<=3 and B>=9 (-0.515..-1.206 ms @ 10L, 16/16);
+                        // q_first wins B=4..8 (16/16 @ B=4, 15/16 @ B=8).
+                        if n_tok <= 3 || n_tok >= 9 {
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_bf16_f32,
+                                false,
+                                nt,
+                                2048,
+                                128,
+                                (weights, q.idx_k_off),
+                                (&batch.mixed, 0),
+                                (&batch.idx_k_raw, 0),
+                            );
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_bf16_f32,
+                                false,
+                                nt,
+                                2048,
+                                512,
+                                (weights, q.idx_q_off),
+                                (&batch.mixed, 0),
+                                (&batch.idx_q_raw, 0),
+                            );
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_q5_k_f32,
+                                true,
+                                nt,
+                                2048,
+                                512,
+                                (weights, q.attn_k_off),
+                                (&batch.mixed, 0),
+                                (&batch.k, 0),
+                            );
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_q5_k_f32,
+                                true,
+                                nt,
+                                2048,
+                                512,
+                                (weights, q.attn_v_off),
+                                (&batch.mixed, 0),
+                                (&batch.v, 0),
+                            );
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_q5_k_f32,
+                                true,
+                                nt,
+                                2048,
+                                8192,
+                                (weights, q.attn_q_off),
+                                (&batch.mixed, 0),
+                                (&batch.q_full, 0),
+                            );
+                        } else {
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_q5_k_f32,
+                                true,
+                                nt,
+                                2048,
+                                8192,
+                                (weights, q.attn_q_off),
+                                (&batch.mixed, 0),
+                                (&batch.q_full, 0),
+                            );
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_q5_k_f32,
+                                true,
+                                nt,
+                                2048,
+                                512,
+                                (weights, q.attn_k_off),
+                                (&batch.mixed, 0),
+                                (&batch.k, 0),
+                            );
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_q5_k_f32,
+                                true,
+                                nt,
+                                2048,
+                                512,
+                                (weights, q.attn_v_off),
+                                (&batch.mixed, 0),
+                                (&batch.v, 0),
+                            );
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_bf16_f32,
+                                false,
+                                nt,
+                                2048,
+                                512,
+                                (weights, q.idx_q_off),
+                                (&batch.mixed, 0),
+                                (&batch.idx_q_raw, 0),
+                            );
+                            bt.encode_mm(
+                                enc,
+                                &bt.mm_bf16_f32,
+                                false,
+                                nt,
+                                2048,
+                                128,
+                                (weights, q.idx_k_off),
+                                (&batch.mixed, 0),
+                                (&batch.idx_k_raw, 0),
+                            );
+                        }
                         bm(
                             enc,
                             &[
@@ -2899,18 +2905,8 @@ mod macos {
 
                 let is_iq_moe = matches!(desc.moe_gate_dtype, 16 | 19 | 29);
                 if n_tok <= 8 && is_iq_moe {
-                    // Stage 2C-4E/4T: inline route_top8 into moe_gu; launch moe_gu before shexp_dn for B<=4 (-0.073..-0.578 ms).
-                    if n_tok > 4 {
-                        bt.encode_ffn_shexp_down_batch(
-                            enc,
-                            false,
-                            &rs_args,
-                            (weights, desc.ffn_down_shexp_off),
-                            (&batch.shexp_mid, 0),
-                            (&batch.shexp_gate, 0),
-                            (&batch.blk_out, 0),
-                        );
-                    }
+                    // Stage 2C-4E/4T / v0.1.13 Probe B r2: inline route_top8 into moe_gu;
+                    // launch moe_gu before shexp_dn for all B<=8 (cold-routed -0.257..-0.736 ms est 40L at B=4..8, 15..16/16).
                     let (gu_var, gu_ng) = match n_tok {
                         1 => ("t256", 64u64),
                         2 => ("t256", 32u64),
@@ -2977,17 +2973,15 @@ mod macos {
                             gu_ng,
                         );
                     }
-                    if n_tok <= 4 {
-                        bt.encode_ffn_shexp_down_batch(
-                            enc,
-                            false,
-                            &rs_args,
-                            (weights, desc.ffn_down_shexp_off),
-                            (&batch.shexp_mid, 0),
-                            (&batch.shexp_gate, 0),
-                            (&batch.blk_out, 0),
-                        );
-                    }
+                    bt.encode_ffn_shexp_down_batch(
+                        enc,
+                        false,
+                        &rs_args,
+                        (weights, desc.ffn_down_shexp_off),
+                        (&batch.shexp_mid, 0),
+                        (&batch.shexp_gate, 0),
+                        (&batch.blk_out, 0),
+                    );
                     bm(
                         enc,
                         &[&batch.moe_mid, &batch.exp_ids, &batch.exp_w, &batch.blk_out],
@@ -4676,8 +4670,8 @@ mod macos {
                 let cv_bytes = u64::from(layer_conv_floats) * 4;
                 let st_bytes = u64::from(layer_ssm_floats) * 4;
 
-                if n_tok <= 3 {
-                    // Stage 2C-4S: launch small gdn_ba before gdn_qkvz so it overlaps wave 1 (-0.141/-0.179 ms at B=2/3).
+                if n_tok <= 4 {
+                    // Stage 2C-4S / v0.1.13 Probe B: launch small gdn_ba before gdn_qkvz so it overlaps wave 1 (-0.416 ms est 30L at B=4, 14/16).
                     bt.encode_mm(
                         enc,
                         &bt.mm_q8_0_f32,
@@ -4787,61 +4781,121 @@ mod macos {
                     .expect("missing QSA layer offsets");
                 let qs = q.qsa_slot as u64;
 
-                bt.encode_mm(
-                    enc,
-                    &bt.mm_q5_k_f32,
-                    true,
-                    nt,
-                    2048,
-                    8192,
-                    (weights, q.attn_q_off),
-                    (&batch.mixed, 0),
-                    (&batch.q_full, 0),
-                );
-                bt.encode_mm(
-                    enc,
-                    &bt.mm_q5_k_f32,
-                    true,
-                    nt,
-                    2048,
-                    512,
-                    (weights, q.attn_k_off),
-                    (&batch.mixed, 0),
-                    (&batch.k, 0),
-                );
-                bt.encode_mm(
-                    enc,
-                    &bt.mm_q5_k_f32,
-                    true,
-                    nt,
-                    2048,
-                    512,
-                    (weights, q.attn_v_off),
-                    (&batch.mixed, 0),
-                    (&batch.v, 0),
-                );
-                bt.encode_mm(
-                    enc,
-                    &bt.mm_bf16_f32,
-                    false,
-                    nt,
-                    2048,
-                    512,
-                    (weights, q.idx_q_off),
-                    (&batch.mixed, 0),
-                    (&batch.idx_q_raw, 0),
-                );
-                bt.encode_mm(
-                    enc,
-                    &bt.mm_bf16_f32,
-                    false,
-                    nt,
-                    2048,
-                    128,
-                    (weights, q.idx_k_off),
-                    (&batch.mixed, 0),
-                    (&batch.idx_k_raw, 0),
-                );
+                // v0.1.13 Probe B: small_first hides wave tails at B<=3 and B>=9 (-0.515..-1.206 ms @ 10L, 16/16);
+                // q_first wins B=4..8 (16/16 @ B=4, 15/16 @ B=8).
+                if n_tok <= 3 || n_tok >= 9 {
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_bf16_f32,
+                        false,
+                        nt,
+                        2048,
+                        128,
+                        (weights, q.idx_k_off),
+                        (&batch.mixed, 0),
+                        (&batch.idx_k_raw, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_bf16_f32,
+                        false,
+                        nt,
+                        2048,
+                        512,
+                        (weights, q.idx_q_off),
+                        (&batch.mixed, 0),
+                        (&batch.idx_q_raw, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        nt,
+                        2048,
+                        512,
+                        (weights, q.attn_k_off),
+                        (&batch.mixed, 0),
+                        (&batch.k, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        nt,
+                        2048,
+                        512,
+                        (weights, q.attn_v_off),
+                        (&batch.mixed, 0),
+                        (&batch.v, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        nt,
+                        2048,
+                        8192,
+                        (weights, q.attn_q_off),
+                        (&batch.mixed, 0),
+                        (&batch.q_full, 0),
+                    );
+                } else {
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        nt,
+                        2048,
+                        8192,
+                        (weights, q.attn_q_off),
+                        (&batch.mixed, 0),
+                        (&batch.q_full, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        nt,
+                        2048,
+                        512,
+                        (weights, q.attn_k_off),
+                        (&batch.mixed, 0),
+                        (&batch.k, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        nt,
+                        2048,
+                        512,
+                        (weights, q.attn_v_off),
+                        (&batch.mixed, 0),
+                        (&batch.v, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_bf16_f32,
+                        false,
+                        nt,
+                        2048,
+                        512,
+                        (weights, q.idx_q_off),
+                        (&batch.mixed, 0),
+                        (&batch.idx_q_raw, 0),
+                    );
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_bf16_f32,
+                        false,
+                        nt,
+                        2048,
+                        128,
+                        (weights, q.idx_k_off),
+                        (&batch.mixed, 0),
+                        (&batch.idx_k_raw, 0),
+                    );
+                }
                 bm(
                     enc,
                     &[
@@ -5349,17 +5403,7 @@ mod macos {
 
             let is_iq_moe = matches!(desc.moe_gate_dtype, 16 | 19 | 29);
             if n_tok <= 8 && is_iq_moe {
-                if n_tok > 4 {
-                    bt.encode_ffn_shexp_down_batch(
-                        enc,
-                        false,
-                        &rs_args,
-                        (weights, desc.ffn_down_shexp_off),
-                        (&batch.shexp_mid, 0),
-                        (&batch.shexp_gate, 0),
-                        (&batch.blk_out, 0),
-                    );
-                }
+                // v0.1.13 Probe B r2: launch moe_gu before shexp_dn for all B<=8.
                 let (gu_var, gu_ng) = match n_tok {
                     1 => ("t256", 64u64),
                     2 => ("t256", 32u64),
@@ -5425,17 +5469,15 @@ mod macos {
                         gu_ng,
                     );
                 }
-                if n_tok <= 4 {
-                    bt.encode_ffn_shexp_down_batch(
-                        enc,
-                        false,
-                        &rs_args,
-                        (weights, desc.ffn_down_shexp_off),
-                        (&batch.shexp_mid, 0),
-                        (&batch.shexp_gate, 0),
-                        (&batch.blk_out, 0),
-                    );
-                }
+                bt.encode_ffn_shexp_down_batch(
+                    enc,
+                    false,
+                    &rs_args,
+                    (weights, desc.ffn_down_shexp_off),
+                    (&batch.shexp_mid, 0),
+                    (&batch.shexp_gate, 0),
+                    (&batch.blk_out, 0),
+                );
                 bm(
                     enc,
                     &[&batch.moe_mid, &batch.exp_ids, &batch.exp_w, &batch.blk_out],
@@ -5784,9 +5826,9 @@ mod macos {
 pub use macos::{
     encode_full_40l_forward_multislot, encode_full_40l_forward_multislot_ex,
     encode_full_40l_forward_multislot_paged, qsa_grouped_n_splits, BatchPipelines, EvbFrSpecArgs,
-    EvbGdnConvArgs, EvbGdnConvSsmArgs, EvbGdnEvdnArgs, EvbGdnEvdnSsmOutArgs, EvbGdnSsmArgs,
-    EvbHcDownArgs, EvbHcNormArgs, EvbHcUpArgs, EvbMmArgs, EvbMtpEhArgs, EvbRouteTop8Args,
-    EvbRouterShexpArgs, EvbTokEmbdArgs, MtpBatchScratch, Qwen4BatchScratch,
+    EvbGdnConvArgs, EvbGdnConvSsmArgs, EvbGdnEvdnArgs, EvbGdnSsmArgs, EvbHcDownArgs, EvbHcNormArgs,
+    EvbHcUpArgs, EvbMmArgs, EvbMtpEhArgs, EvbRouteTop8Args, EvbRouterShexpArgs, EvbTokEmbdArgs,
+    MtpBatchScratch, Qwen4BatchScratch,
 };
 
 #[cfg(all(test, target_os = "macos"))]
@@ -6724,6 +6766,16 @@ mod tests {
                             y.contents().cast::<u8>(),
                             0x7F,
                             32 * n_v_heads * head_dim * 4,
+                        );
+                        std::ptr::write_bytes(
+                            csnap.contents().cast::<u8>(),
+                            0x7F,
+                            csnap.length() as usize,
+                        );
+                        std::ptr::write_bytes(
+                            ssnap.contents().cast::<u8>(),
+                            0x7F,
+                            ssnap.length() as usize,
                         );
                     }
                     let cb = ctx.queue().new_command_buffer();
