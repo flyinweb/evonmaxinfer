@@ -438,6 +438,16 @@ impl Qwen4Tokenizer {
             .is_some_and(|&t| t == TOKEN_TYPE_CONTROL)
     }
 
+    /// Returns all control/special token IDs (`token_type == 3`) in ascending order.
+    #[must_use]
+    pub fn control_token_ids(&self) -> Vec<u32> {
+        self.token_types
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &t)| (t == TOKEN_TYPE_CONTROL).then_some(i as u32))
+            .collect()
+    }
+
     /// Returns `true` if `id` terminates generation (`eos`, `<|im_end|>`, or `<|endoftext|>`).
     #[must_use]
     pub fn is_eos(&self, id: u32) -> bool {

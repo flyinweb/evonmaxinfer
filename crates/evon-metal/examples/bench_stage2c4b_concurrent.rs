@@ -711,8 +711,18 @@ fn main() {
         "\n=== Memory Gates ===\nshard1={shard1_gib:.3} GiB | state={state_gib:.3} GiB | peak_phys={peak_phys_gib:.3} GiB | active_core={active_core_gib:.3} GiB (limit 12.0 GiB) | swap_delta={swap_delta_mb:.2} MB"
     );
 
+    let out_path = std::env::var("EVON_BENCH_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("experiments/data/wave10_stage2c4b_concurrent.json"));
+    let stage_name = std::env::var("EVON_BENCH_STAGE").unwrap_or_else(|_| {
+        out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wave10_stage2c4b_concurrent")
+            .to_string()
+    });
     let report = json!({
-        "stage": "wave10_stage2c4b_concurrent",
+        "stage": stage_name,
         "device_name": engine.ctx.device_name(),
         "measured_bw_ceiling_gbs": bw_ceil.as_ref().map(|(_, c)| *c),
         "nominal_bw_gbs": 400.0,
@@ -780,9 +790,6 @@ fn main() {
         }
     });
 
-    let out_path = std::env::var("EVON_BENCH_OUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("experiments/data/wave10_stage2c4b_concurrent.json"));
     std::fs::create_dir_all(out_path.parent().unwrap()).expect("mkdir experiments/data");
     std::fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap()).expect("write json");
     println!("Wrote {}", out_path.display());

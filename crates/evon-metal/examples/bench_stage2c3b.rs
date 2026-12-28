@@ -339,8 +339,8 @@ fn main() {
         "stage": stage_name,
         "kv_mode": "HadamardQ4_0",
         "max_ctx_allocated": 82_944,
-        "measured_m1max_bw_ceiling_gbs": 321.3,
-        "nominal_m1max_bw_gbs": 400.0,
+        "measured_bw_ceiling_gbs": 346.48,
+        "nominal_bw_gbs": 400.0,
         "load_seconds": load_s,
         "memory": {
             "shard1_gib": shard1_gib,

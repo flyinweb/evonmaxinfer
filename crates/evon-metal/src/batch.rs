@@ -10,6 +10,16 @@ pub const SNAP_MAX: usize = 5;
 /// Maximum number of logits slots evaluated in a single heterogeneous multi-slot forward pass.
 pub const MAX_LOGITS_SLOTS: usize = 8;
 
+/// Maximum number of dynamic tail token IDs (`>= n_base`) stored in the 16 KiB FR-Spec buffer.
+pub const FRSPEC_EXTRA_CAP: usize = 4096;
+
+/// Default contiguous low-ID BPE prefix used by lossless greedy FR-Spec MTP drafting.
+/// Qwen4 GGUF IDs `[0..98304)` hold 93.8% ASCII English/code/identifier tokens while `[98304..131072)`
+/// is 0% ASCII (pure CJK), cutting 60.4% of `output.weight` DRAM (211.2 MB/draft, 1.056 GB/5-draft cycle)
+/// with 0.0% acceptance loss across all 12 `pi-agent` tasks; `extra_ids` (16 KiB) covers all 33 control
+/// tokens plus dynamic prompt/output rare CJK/identifier/needle tokens.
+pub const FRSPEC_DEFAULT_BASE: u32 = 98_304;
+
 /// Contiguous slice of tokens inside a heterogeneous batch belonging to one sequence slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchSlotRun {
@@ -232,6 +242,15 @@ mod macos {
         pub _pad: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct EvbFrSpecArgs {
+        pub n_base: u32,
+        pub n_extra: u32,
+        pub k: u32,
+        pub n_parts: u32,
+    }
+
     /// Precompiled Stage 2C-3B multi-token batched Metal pipelines.
     pub struct BatchPipelines {
         pub token_embd_batch: ComputePipelineState,
@@ -284,12 +303,15 @@ mod macos {
         pub ffn_router_shexp_b1: ComputePipelineState,
         pub ffn_router_shexp_b2: ComputePipelineState,
         pub ffn_router_shexp_b3: ComputePipelineState,
+        pub ffn_router_shexp_b4: ComputePipelineState,
         pub ffn_router_shexp_b8: ComputePipelineState,
         pub ffn_router_shexp_mma8_2d_b32: ComputePipelineState,
         pub ffn_router_shexp_mma8_2d_nox_k64_b32: ComputePipelineState,
         pub ffn_shexp_down_q8_0_b1: ComputePipelineState,
         pub ffn_shexp_down_q8_0_b2: ComputePipelineState,
         pub ffn_shexp_down_q8_0_b3: ComputePipelineState,
+        pub ffn_shexp_down_q8_0_b4: ComputePipelineState,
+        pub ffn_shexp_down_q8_0_b6: ComputePipelineState,
         pub ffn_shexp_down_q8_0_b8: ComputePipelineState,
         pub ffn_shexp_down_q8_0_mma_b32: ComputePipelineState,
         pub ffn_shexp_down_q8_0_16x8_2d_k64_b32: ComputePipelineState,
@@ -300,6 +322,8 @@ mod macos {
         pub mtp_eh_proj_batch: ComputePipelineState,
         pub argmax_f32_part: ComputePipelineState,
         pub argmax_f32_reduce: ComputePipelineState,
+        pub mm_q5_k_frspec_l1_nr2_b1: ComputePipelineState,
+        pub argmax_frspec_part: ComputePipelineState,
     }
 
     impl BatchPipelines {
@@ -388,6 +412,7 @@ mod macos {
                 ffn_router_shexp_b1: p("kernel_evon_ffn_router_shexp_batch_b1")?,
                 ffn_router_shexp_b2: p("kernel_evon_ffn_router_shexp_batch_b2")?,
                 ffn_router_shexp_b3: p("kernel_evon_ffn_router_shexp_batch_b3")?,
+                ffn_router_shexp_b4: p("kernel_evon_ffn_router_shexp_batch_b4")?,
                 ffn_router_shexp_b8: p("kernel_evon_ffn_router_shexp_batch_b8")?,
                 ffn_router_shexp_mma8_2d_b32: p("kernel_evon_ffn_router_shexp_mma8_2d_b32")?,
                 ffn_router_shexp_mma8_2d_nox_k64_b32: p(
@@ -396,6 +421,8 @@ mod macos {
                 ffn_shexp_down_q8_0_b1: p("kernel_evon_ffn_shexp_down_q8_0_batch_b1")?,
                 ffn_shexp_down_q8_0_b2: p("kernel_evon_ffn_shexp_down_q8_0_batch_b2")?,
                 ffn_shexp_down_q8_0_b3: p("kernel_evon_ffn_shexp_down_q8_0_batch_b3")?,
+                ffn_shexp_down_q8_0_b4: p("kernel_evon_ffn_shexp_down_q8_0_batch_b4")?,
+                ffn_shexp_down_q8_0_b6: p("kernel_evon_ffn_shexp_down_q8_0_batch_b6")?,
                 ffn_shexp_down_q8_0_b8: p("kernel_evon_ffn_shexp_down_q8_0_batch_b8")?,
                 ffn_shexp_down_q8_0_mma_b32: p("kernel_evon_ffn_shexp_down_q8_0_mma_b32")?,
                 ffn_shexp_down_q8_0_16x8_2d_k64_b32: p(
@@ -408,6 +435,8 @@ mod macos {
                 mtp_eh_proj_batch: p("kernel_evon_mtp_eh_proj_batch")?,
                 argmax_f32_part: p("kernel_evon_argmax_f32_part")?,
                 argmax_f32_reduce: p("kernel_evon_argmax_f32_reduce")?,
+                mm_q5_k_frspec_l1_nr2_b1: p("kernel_evon_mm_q5_k_frspec_l1_nr2_b1")?,
+                argmax_frspec_part: p("kernel_evon_argmax_frspec_part")?,
             })
         }
 
@@ -453,6 +482,79 @@ mod macos {
                 MTLSize::new(1, u64::from(n_tok), 1),
                 MTLSize::new(64, 1, 1),
             );
+        }
+
+        /// Encodes lossless greedy FR-Spec `Q5_K` draft `lm_head` over contiguous `[0..n_base)`
+        /// plus dynamic `extra_ids[0..n_extra)` (33 control + prompt/output rare tokens), outputting
+        /// the exact true vocabulary token ID directly into `argmax_out`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_lm_head_frspec_greedy(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            n_base: u32,
+            n_extra: u32,
+            k: u32,
+            w: (&BufferRef, u64),
+            x: (&BufferRef, u64),
+            extra_ids: (&BufferRef, u64),
+            logits_tmp: (&BufferRef, u64),
+            argmax_part: (&BufferRef, u64),
+            argmax_out: (&BufferRef, u64),
+        ) {
+            let total = n_base + n_extra;
+            let n_parts = 64u32;
+            let fargs = EvbFrSpecArgs {
+                n_base,
+                n_extra,
+                k,
+                n_parts,
+            };
+            enc.set_compute_pipeline_state(&self.mm_q5_k_frspec_l1_nr2_b1);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbFrSpecArgs>() as u64,
+                (&fargs as *const EvbFrSpecArgs).cast(),
+            );
+            enc.set_buffer(1, Some(w.0), w.1);
+            enc.set_buffer(2, Some(x.0), x.1);
+            enc.set_buffer(3, Some(extra_ids.0), extra_ids.1);
+            enc.set_buffer(4, Some(logits_tmp.0), logits_tmp.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(total.div_ceil(8)), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+            enc.memory_barrier_with_resources(&[logits_tmp.0]);
+
+            enc.set_compute_pipeline_state(&self.argmax_frspec_part);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbFrSpecArgs>() as u64,
+                (&fargs as *const EvbFrSpecArgs).cast(),
+            );
+            enc.set_buffer(1, Some(logits_tmp.0), logits_tmp.1);
+            enc.set_buffer(2, Some(extra_ids.0), extra_ids.1);
+            enc.set_buffer(3, Some(argmax_part.0), argmax_part.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(u64::from(n_parts), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+            enc.memory_barrier_with_resources(&[argmax_part.0]);
+
+            let rargs = EvbArgmaxPartArgs {
+                n_tok: 1,
+                n_vocab: 0,
+                n_parts,
+                _pad: 0,
+            };
+            enc.set_compute_pipeline_state(&self.argmax_f32_reduce);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbArgmaxPartArgs>() as u64,
+                (&rargs as *const EvbArgmaxPartArgs).cast(),
+            );
+            enc.set_buffer(1, Some(argmax_part.0), argmax_part.1);
+            enc.set_buffer(2, Some(argmax_out.0), argmax_out.1);
+            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(64, 1, 1));
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1057,6 +1159,7 @@ mod macos {
                     1 => (&self.ffn_router_shexp_b1, 1u64),
                     2 => (&self.ffn_router_shexp_b2, 1u64),
                     3 => (&self.ffn_router_shexp_b3, 1u64),
+                    4 => (&self.ffn_router_shexp_b4, 1u64),
                     _ => (&self.ffn_router_shexp_b8, u64::from(args.n_tok.div_ceil(8))),
                 }
             };
@@ -1133,6 +1236,8 @@ mod macos {
                     1 => (&self.ffn_shexp_down_q8_0_b1, 1u64),
                     2 => (&self.ffn_shexp_down_q8_0_b2, 1u64),
                     3 => (&self.ffn_shexp_down_q8_0_b3, 1u64),
+                    4 => (&self.ffn_shexp_down_q8_0_b4, 1u64),
+                    6 => (&self.ffn_shexp_down_q8_0_b6, 1u64),
                     _ => (
                         &self.ffn_shexp_down_q8_0_b8,
                         u64::from(args.n_tok.div_ceil(8)),
@@ -1540,6 +1645,8 @@ mod macos {
         pub h_out_batch: Buffer,
         pub argmax_part: Buffer,
         pub argmax_out: Buffer,
+        /// 16 KiB dynamic FR-Spec tail token IDs (`33` control + rare prompt/output IDs `>= n_base`).
+        pub extra_ids: Buffer,
         pub idx_k_ring_snap: Buffer,
         pub n_pools_max: usize,
     }
@@ -1585,6 +1692,7 @@ mod macos {
                 h_out_batch: zero_shared(device, b * 8192 * 4),
                 argmax_part: zero_shared(device, (MAX_LOGITS_SLOTS as u64) * 64 * 8),
                 argmax_out: zero_shared(device, (MAX_LOGITS_SLOTS as u64) * 4),
+                extra_ids: zero_shared(device, (super::FRSPEC_EXTRA_CAP as u64) * 4),
                 idx_k_ring_snap: zero_shared(device, (SNAP_MAX * 4 * 128 * 4) as u64),
                 n_pools_max,
             }
@@ -1627,6 +1735,7 @@ mod macos {
                 + self.h_in_batch.length()
                 + self.h_out_batch.length()
                 + self.argmax_part.length()
+                + self.extra_ids.length()
                 + self.idx_k_ring_snap.length()
         }
 
@@ -3394,6 +3503,63 @@ mod macos {
             );
         }
 
+        /// Encodes batched `blk.40` MTP draft steps using lossless greedy FR-Spec shortlist
+        /// (`[0..n_base)` contiguous + `mb.extra_ids[0..n_extra)`) when `frspec` is `Some`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_mtp_batch_frspec(
+            &mut self,
+            ctx: &EvonMetalContext,
+            enc: &ComputeCommandEncoderRef,
+            mb: &MtpBatchScratch,
+            weights: &BufferRef,
+            mtp: &MtpLayerOffsets,
+            head: &ModelHeadOffsets,
+            token_ids: (&BufferRef, u64),
+            h_in: (&BufferRef, u64),
+            argmax_out: (&BufferRef, u64),
+            n_tok: usize,
+            mtp_pos: u32,
+            rope_sections: [i32; 4],
+            rope_freq_base: f32,
+            top_k_budget: u32,
+            kpool: u32,
+            n_expert: u32,
+            top_k_exp: u32,
+            n_ff_exp: u32,
+            rms_eps: f32,
+            n_snaps: usize,
+            compute_last_logits: bool,
+            n_vocab: usize,
+            frspec: Option<(u32, u32)>,
+        ) {
+            self.encode_mtp_batch_inner(
+                ctx,
+                enc,
+                mb,
+                weights,
+                mtp,
+                head,
+                token_ids,
+                h_in,
+                argmax_out,
+                n_tok,
+                mtp_pos,
+                rope_sections,
+                rope_freq_base,
+                top_k_budget,
+                kpool,
+                n_expert,
+                top_k_exp,
+                n_ff_exp,
+                rms_eps,
+                n_snaps,
+                compute_last_logits,
+                n_vocab,
+                false,
+                frspec,
+            );
+        }
+
         /// Extended batched `blk.40` MTP forward pass supporting `MTLDispatchType::Serial`
         /// (`skip_barriers = true`).
         #[allow(clippy::too_many_arguments)]
@@ -3422,6 +3588,62 @@ mod macos {
             compute_last_logits: bool,
             n_vocab: usize,
             skip_barriers: bool,
+        ) {
+            self.encode_mtp_batch_inner(
+                ctx,
+                enc,
+                mb,
+                weights,
+                mtp,
+                head,
+                token_ids,
+                h_in,
+                argmax_out,
+                n_tok,
+                mtp_pos,
+                rope_sections,
+                rope_freq_base,
+                top_k_budget,
+                kpool,
+                n_expert,
+                top_k_exp,
+                n_ff_exp,
+                rms_eps,
+                n_snaps,
+                compute_last_logits,
+                n_vocab,
+                skip_barriers,
+                None,
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn encode_mtp_batch_inner(
+            &mut self,
+            ctx: &EvonMetalContext,
+            enc: &ComputeCommandEncoderRef,
+            mb: &MtpBatchScratch,
+            weights: &BufferRef,
+            mtp: &MtpLayerOffsets,
+            head: &ModelHeadOffsets,
+            token_ids: (&BufferRef, u64),
+            h_in: (&BufferRef, u64),
+            argmax_out: (&BufferRef, u64),
+            n_tok: usize,
+            mtp_pos: u32,
+            rope_sections: [i32; 4],
+            rope_freq_base: f32,
+            top_k_budget: u32,
+            kpool: u32,
+            n_expert: u32,
+            top_k_exp: u32,
+            n_ff_exp: u32,
+            rms_eps: f32,
+            n_snaps: usize,
+            compute_last_logits: bool,
+            n_vocab: usize,
+            skip_barriers: bool,
+            frspec: Option<(u32, u32)>,
         ) {
             assert!((1..=BATCH_MAX).contains(&n_tok));
             assert!(n_snaps <= SNAP_MAX && n_snaps <= n_tok);
@@ -4041,26 +4263,41 @@ mod macos {
                     (&mb.mixed, 0),
                 );
                 b1(enc, &mb.mixed);
-                bt.encode_mm(
-                    enc,
-                    &bt.mm_q5_k_f32,
-                    true,
-                    1,
-                    2048,
-                    n_vocab as u32,
-                    (weights, head.output_weight_off),
-                    (&mb.mixed, 0),
-                    (&self.logits, 0),
-                );
-                b1(enc, &self.logits);
-                bt.encode_argmax_fast_batch(
-                    enc,
-                    1,
-                    n_vocab as u32,
-                    (&self.logits, 0),
-                    (&mb.argmax_part, 0),
-                    argmax_out,
-                );
+                if let Some((n_base, n_extra)) = frspec {
+                    bt.encode_lm_head_frspec_greedy(
+                        enc,
+                        n_base,
+                        n_extra,
+                        2048,
+                        (weights, head.output_weight_off),
+                        (&mb.mixed, 0),
+                        (&mb.extra_ids, 0),
+                        (&self.logits, 0),
+                        (&mb.argmax_part, 0),
+                        argmax_out,
+                    );
+                } else {
+                    bt.encode_mm(
+                        enc,
+                        &bt.mm_q5_k_f32,
+                        true,
+                        1,
+                        2048,
+                        n_vocab as u32,
+                        (weights, head.output_weight_off),
+                        (&mb.mixed, 0),
+                        (&self.logits, 0),
+                    );
+                    b1(enc, &self.logits);
+                    bt.encode_argmax_fast_batch(
+                        enc,
+                        1,
+                        n_vocab as u32,
+                        (&self.logits, 0),
+                        (&mb.argmax_part, 0),
+                        argmax_out,
+                    );
+                }
             }
         }
 
@@ -5500,10 +5737,10 @@ mod macos {
 #[cfg(target_os = "macos")]
 pub use macos::{
     encode_full_40l_forward_multislot, encode_full_40l_forward_multislot_ex,
-    encode_full_40l_forward_multislot_paged, qsa_grouped_n_splits, BatchPipelines, EvbGdnConvArgs,
-    EvbGdnConvSsmArgs, EvbGdnEvdnArgs, EvbGdnEvdnSsmOutArgs, EvbGdnSsmArgs, EvbHcDownArgs,
-    EvbHcNormArgs, EvbHcUpArgs, EvbMmArgs, EvbMtpEhArgs, EvbRouteTop8Args, EvbRouterShexpArgs,
-    EvbTokEmbdArgs, MtpBatchScratch, Qwen4BatchScratch,
+    encode_full_40l_forward_multislot_paged, qsa_grouped_n_splits, BatchPipelines, EvbFrSpecArgs,
+    EvbGdnConvArgs, EvbGdnConvSsmArgs, EvbGdnEvdnArgs, EvbGdnEvdnSsmOutArgs, EvbGdnSsmArgs,
+    EvbHcDownArgs, EvbHcNormArgs, EvbHcUpArgs, EvbMmArgs, EvbMtpEhArgs, EvbRouteTop8Args,
+    EvbRouterShexpArgs, EvbTokEmbdArgs, MtpBatchScratch, Qwen4BatchScratch,
 };
 
 #[cfg(all(test, target_os = "macos"))]
@@ -5601,6 +5838,313 @@ mod tests {
                         .count();
                     assert_eq!(diffs, 0, "32x8_k64_b8 vs mma32_b8 diff_bits n={n} nt={nt}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn stage_v012_frspec_and_b4_8_bit_exact() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        let opts = MTLResourceOptions::StorageModeShared;
+
+        // 1. FR-Spec exact argmax + extra_ids + smallest-true_id tie-break
+        let k = 2048u32;
+        let nb_q5 = (k / 256) as usize;
+        let n_vocab = 2048u32;
+        let n_base = 1024u32;
+        let extra: [u32; 4] = [1900, 1200, 1500, 1900];
+        let w_q5 = fill_pseudo_bytes((n_vocab as usize) * nb_q5 * 176, 0x2026_0121, 176, 0x2000);
+        let w_q5_buf = dev.new_buffer_with_data(w_q5.as_ptr().cast(), w_q5.len() as u64, opts);
+        let x_vec: Vec<f32> = (0..(8 * 8192))
+            .map(|i| ((i as f32) * 0.0113).sin() * 0.4)
+            .collect();
+        let x_buf = dev.new_buffer_with_data(x_vec.as_ptr().cast(), (x_vec.len() * 4) as u64, opts);
+        let extra_buf =
+            dev.new_buffer_with_data(extra.as_ptr().cast(), (extra.len() * 4) as u64, opts);
+        let logits_ref = dev.new_buffer((n_vocab as u64) * 4, opts);
+        let logits_tmp = dev.new_buffer((n_vocab as u64) * 4, opts);
+        let part_buf = dev.new_buffer(64 * 8, opts);
+        let out_buf = dev.new_buffer(16, opts);
+
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        bt.encode_mm(
+            enc,
+            &bt.mm_q5_k_f32,
+            true,
+            1,
+            k,
+            n_vocab,
+            (&w_q5_buf, 0),
+            (&x_buf, 0),
+            (&logits_ref, 0),
+        );
+        bt.encode_lm_head_frspec_greedy(
+            enc,
+            n_base,
+            extra.len() as u32,
+            k,
+            (&w_q5_buf, 0),
+            (&x_buf, 0),
+            (&extra_buf, 0),
+            (&logits_tmp, 0),
+            (&part_buf, 0),
+            (&out_buf, 0),
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        unsafe {
+            let lr =
+                std::slice::from_raw_parts(logits_ref.contents().cast::<f32>(), n_vocab as usize);
+            let mut bv = f32::NEG_INFINITY;
+            let mut bi = u32::MAX;
+            for i in 0..n_base {
+                let v = lr[i as usize];
+                if v > bv || (v == bv && i < bi) {
+                    bv = v;
+                    bi = i;
+                }
+            }
+            for &id in &extra {
+                let v = lr[id as usize];
+                if v > bv || (v == bv && id < bi) {
+                    bv = v;
+                    bi = id;
+                }
+            }
+            let got = *out_buf.contents().cast::<u32>();
+            assert_eq!(got, bi, "frspec argmax mismatch got={got} exp={bi}");
+        }
+
+        // 2. hc_down Q8_0 nr2 (b4..b8) restored for cold-SLC safety: bit-exact & finite
+        let w_q8 = fill_pseudo_bytes(260 * (8192 / 32) * 34, 0x2026_0122, 34, 0x2000);
+        let w_q8_buf = dev.new_buffer_with_data(w_q8.as_ptr().cast(), w_q8.len() as u64, opts);
+        let lo_a = dev.new_buffer(8 * 256 * 4, opts);
+        let inj_a = dev.new_buffer(8 * 4 * 4, opts);
+        let lo_b = dev.new_buffer(8 * 256 * 4, opts);
+        let inj_b = dev.new_buffer(8 * 4 * 4, opts);
+        for nt in [4u32, 6, 8] {
+            let args = EvbHcDownArgs {
+                n_tok: nt,
+                hc_dim: 8192,
+                n_lo: 256,
+                hc_mult: 4,
+                has_inject: 1,
+                inv_hc: 0.25,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let cb2 = ctx.queue().new_command_buffer();
+            let e2 = cb2.new_compute_command_encoder();
+            bt.encode_hc_down_batch(
+                e2,
+                false,
+                &args,
+                (&w_q8_buf, 0),
+                (&x_buf, 0),
+                (&lo_a, 0),
+                (&inj_a, 0),
+            );
+            e2.set_compute_pipeline_state(&bt.hc_down_q8_0_nr2[(nt - 2) as usize]);
+            e2.set_bytes(
+                0,
+                mem::size_of::<EvbHcDownArgs>() as u64,
+                (&args as *const EvbHcDownArgs).cast(),
+            );
+            e2.set_buffer(1, Some(&w_q8_buf), 0);
+            e2.set_buffer(2, Some(&x_buf), 0);
+            e2.set_buffer(3, Some(&lo_b), 0);
+            e2.set_buffer(4, Some(&inj_b), 0);
+            e2.dispatch_thread_groups(MTLSize::new(130, 1, 1), MTLSize::new(256, 1, 1));
+            e2.end_encoding();
+            cb2.commit();
+            cb2.wait_until_completed();
+            unsafe {
+                let sa =
+                    std::slice::from_raw_parts(lo_a.contents().cast::<f32>(), (nt * 256) as usize);
+                let sb =
+                    std::slice::from_raw_parts(lo_b.contents().cast::<f32>(), (nt * 256) as usize);
+                assert!(sa
+                    .iter()
+                    .zip(sb.iter())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+
+        // 3. Q4_K tg_x-staged 16x8_k64_b8 bit-exact vs mma32_b8
+        let w_q4 = fill_pseudo_bytes(2048 * (4096 / 256) * 144, 0x2026_0123, 144, 0x2000);
+        let w_q4_buf = dev.new_buffer_with_data(w_q4.as_ptr().cast(), w_q4.len() as u64, opts);
+        let y_a = dev.new_buffer(8 * 2048 * 4, opts);
+        let y_b = dev.new_buffer(8 * 2048 * 4, opts);
+        let q4_args = EvbMmArgs {
+            n_tok: 8,
+            k: 4096,
+            n: 2048,
+            _pad: 0,
+        };
+        let cb3 = ctx.queue().new_command_buffer();
+        let e3 = cb3.new_compute_command_encoder();
+        e3.set_compute_pipeline_state(&bt.mm_q4_k_mma32_b8);
+        e3.set_bytes(
+            0,
+            mem::size_of::<EvbMmArgs>() as u64,
+            (&q4_args as *const EvbMmArgs).cast(),
+        );
+        e3.set_buffer(1, Some(&w_q4_buf), 0);
+        e3.set_buffer(2, Some(&x_buf), 0);
+        e3.set_buffer(3, Some(&y_a), 0);
+        e3.dispatch_thread_groups(MTLSize::new(2048 / 32, 1, 1), MTLSize::new(128, 1, 1));
+        e3.set_compute_pipeline_state(&bt.mm_q4_k_16x8_k64_b8);
+        e3.set_bytes(
+            0,
+            mem::size_of::<EvbMmArgs>() as u64,
+            (&q4_args as *const EvbMmArgs).cast(),
+        );
+        e3.set_buffer(1, Some(&w_q4_buf), 0);
+        e3.set_buffer(2, Some(&x_buf), 0);
+        e3.set_buffer(3, Some(&y_b), 0);
+        e3.dispatch_thread_groups(MTLSize::new(2048 / 16, 1, 1), MTLSize::new(64, 1, 1));
+        e3.end_encoding();
+        cb3.commit();
+        cb3.wait_until_completed();
+        unsafe {
+            let sa = std::slice::from_raw_parts(y_a.contents().cast::<f32>(), 8 * 2048);
+            let sb = std::slice::from_raw_parts(y_b.contents().cast::<f32>(), 8 * 2048);
+            let diffs = sa
+                .iter()
+                .zip(sb.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(diffs, 0, "tg_x 16x8_k64_b8 vs mma32_b8 diff_bits={diffs}");
+        }
+
+        // 4. router_shexp b4 & shexp_down b4/b6 bit-exact vs batch_b8
+        let r_args = EvbRouterShexpArgs {
+            n_tok: 4,
+            n_embd: 2048,
+            n_expert: 256,
+            n_ff_shexp: 512,
+        };
+        let wr_bytes = fill_pseudo_bytes(256 * 2048 * 4, 0x2026_0125, 16, 0x3f80);
+        let wr_buf =
+            dev.new_buffer_with_data(wr_bytes.as_ptr().cast(), wr_bytes.len() as u64, opts);
+        let wg_s_bytes = fill_pseudo_bytes(512 * (2048 / 32) * 34, 0x2026_0126, 34, 0x2000);
+        let wg_s_buf =
+            dev.new_buffer_with_data(wg_s_bytes.as_ptr().cast(), wg_s_bytes.len() as u64, opts);
+        let wu_s_bytes = fill_pseudo_bytes(512 * (2048 / 32) * 34, 0x2026_0127, 34, 0x2000);
+        let wu_s_buf =
+            dev.new_buffer_with_data(wu_s_bytes.as_ptr().cast(), wu_s_bytes.len() as u64, opts);
+        let wsg_buf = dev.new_buffer_with_data(wr_bytes.as_ptr().cast(), 2048 * 4, opts);
+        let rl_a = dev.new_buffer(4 * 256 * 4, opts);
+        let sg_a = dev.new_buffer(4 * 4, opts);
+        let sm_a = dev.new_buffer(4 * 512 * 4, opts);
+        let rl_b = dev.new_buffer(4 * 256 * 4, opts);
+        let sg_b = dev.new_buffer(4 * 4, opts);
+        let sm_b = dev.new_buffer(4 * 512 * 4, opts);
+        let cb_r = ctx.queue().new_command_buffer();
+        let e_r = cb_r.new_compute_command_encoder();
+        let r_sgs = r_args.n_expert + r_args.n_ff_shexp;
+        e_r.set_compute_pipeline_state(&bt.ffn_router_shexp_b8);
+        e_r.set_bytes(
+            0,
+            mem::size_of::<EvbRouterShexpArgs>() as u64,
+            (&r_args as *const EvbRouterShexpArgs).cast(),
+        );
+        e_r.set_buffer(1, Some(&wr_buf), 0);
+        e_r.set_buffer(2, Some(&wsg_buf), 0);
+        e_r.set_buffer(3, Some(&wg_s_buf), 0);
+        e_r.set_buffer(4, Some(&wu_s_buf), 0);
+        e_r.set_buffer(5, Some(&x_buf), 0);
+        e_r.set_buffer(6, Some(&rl_a), 0);
+        e_r.set_buffer(7, Some(&sg_a), 0);
+        e_r.set_buffer(8, Some(&sm_a), 0);
+        e_r.dispatch_thread_groups(
+            MTLSize::new(u64::from(r_sgs.div_ceil(4)), 1, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        bt.encode_ffn_router_shexp_batch(
+            e_r,
+            false,
+            &r_args,
+            (&wr_buf, 0),
+            (&wsg_buf, 0),
+            (&wg_s_buf, 0),
+            (&wu_s_buf, 0),
+            (&x_buf, 0),
+            (&rl_b, 0),
+            (&sg_b, 0),
+            (&sm_b, 0),
+        );
+        e_r.end_encoding();
+        cb_r.commit();
+        cb_r.wait_until_completed();
+        unsafe {
+            for (name, ba, bb, len) in [
+                ("router_logits", &rl_a, &rl_b, 4 * 256),
+                ("shexp_gate", &sg_a, &sg_b, 4),
+                ("shexp_mid", &sm_a, &sm_b, 4 * 512),
+            ] {
+                let sa = std::slice::from_raw_parts(ba.contents().cast::<f32>(), len);
+                let sb = std::slice::from_raw_parts(bb.contents().cast::<f32>(), len);
+                let diffs = sa
+                    .iter()
+                    .zip(sb.iter())
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(diffs, 0, "router_shexp b4 vs b8 {name} diff_bits={diffs}");
+            }
+        }
+
+        let w_sd = fill_pseudo_bytes(2048 * (512 / 32) * 34, 0x2026_0124, 34, 0x2000);
+        let w_sd_buf = dev.new_buffer_with_data(w_sd.as_ptr().cast(), w_sd.len() as u64, opts);
+        let sg_data = [0.7f32; 8];
+        let sg_buf = dev.new_buffer_with_data(sg_data.as_ptr().cast(), 32, opts);
+        for nt in [4u32, 6] {
+            let sargs = EvbRouterShexpArgs {
+                n_tok: nt,
+                n_embd: 2048,
+                n_expert: 256,
+                n_ff_shexp: 512,
+            };
+            let cb4 = ctx.queue().new_command_buffer();
+            let e4 = cb4.new_compute_command_encoder();
+            e4.set_compute_pipeline_state(&bt.ffn_shexp_down_q8_0_b8);
+            e4.set_bytes(
+                0,
+                mem::size_of::<EvbRouterShexpArgs>() as u64,
+                (&sargs as *const EvbRouterShexpArgs).cast(),
+            );
+            e4.set_buffer(1, Some(&w_sd_buf), 0);
+            e4.set_buffer(2, Some(&x_buf), 0);
+            e4.set_buffer(3, Some(&sg_buf), 0);
+            e4.set_buffer(4, Some(&y_a), 0);
+            e4.dispatch_thread_groups(MTLSize::new(512, 1, 1), MTLSize::new(128, 1, 1));
+            bt.encode_ffn_shexp_down_batch(
+                e4,
+                false,
+                &sargs,
+                (&w_sd_buf, 0),
+                (&x_buf, 0),
+                (&sg_buf, 0),
+                (&y_b, 0),
+            );
+            e4.end_encoding();
+            cb4.commit();
+            cb4.wait_until_completed();
+            unsafe {
+                let sa =
+                    std::slice::from_raw_parts(y_a.contents().cast::<f32>(), (nt * 2048) as usize);
+                let sb =
+                    std::slice::from_raw_parts(y_b.contents().cast::<f32>(), (nt * 2048) as usize);
+                let diffs = sa
+                    .iter()
+                    .zip(sb.iter())
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(diffs, 0, "shexp_down nt={nt} vs b8 diff_bits={diffs}");
             }
         }
     }

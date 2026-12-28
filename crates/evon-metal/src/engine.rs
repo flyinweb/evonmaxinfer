@@ -306,6 +306,12 @@ mod macos {
         live_h_prev_valid: bool,
         /// Maximum context length allocated per slot.
         max_ctx: usize,
+        /// Contiguous low-ID BPE prefix for lossless greedy FR-Spec MTP draft head (`0` disables).
+        frspec_base: u32,
+        /// Bitset tracking unique token IDs already inserted into `mtp_batch.extra_ids`.
+        frspec_seen: Box<[u64; 3880]>,
+        /// Active entry count inside `mtp_batch.extra_ids` (`<= FRSPEC_EXTRA_CAP`).
+        frspec_extra_len: usize,
     }
 
     impl Qwen4NativeEngine {
@@ -608,7 +614,54 @@ mod macos {
                 mtp_sync_h: Vec::new(),
                 live_h_prev_valid: false,
                 max_ctx: slot_ctx,
+                frspec_base: std::env::var("EVON_FRSPEC_BASE")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(crate::batch::FRSPEC_DEFAULT_BASE),
+                frspec_seen: Box::new([0u64; 3880]),
+                frspec_extra_len: 0,
             })
+        }
+
+        fn reset_frspec_shortlist(&mut self, prompt_tokens: &[u32]) {
+            if self.frspec_base == 0 || self.frspec_base as usize >= self.meta.n_vocab {
+                self.frspec_extra_len = 0;
+                return;
+            }
+            self.frspec_seen.fill(0);
+            self.frspec_extra_len = 0;
+            let ctrls = self.tokenizer.control_token_ids();
+            for t in ctrls {
+                self.record_frspec_token(t);
+            }
+            for &t in prompt_tokens {
+                self.record_frspec_token(t);
+            }
+        }
+
+        #[inline]
+        fn record_frspec_token(&mut self, tok: u32) {
+            if self.frspec_base == 0
+                || tok < self.frspec_base
+                || tok as usize >= self.meta.n_vocab
+                || self.frspec_extra_len >= crate::batch::FRSPEC_EXTRA_CAP
+            {
+                return;
+            }
+            let wi = (tok >> 6) as usize;
+            let bit = 1u64 << (tok & 63);
+            if wi < self.frspec_seen.len() && (self.frspec_seen[wi] & bit) == 0 {
+                self.frspec_seen[wi] |= bit;
+                unsafe {
+                    *self
+                        .mtp_batch
+                        .extra_ids
+                        .contents()
+                        .cast::<u32>()
+                        .add(self.frspec_extra_len) = tok;
+                }
+                self.frspec_extra_len += 1;
+            }
         }
 
         /// Returns the maximum allocated context length per slot.
@@ -1536,7 +1589,15 @@ mod macos {
                 && start_pos + n_sync + draft_k - 1 < self.max_ctx;
             let cb = self.ctx.queue().new_command_buffer();
             let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-            self.mtp_state.encode_mtp_batch(
+            let frspec_arg = if opts.temperature <= 0.0
+                && self.frspec_base > 0
+                && (self.frspec_base as usize) < self.meta.n_vocab
+            {
+                Some((self.frspec_base, self.frspec_extra_len as u32))
+            } else {
+                None
+            };
+            self.mtp_state.encode_mtp_batch_frspec(
                 &self.ctx,
                 enc,
                 &self.mtp_batch,
@@ -1559,6 +1620,7 @@ mod macos {
                 0,
                 true,
                 self.meta.n_vocab,
+                frspec_arg,
             );
             enc.end_encoding();
             // Save ring state right after `d_0` finishes (exact post-`d_0` ring for rollback)
@@ -1583,7 +1645,7 @@ mod macos {
                     };
                     let enc_s =
                         cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                    self.mtp_state.encode_mtp_batch(
+                    self.mtp_state.encode_mtp_batch_frspec(
                         &self.ctx,
                         enc_s,
                         &self.mtp_batch,
@@ -1606,6 +1668,7 @@ mod macos {
                         0,
                         true,
                         self.meta.n_vocab,
+                        frspec_arg,
                     );
                     enc_s.end_encoding();
                 }
@@ -1656,7 +1719,7 @@ mod macos {
                     let cb2 = self.ctx.queue().new_command_buffer();
                     let enc2 =
                         cb2.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                    self.mtp_state.encode_mtp_batch(
+                    self.mtp_state.encode_mtp_batch_frspec(
                         &self.ctx,
                         enc2,
                         &self.mtp_batch,
@@ -1679,6 +1742,7 @@ mod macos {
                         0,
                         true,
                         self.meta.n_vocab,
+                        frspec_arg,
                     );
                     enc2.end_encoding();
                     if step + 1 == draft_k {
@@ -1847,6 +1911,9 @@ mod macos {
                 )));
             }
             let draft_k = opts.mtp_draft_k.min(crate::SNAP_MAX);
+            if opts.temperature <= 0.0 && draft_k > 0 {
+                self.reset_frspec_shortlist(prompt_tokens);
+            }
             let pf = self.prefill_tokens_ex(prompt_tokens, draft_k > 0)?;
             let mut rng = opts.seed.unwrap_or_else(|| {
                 SystemTime::now()
@@ -1942,6 +2009,7 @@ mod macos {
                 });
             }
             generated.push(first_tok);
+            self.record_frspec_token(first_tok);
             self.emit_token(first_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
             if let Some(rs) = reasoning_sampler.as_mut() {
                 let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
@@ -2060,6 +2128,7 @@ mod macos {
                             break;
                         }
                         generated.push(next_tok);
+                        self.record_frspec_token(next_tok);
                         self.emit_token(next_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
                         if let Some(rs) = reasoning_sampler.as_mut() {
                             let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
@@ -2280,6 +2349,7 @@ mod macos {
                     }
                     if generated.len() < opts.max_tokens {
                         generated.push(next_tok);
+                        self.record_frspec_token(next_tok);
                         self.emit_token(next_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
                         if let Some(rs) = reasoning_sampler.as_mut() {
                             let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
