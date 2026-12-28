@@ -4252,9 +4252,11 @@ inline void evq_idx_score_tiled_body(
 
 
 
-// Stage 2C-5R: Strictly 0.000e0 single-K-load exact-FP32 QSA indexer pool scoring
+// Stage 2C-5R (v0.1.12): Strictly 0.000e0 single-K-load exact-FP32 QSA indexer pool scoring
 // Loads 16 pooled keys x 128 dims ONCE across all 4 heads (4x less DRAM traffic vs mma/mma32!)
-// in 10.25 KiB SRAM (3 TGs/core on M2 Max). Supports arbitrary n_tok (tail SG stages in idle my_s).
+// in exact 8.00 KiB SRAM (4 TGs/core on M2 Max) with 0 simdgroup_barriers via read-only
+// simdgroup_matrix::thread_elements() accumulation (verified on M2 Max Metal 3.2:
+// e0=(sg_r,sg_c), e1=(sg_r,sg_c+1)). Supports arbitrary n_tok (barrier-free odd-tail SG).
 // Grid: (ceil(max_n_pool / 16), 1, 1) x (128, 1, 1)
 template <bool PAGED>
 kernel void kernel_evon_qsa_idx_score_k128_5r_t(
@@ -4272,15 +4274,13 @@ kernel void kernel_evon_qsa_idx_score_k128_5r_t(
     const uint p_base = tg_x * 16u;
     if (p_base >= max_n_pool || max_n_pool <= args.n_top_pool) return;
 
-    threadgroup float tg_k[16u * 132u];   // 8,448 B
-    threadgroup float tg_s[4u * 8u * 16u]; // 2,048 B -> 10,496 B (10.25 KiB, 3 TGs/core)
-    threadgroup float *my_s = tg_s + sg * 128u;
+    threadgroup float tg_k[16u * 128u]; // 8,192 B (8.00 KiB exact, 4 TGs/core!)
 
     for (uint c = tid; c < 256u; c += 128u) {
         const uint kp = c >> 4u;
         const uint kk = (c & 15u) << 3u;
         const uint p_idx = p_base + kp;
-        threadgroup float4 *dk4 = (threadgroup float4 *)(tg_k + kp * 132u + kk);
+        threadgroup float4 *dk4 = (threadgroup float4 *)(tg_k + kp * 128u + kk);
         if (p_idx < max_n_pool) {
             const uint phys_p = PAGED ? evq_paged_pool(page_table, p_idx, args.kpool) : p_idx;
             device const half4 *kh4 = (device const half4 *)(idx_k_pooled + ulong(phys_p) * 128ul + kk);
@@ -4302,7 +4302,7 @@ kernel void kernel_evon_qsa_idx_score_k128_5r_t(
         const uint p_loc = lane & 15u;
         const uint p = p_base + p_loc;
         if (p < max_n_pool) {
-            threadgroup const float4 *kp4 = (threadgroup const float4 *)(tg_k + p_loc * 132u);
+            threadgroup const float4 *kp4 = (threadgroup const float4 *)(tg_k + p_loc * 128u);
             for (uint r = half_sg; r < valid_rows; r += 2u) {
                 float sum_h = 0.0f;
                 for (uint h = 0u; h < 4u; ++h) {
@@ -4324,7 +4324,7 @@ kernel void kernel_evon_qsa_idx_score_k128_5r_t(
         }
         return;
     }
-    float tot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
     for (uint h = 0u; h < 4u; ++h) {
         simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         simdgroup_matrix<float, 8, 8> acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -4333,30 +4333,28 @@ kernel void kernel_evon_qsa_idx_score_k128_5r_t(
         for (uint kk = 0u; kk < 128u; kk += 8u) {
             simdgroup_matrix<float, 8, 8> mq, mk0, mk1;
             simdgroup_load(mq, qb + kk, 512u);
-            simdgroup_load(mk0, tg_k + kk, 132u, ulong2(0), true);
-            simdgroup_load(mk1, tg_k + 8u * 132u + kk, 132u, ulong2(0), true);
+            simdgroup_load(mk0, tg_k + kk, 128u, ulong2(0), true);
+            simdgroup_load(mk1, tg_k + 8u * 128u + kk, 128u, ulong2(0), true);
             simdgroup_multiply_accumulate(acc0, mq, mk0, acc0);
             simdgroup_multiply_accumulate(acc1, mq, mk1, acc1);
         }
-        simdgroup_store(acc0, my_s + 0u, 16u);
-        simdgroup_store(acc1, my_s + 8u, 16u);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
-        for (uint u = 0u; u < 4u; ++u) tot[u] += max(my_s[u * 32u + lane], 0.0f);
-        if (h < 3u) simdgroup_barrier(mem_flags::mem_threadgroup);
+        t0 += max(acc0.thread_elements()[0], 0.0f);
+        t1 += max(acc0.thread_elements()[1], 0.0f);
+        t2 += max(acc1.thread_elements()[0], 0.0f);
+        t3 += max(acc1.thread_elements()[1], 0.0f);
     }
 
-    #pragma unroll
-    for (uint u = 0u; u < 4u; ++u) {
-        const uint idx = u * 32u + lane;
-        const uint b = b0 + (idx >> 4u);
-        const uint p = p_base + (idx & 15u);
-        if (b < args.n_tok) {
-            const uint n_pool_b = (args.seq_pos0 + b + 1u) / args.kpool;
-            if (n_pool_b > args.n_top_pool && p < n_pool_b) {
-                pool_scores_all[ulong(b) * ulong(args.score_stride) + p] = tot[u] * args.scale;
-            }
-        }
+    const uint sg_r = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);
+    const uint sg_c = ((lane >> 1u) & 4u) | ((lane & 1u) << 1u);
+    const uint b = b0 + sg_r;
+    const uint n_pool_b = (args.seq_pos0 + b + 1u) / args.kpool;
+    if (n_pool_b > args.n_top_pool) {
+        device float *out_b = pool_scores_all + ulong(b) * ulong(args.score_stride);
+        const uint p0 = p_base + sg_c;
+        if (p0 < n_pool_b) out_b[p0] = t0 * args.scale;
+        if (p0 + 1u < n_pool_b) out_b[p0 + 1u] = t1 * args.scale;
+        if (p0 + 8u < n_pool_b) out_b[p0 + 8u] = t2 * args.scale;
+        if (p0 + 9u < n_pool_b) out_b[p0 + 9u] = t3 * args.scale;
     }
 }
 template [[host_name("kernel_evon_qsa_idx_score_k128_5r")]] kernel void kernel_evon_qsa_idx_score_k128_5r_t<false>(

@@ -6043,9 +6043,31 @@ mod tests {
                 *pt.add(i) = ((n_pages - 1 - i) as u32).min(n_pages as u32 - 1);
             }
         }
+        assert!(
+            qp.qsa_idx_score_k128_5r.max_total_threads_per_threadgroup() >= 128,
+            "LAW-006: 5R linear max_tg must be >= 128"
+        );
+        assert!(
+            qp.qsa_idx_score_k128_paged_5r
+                .max_total_threads_per_threadgroup()
+                >= 128,
+            "LAW-006: 5R paged max_tg must be >= 128"
+        );
+        assert!(
+            qp.qsa_gqa_grouped_s14k_5q
+                .max_total_threads_per_threadgroup()
+                >= 640,
+            "NB-05: 5Q max_tg must be >= 640"
+        );
         for nt in [16u32, 17u32, 23u32, 24u32, 25u32, 31u32, 32u32] {
             for paged in [false, true] {
+                let sc_scalar = dev.new_buffer((32 * max_pools as u64) * 4, opts);
                 unsafe {
+                    std::ptr::write_bytes(
+                        sc_scalar.contents().cast::<u8>(),
+                        0,
+                        sc_scalar.length() as usize,
+                    );
                     std::ptr::write_bytes(
                         sc_ref.contents().cast::<u8>(),
                         0,
@@ -6081,6 +6103,14 @@ mod tests {
                 let enc = cb
                     .compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
                 if paged {
+                    qp.encode_qsa_idx_score_batch_paged(
+                        enc,
+                        &args,
+                        (&b_iq, 0),
+                        (&b_kp, 0),
+                        (&sc_scalar, 0),
+                        (&b_pt, 0),
+                    );
                     qp.encode_qsa_idx_score_k128_paged_5r(
                         enc,
                         &args_ref,
@@ -6098,6 +6128,13 @@ mod tests {
                         (&b_pt, 0),
                     );
                 } else {
+                    qp.encode_qsa_idx_score_batch(
+                        enc,
+                        &args,
+                        (&b_iq, 0),
+                        (&b_kp, 0),
+                        (&sc_scalar, 0),
+                    );
                     qp.encode_qsa_idx_score_k128_5r(
                         enc,
                         &args_ref,
@@ -6118,8 +6155,18 @@ mod tests {
                 cb.wait_until_completed();
                 unsafe {
                     let n = nt as usize * max_pools as usize;
+                    let s_ref = std::slice::from_raw_parts(sc_scalar.contents().cast::<f32>(), n);
                     let a = std::slice::from_raw_parts(sc_ref.contents().cast::<u32>(), n);
                     let b = std::slice::from_raw_parts(sc_tst.contents().cast::<u32>(), n);
+                    let mut scalar_max_abs = 0.0f32;
+                    for i in 0..n {
+                        scalar_max_abs =
+                            scalar_max_abs.max((s_ref[i] - f32::from_bits(b[i])).abs());
+                    }
+                    assert!(
+                        scalar_max_abs < 1e-6,
+                        "5R k128 vs scalar ref nt={nt} paged={paged} max_abs={scalar_max_abs:.3e} >= 1e-6 (NB-05 thread_elements check)"
+                    );
                     let full_rows = (nt & !7) as usize;
                     let full_n = full_rows * max_pools as usize;
                     assert_eq!(

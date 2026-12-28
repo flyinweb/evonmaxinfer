@@ -6618,4 +6618,173 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn stage_v0112_gdn_bt16_par_bit_exact() {
+        let ctx = crate::EvonMetalContext::new().expect("Metal context");
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+
+        let n_k_heads = 16usize;
+        let n_v_heads = 32usize;
+        let head_dim = 128usize;
+        let qkvz_stride = 12_288usize;
+        let conv_dim = (n_k_heads * 2 + n_v_heads) * head_dim; // 8192
+        let conv_floats = conv_dim * 3;
+        let ssm_floats = n_v_heads * head_dim * head_dim;
+
+        let mut seed = 0xB716_0112_CAFE_2026u64;
+        let mut next_f = |scale: f32| -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((seed >> 40) as f32 / ((1u32 << 24) as f32)) - 0.5) * 2.0 * scale
+        };
+
+        let qkvz: Vec<f32> = (0..32 * qkvz_stride).map(|_| next_f(0.25)).collect();
+        let ba: Vec<f32> = (0..32 * 64).map(|_| next_f(0.25)).collect();
+        let conv_in0: Vec<f32> = (0..conv_floats).map(|_| next_f(0.2)).collect();
+        let conv_w: Vec<f32> = (0..conv_dim * 4).map(|_| next_f(0.15)).collect();
+        let ssm_dt: Vec<f32> = (0..n_v_heads).map(|_| next_f(0.2)).collect();
+        let ssm_a: Vec<f32> = (0..n_v_heads).map(|_| -0.1 - next_f(0.05).abs()).collect();
+        let ssm_norm: Vec<f32> = (0..head_dim).map(|_| 0.8 + next_f(0.1)).collect();
+        let state0: Vec<f32> = (0..ssm_floats).map(|_| next_f(0.05)).collect();
+
+        let b_qkvz = dev.new_buffer_with_data(qkvz.as_ptr().cast(), (qkvz.len() * 4) as u64, opts);
+        let b_ba = dev.new_buffer_with_data(ba.as_ptr().cast(), (ba.len() * 4) as u64, opts);
+        let b_cw =
+            dev.new_buffer_with_data(conv_w.as_ptr().cast(), (conv_w.len() * 4) as u64, opts);
+        let b_dt =
+            dev.new_buffer_with_data(ssm_dt.as_ptr().cast(), (ssm_dt.len() * 4) as u64, opts);
+        let b_a = dev.new_buffer_with_data(ssm_a.as_ptr().cast(), (ssm_a.len() * 4) as u64, opts);
+        let b_nrm =
+            dev.new_buffer_with_data(ssm_norm.as_ptr().cast(), (ssm_norm.len() * 4) as u64, opts);
+        let b_cin =
+            dev.new_buffer_with_data(conv_in0.as_ptr().cast(), (conv_in0.len() * 4) as u64, opts);
+
+        let b_cout_r = dev.new_buffer((conv_floats * 4) as u64, opts);
+        let b_cout_t = dev.new_buffer((conv_floats * 4) as u64, opts);
+        let b_st_r = dev.new_buffer((ssm_floats * 4) as u64, opts);
+        let b_st_t = dev.new_buffer((ssm_floats * 4) as u64, opts);
+        let b_y_r = dev.new_buffer((32 * n_v_heads * head_dim * 4) as u64, opts);
+        let b_y_t = dev.new_buffer((32 * n_v_heads * head_dim * 4) as u64, opts);
+        let b_csnap_r = dev.new_buffer((32 * conv_floats * 4) as u64, opts);
+        let b_csnap_t = dev.new_buffer((32 * conv_floats * 4) as u64, opts);
+        let b_ssnap_r = dev.new_buffer((32 * ssm_floats * 4) as u64, opts);
+        let b_ssnap_t = dev.new_buffer((32 * ssm_floats * 4) as u64, opts);
+
+        assert!(
+            bt.gdn_conv_ssm_evdn_v6_bt16_t512
+                .max_total_threads_per_threadgroup()
+                >= 512
+        );
+        assert!(
+            bt.gdn_conv_ssm_evdn_v6_bt16_snap_t512
+                .max_total_threads_per_threadgroup()
+                >= 512
+        );
+
+        for nt in [3u32, 7, 8, 17, 32] {
+            for has_snaps in [false, true] {
+                let n_snaps = if has_snaps { nt } else { 0 };
+                let args = EvbGdnConvSsmArgs {
+                    n_tok: nt,
+                    n_k_heads: n_k_heads as u32,
+                    n_v_heads: n_v_heads as u32,
+                    head_dim: head_dim as u32,
+                    qkvz_stride: qkvz_stride as u32,
+                    n_snaps,
+                    conv_snap_stride: conv_floats as u32,
+                    ssm_snap_stride: ssm_floats as u32,
+                    layer_conv_off: 0,
+                    layer_ssm_off: 0,
+                    eps: 1e-6,
+                    _pad0: 0,
+                };
+                let cand_pso = if has_snaps {
+                    &bt.gdn_conv_ssm_evdn_v6_bt16_snap_t512
+                } else {
+                    &bt.gdn_conv_ssm_evdn_v6_bt16_t512
+                };
+                let run = |pso: &metal::ComputePipelineState,
+                           cout: &metal::Buffer,
+                           st: &metal::Buffer,
+                           y: &metal::Buffer,
+                           csnap: &metal::Buffer,
+                           ssnap: &metal::Buffer| {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            state0.as_ptr(),
+                            st.contents().cast::<f32>(),
+                            ssm_floats,
+                        );
+                        std::ptr::write_bytes(cout.contents().cast::<u8>(), 0x7F, conv_floats * 4);
+                        std::ptr::write_bytes(
+                            y.contents().cast::<u8>(),
+                            0x7F,
+                            32 * n_v_heads * head_dim * 4,
+                        );
+                    }
+                    let cb = ctx.queue().new_command_buffer();
+                    let enc = cb.new_compute_command_encoder();
+                    enc.set_compute_pipeline_state(pso);
+                    enc.set_bytes(
+                        0,
+                        mem::size_of::<EvbGdnConvSsmArgs>() as u64,
+                        (&args as *const EvbGdnConvSsmArgs).cast(),
+                    );
+                    enc.set_buffer(1, Some(&b_qkvz), 0);
+                    enc.set_buffer(2, Some(&b_ba), 0);
+                    enc.set_buffer(3, Some(&b_cin), 0);
+                    enc.set_buffer(4, Some(cout), 0);
+                    enc.set_buffer(5, Some(&b_cw), 0);
+                    enc.set_buffer(6, Some(&b_dt), 0);
+                    enc.set_buffer(7, Some(&b_a), 0);
+                    enc.set_buffer(8, Some(&b_nrm), 0);
+                    enc.set_buffer(9, Some(st), 0);
+                    enc.set_buffer(10, Some(y), 0);
+                    enc.set_buffer(11, Some(csnap), 0);
+                    enc.set_buffer(12, Some(ssnap), 0);
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(n_v_heads as u64, 1, 1),
+                        MTLSize::new(512, 1, 1),
+                    );
+                    enc.end_encoding();
+                    cb.commit();
+                    cb.wait_until_completed();
+                };
+                run(
+                    &bt.gdn_conv_ssm_evdn_v3_t512,
+                    &b_cout_r,
+                    &b_st_r,
+                    &b_y_r,
+                    &b_csnap_r,
+                    &b_ssnap_r,
+                );
+                run(cand_pso, &b_cout_t, &b_st_t, &b_y_t, &b_csnap_t, &b_ssnap_t);
+                unsafe {
+                    let y_n = nt as usize * n_v_heads * head_dim;
+                    let chk = |label: &str, r: &metal::Buffer, t: &metal::Buffer, n: usize| {
+                        let sr = std::slice::from_raw_parts(r.contents().cast::<u32>(), n);
+                        let st = std::slice::from_raw_parts(t.contents().cast::<u32>(), n);
+                        let db = sr.iter().zip(st.iter()).filter(|(a, b)| a != b).count();
+                        assert_eq!(
+                            db, 0,
+                            "bt16_par nt={nt} has_snaps={has_snaps} {label} diff_bits={db}"
+                        );
+                    };
+                    chk("y", &b_y_r, &b_y_t, y_n);
+                    chk("conv_out", &b_cout_r, &b_cout_t, conv_floats);
+                    chk("ssm_state", &b_st_r, &b_st_t, ssm_floats);
+                    if has_snaps {
+                        let cs_n = n_snaps as usize * conv_floats;
+                        let ss_n = n_snaps as usize * ssm_floats;
+                        chk("conv_snap", &b_csnap_r, &b_csnap_t, cs_n);
+                        chk("ssm_snap", &b_ssnap_r, &b_ssnap_t, ss_n);
+                    }
+                }
+            }
+        }
+    }
 }
