@@ -480,13 +480,20 @@ fn main() {
     // -----------------------------------------------------------------------
     // Test 3: Paged-KV 82,944 Ctx + Zero-Copy Cross-Session Prefix Sharing + CoW Fork
     // -----------------------------------------------------------------------
-    println!("\n=== Test 3: Paged-KV 82,944 Ctx + Prefix Page Sharing + CoW Fork ===");
-    assert_eq!(
-        engine.max_ctx(),
-        82_944,
-        "expected full 82,944 ctx per slot in 4-way paged mode, got {}",
-        engine.max_ctx()
-    );
+    println!("\n=== Test 3: Paged-KV Prefix Page Sharing + CoW Fork ===");
+    match engine.chip_profile() {
+        evon_metal::ChipProfile::M2Max38c => assert_eq!(
+            engine.max_ctx(),
+            82_944,
+            "expected full 82,944 ctx per slot in 4-way paged mode on M2Max38c, got {}",
+            engine.max_ctx()
+        ),
+        evon_metal::ChipProfile::M1Pro14c => assert!(
+            engine.max_ctx() >= 32_768,
+            "expected >= 32,768 ctx per slot in 4-way paged mode on M1Pro14c, got {}",
+            engine.max_ctx()
+        ),
+    }
     let shared_sys = "You are an expert Rust systems engineer building a low-latency Apple Silicon Metal inference engine. ".repeat(18);
     let shared_prefix_toks: Vec<u32> = engine
         .tokenizer
@@ -725,7 +732,10 @@ fn main() {
         "stage": stage_name,
         "device_name": engine.ctx.device_name(),
         "measured_bw_ceiling_gbs": bw_ceil.as_ref().map(|(_, c)| *c),
-        "nominal_bw_gbs": 400.0,
+        "nominal_bw_gbs": match engine.chip_profile() {
+            evon_metal::ChipProfile::M2Max38c => 400.0,
+            evon_metal::ChipProfile::M1Pro14c => 200.0,
+        },
         "kv_mode": "HadamardQ4_0",
         "max_slots": 4,
         "slot_ctx": engine.max_ctx(),

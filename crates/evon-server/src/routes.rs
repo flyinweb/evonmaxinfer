@@ -19,8 +19,11 @@ use serde_json::{json, Value};
 use crate::auth::{scoped_cache_key, AuthError, CreateKeyRequest, KeySlotGuard, KeyStore};
 use crate::backend::InferenceBackend;
 use crate::memory::read_process_memory;
-use crate::protocol::{ChatCompletionRequest, ChatCompletionResponse, MessageContent};
+use crate::protocol::{
+    ChatCompletionRequest, ChatCompletionResponse, MessageContent, TtftWarmupRequest,
+};
 use crate::queue::{ExecutionPermit, QueueError, QueuePriority, RequestScheduler};
+use crate::ttft::{CartridgeSpec, TtftFramework};
 use crate::ServerError;
 
 /// Atomic Prometheus counters tracking native tool-call reliability, multimodal traffic, and guardrails.
@@ -57,6 +60,8 @@ pub struct AppState {
     pub scheduler: Arc<RequestScheduler>,
     /// Multi-user / multi-key SHA-256 authentication & quota store.
     pub key_store: Arc<KeyStore>,
+    /// Open TTFT acceleration framework (`pi-agent`, `deepseek-harness`, `evonwork`, custom).
+    pub ttft: Arc<TtftFramework>,
 }
 
 impl From<AuthError> for ServerError {
@@ -113,12 +118,14 @@ impl IntoResponse for ServerError {
                 "not_found",
                 None,
             ),
-            Self::BadRequest(_) => (
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "bad_request",
-                None,
-            ),
+            Self::BadRequest(_) | Self::ContextLengthExceeded(_) => {
+                let code = if matches!(self, Self::ContextLengthExceeded(_)) {
+                    "context_length_exceeded"
+                } else {
+                    "bad_request"
+                };
+                (StatusCode::BAD_REQUEST, "invalid_request_error", code, None)
+            }
             Self::QueueFull(_) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -191,7 +198,11 @@ impl Stream for GuardedBodyStream {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/nano/diagnostics", get(nano_diagnostics))
         .route("/v1/models", get(models))
+        .route("/v1/models/{id}", get(model_by_id))
+        .route("/v1/ttft/status", get(ttft_status))
+        .route("/v1/ttft/warmup", post(ttft_warmup))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/admin/keys", get(admin_list_keys).post(admin_create_key))
         .route("/admin/keys/{id}", delete(admin_revoke_key))
@@ -239,18 +250,102 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+async fn nano_diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let (nvme_entries, pinned, nvme_bytes, max_ssd_bytes) =
+        state.backend.prefix_cache_stats().await;
+    let ctx = state.backend.max_ctx();
+    Ok(Json(json!({
+        "model": state.backend.model_alias(),
+        "context": ctx,
+        "engine_profile": {
+            "context": ctx,
+            "max_tokens": 4096.min(ctx.saturating_sub(1)),
+            "disk_backed": true,
+            "backend": state.backend.name(),
+        },
+        "agent_prefix": {
+            "enabled": nvme_entries > 0 || max_ssd_bytes > 0,
+            "nvme_entries": nvme_entries,
+            "pinned_cartridges": pinned,
+            "nvme_bytes": nvme_bytes,
+            "max_ssd_bytes": max_ssd_bytes,
+        },
+    })))
+}
+
 async fn models(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ServerError> {
     let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let ctx = state.backend.max_ctx();
     Ok(Json(json!({
         "object": "list",
         "data": [{
             "id": state.backend.model_alias(),
             "object": "model",
             "owned_by": "evonmaxinfer",
+            "context_length": ctx,
+            "max_model_len": ctx,
         }],
+    })))
+}
+
+async fn model_by_id(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let alias = state.backend.model_alias();
+    if id != alias && id != "qwen4-35b-a3b" {
+        return Err(ServerError::NotFound(format!("model '{id}' not found")));
+    }
+    let ctx = state.backend.max_ctx();
+    Ok(Json(json!({
+        "id": alias,
+        "object": "model",
+        "owned_by": "evonmaxinfer",
+        "context_length": ctx,
+        "max_model_len": ctx,
+    })))
+}
+
+async fn ttft_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let (nvme_entries, pinned, nvme_bytes, max_ssd_bytes) =
+        state.backend.prefix_cache_stats().await;
+    let snap = state
+        .ttft
+        .status_snapshot(nvme_entries, pinned, nvme_bytes, max_ssd_bytes);
+    Ok(Json(
+        serde_json::to_value(snap).map_err(|e| ServerError::Backend(e.to_string()))?,
+    ))
+}
+
+async fn ttft_warmup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TtftWarmupRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let id = req.id.clone();
+    let spec = CartridgeSpec::from_warmup_request(req);
+    let (cached_tokens, source, elapsed_ms, file_bytes) =
+        state.backend.warmup_cartridge(spec).await?;
+    Ok(Json(json!({
+        "id": id,
+        "cached_tokens": cached_tokens,
+        "source": source,
+        "elapsed_ms": elapsed_ms,
+        "file_bytes": file_bytes,
     })))
 }
 
@@ -381,11 +476,23 @@ async fn chat_completions(
     let permit = state.scheduler.acquire(priority).await?;
     let wait_ms = permit.wait_ms();
 
+    // 4.5. Apply EvonWork output-fit directive and TTFT harness canonicalization.
+    if headers
+        .get("x-evoninfer-fit-output")
+        .and_then(|v| v.to_str().ok())
+        == Some("1")
+    {
+        req.fit_output_to_context = true;
+    }
+    let matched_adapter = state.ttft.preprocess(&mut req);
+
     // 5. Isolate prompt-cache keys across tenants/users before forwarding to backend.
     req.prompt_cache_key = scoped_cache_key(
         &caller,
         req.user.as_deref(),
-        req.prompt_cache_key.as_deref(),
+        req.prompt_cache_key
+            .as_deref()
+            .or(Some("__default_session__")),
     );
 
     if req.messages.iter().any(|m| {
@@ -423,6 +530,11 @@ async fn chat_completions(
             .body(Body::from_stream(guarded))
             .map_err(|e| ServerError::Backend(e.to_string()))?;
         attach_trace_headers(resp.headers_mut(), &request_id, wait_ms, &caller.key_id);
+        if let Some(ad) = matched_adapter {
+            if let Ok(v) = HeaderValue::from_str(ad) {
+                resp.headers_mut().insert("x-evon-ttft-adapter", v);
+            }
+        }
         return Ok(resp);
     }
 
@@ -442,6 +554,11 @@ async fn chat_completions(
     let (pt, ct) = resp.usage.as_ref().map_or((0, 0), |u| {
         (u.prompt_tokens as u64, u.completion_tokens as u64)
     });
+    let cached_tok = resp
+        .usage
+        .as_ref()
+        .and_then(|u| u.prompt_tokens_details.as_ref())
+        .map_or(0, |d| d.cached_tokens);
     state.key_store.record_usage(&caller.key_id, pt, ct, false);
     apply_history_circuit_breaker(&req, &mut resp, &state.metrics);
     let mut http_resp = Json(resp).into_response();
@@ -451,6 +568,14 @@ async fn chat_completions(
         wait_ms,
         &caller.key_id,
     );
+    if let Some(ad) = matched_adapter {
+        if let Ok(v) = HeaderValue::from_str(ad) {
+            http_resp.headers_mut().insert("x-evon-ttft-adapter", v);
+        }
+    }
+    if let Ok(v) = HeaderValue::from_str(&cached_tok.to_string()) {
+        http_resp.headers_mut().insert("x-evon-cached-tokens", v);
+    }
     Ok(http_resp)
 }
 
@@ -481,6 +606,12 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     let forbidden = state.key_store.forbidden_requests_total();
     let rate_limited = state.key_store.key_rate_limited_total();
     let keys = state.key_store.list_keys();
+    let (nvme_entries, pinned_cartridges, nvme_bytes, max_ssd_bytes) =
+        state.backend.prefix_cache_stats().await;
+    let ttft_snap =
+        state
+            .ttft
+            .status_snapshot(nvme_entries, pinned_cartridges, nvme_bytes, max_ssd_bytes);
 
     let mut body = format!(
         "# HELP evon_active_core_gib Active shard plus dirty phys_footprint in GiB.\n\
@@ -548,7 +679,19 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
          evon_key_rate_limited_total {rate_limited}\n\
          # HELP evon_api_keys_active Active issued application API keys.\n\
          # TYPE evon_api_keys_active gauge\n\
-         evon_api_keys_active {}\n",
+         evon_api_keys_active {}\n\
+         # HELP evon_ttft_cache_hits_total Prefix cache hits served by EvonTtftFramework.\n\
+         # TYPE evon_ttft_cache_hits_total counter\n\
+         evon_ttft_cache_hits_total {}\n\
+         # HELP evon_ttft_cached_tokens_total Prompt tokens reused via EvonTtftFramework.\n\
+         # TYPE evon_ttft_cached_tokens_total counter\n\
+         evon_ttft_cached_tokens_total {}\n\
+         # HELP evon_ttft_nvme_entries Indexed EVONSNAP v2 files on NVMe SSD.\n\
+         # TYPE evon_ttft_nvme_entries gauge\n\
+         evon_ttft_nvme_entries {}\n\
+         # HELP evon_ttft_nvme_bytes Total SSD bytes used by EVONSNAP v2 checkpoints.\n\
+         # TYPE evon_ttft_nvme_bytes gauge\n\
+         evon_ttft_nvme_bytes {}\n",
         snap.active_core_gib(),
         snap.dirty_gib(),
         snap.rss_gib(),
@@ -564,6 +707,10 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         sched.max_concurrent,
         sched.max_queue_depth,
         keys.len(),
+        ttft_snap.cache_hits_total,
+        ttft_snap.cached_tokens_total,
+        ttft_snap.nvme_entries,
+        ttft_snap.nvme_bytes,
     );
 
     if !keys.is_empty() {
@@ -609,6 +756,7 @@ mod tests {
             metrics: Arc::new(ServerMetrics::default()),
             scheduler: RequestScheduler::new(SchedulerConfig::default()),
             key_store: KeyStore::open_dev(),
+            ttft: Arc::new(TtftFramework::from_config(crate::ttft::TtftConfig::default()).unwrap()),
         })
     }
 
@@ -685,6 +833,7 @@ mod tests {
                     prompt_tokens: 10,
                     completion_tokens: 5,
                     total_tokens: 15,
+                    prompt_tokens_details: None,
                 }),
             })
         }
@@ -1001,6 +1150,7 @@ mod tests {
                 queue_timeout_ms: 5_000,
             }),
             key_store: KeyStore::open_dev(),
+            ttft: Arc::new(TtftFramework::disabled()),
         });
 
         let payload = chat_req_json().to_string();
@@ -1081,6 +1231,7 @@ mod tests {
                 queue_timeout_ms: 25,
             }),
             key_store: KeyStore::open_dev(),
+            ttft: Arc::new(TtftFramework::disabled()),
         });
         let p = chat_req_json().to_string();
         let a1 = app.clone();
@@ -1135,6 +1286,7 @@ mod tests {
             metrics: Arc::new(ServerMetrics::default()),
             scheduler: Arc::clone(&sched),
             key_store: KeyStore::open_dev(),
+            ttft: Arc::new(TtftFramework::disabled()),
         });
         let stream_req = json!({
             "model": "qwen4-35b-a3b-iq1",
@@ -1201,6 +1353,7 @@ mod tests {
             metrics: Arc::new(ServerMetrics::default()),
             scheduler: RequestScheduler::new(SchedulerConfig::default()),
             key_store,
+            ttft: Arc::new(TtftFramework::disabled()),
         });
 
         // Unauthenticated call -> 401.
@@ -1370,5 +1523,90 @@ mod tests {
             let res = app.clone().oneshot(req).await.unwrap();
             assert_eq!(res.status(), StatusCode::FORBIDDEN);
         }
+    }
+
+    #[tokio::test]
+    async fn ttft_status_warmup_diagnostics_fit_header_and_model_by_id_work() {
+        let app = test_app();
+        for path in [
+            "/v1/models/qwen4-35b-a3b-iq1",
+            "/v1/models/qwen4-35b-a3b",
+            "/nano/diagnostics",
+            "/v1/ttft/status",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(axum::http::Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "path={path}");
+        }
+        let res_404 = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/v1/models/unknown-model")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_404.status(), StatusCode::NOT_FOUND);
+
+        let warmup = json!({
+            "id": "custom-mcp",
+            "reasoning_effort": "off",
+            "messages": [{"role": "system", "content": "Custom MCP assistant."}]
+        });
+        let res_w = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/v1/ttft/warmup")
+                    .header("content-type", "application/json")
+                    .body(Body::from(warmup.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_w.status(), StatusCode::OK);
+
+        let fit_req = json!({
+            "model": "qwen4-35b-a3b-iq1",
+            "reasoning_effort": "off",
+            "max_completion_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let res_fit = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .header("x-evoninfer-fit-output", "1")
+                    .body(Body::from(fit_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_fit.status(), StatusCode::OK);
+        assert_eq!(
+            res_fit
+                .headers()
+                .get("x-evon-ttft-adapter")
+                .and_then(|v| v.to_str().ok()),
+            Some("evonwork")
+        );
+
+        let metrics_res = app
+            .oneshot(
+                axum::http::Request::get("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let txt = std::str::from_utf8(&metrics_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap()
+            .to_string();
+        assert!(txt.contains("evon_ttft_cache_hits_total 0"));
+        assert!(txt.contains("evon_ttft_nvme_entries 0"));
     }
 }

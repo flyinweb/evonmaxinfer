@@ -48,13 +48,13 @@ kernel void kernel_evon_bw_probe_f4(
 
     const WARMUP: usize = 5;
     const ITERS: usize = 25;
-    const NOMINAL_GBS: f64 = 400.0;
 
     fn run_probe(
         device: &metal::DeviceRef,
         queue: &metal::CommandQueueRef,
         pso: &metal::ComputePipelineStateRef,
         bytes: usize,
+        nominal_gbs: f64,
     ) -> (f64, f64, f64) {
         assert_eq!(bytes % 16, 0);
         let n_vec4 = (bytes / 16) as u32;
@@ -104,12 +104,19 @@ kernel void kernel_evon_bw_probe_f4(
         samples_s.sort_by(|a, b| a.total_cmp(b));
         let med_s = samples_s[samples_s.len() / 2];
         let gbs = (bytes as f64) / med_s / 1e9;
-        let pct_nom = 100.0 * gbs / NOMINAL_GBS;
+        let pct_nom = 100.0 * gbs / nominal_gbs;
         (med_s * 1e3, gbs, pct_nom)
     }
 
     let device = Device::system_default().expect("no Metal device");
     let device_name = device.name().to_string();
+    let nominal_gbs: f64 = if device_name.contains("M1 Pro") || device_name.contains("M2 Pro") {
+        200.0
+    } else {
+        400.0
+    };
+    let max_buf_len = device.max_buffer_length();
+    let rec_ws_bytes = device.recommended_max_working_set_size();
     let queue = device.new_command_queue();
     let opts = CompileOptions::new();
     let lib = device
@@ -122,21 +129,28 @@ kernel void kernel_evon_bw_probe_f4(
         .new_compute_pipeline_state_with_function(&func)
         .expect("build probe pipeline");
 
-    let (ms_256, gbs_256, pct_256) = run_probe(&device, &queue, &pso, 256 * 1024 * 1024);
-    let (ms_512, gbs_512, pct_512) = run_probe(&device, &queue, &pso, 512 * 1024 * 1024);
+    let (ms_256, gbs_256, pct_256) =
+        run_probe(&device, &queue, &pso, 256 * 1024 * 1024, nominal_gbs);
+    let (ms_512, gbs_512, pct_512) =
+        run_probe(&device, &queue, &pso, 512 * 1024 * 1024, nominal_gbs);
     let ceil_gbs = gbs_256.max(gbs_512);
 
     println!("Device: {device_name}");
-    println!("  256 MiB float4 read: {ms_256:.3} ms | {gbs_256:.2} GB/s ({pct_256:.2}% of {NOMINAL_GBS:.1} GB/s nominal)");
-    println!("  512 MiB float4 read: {ms_512:.3} ms | {gbs_512:.2} GB/s ({pct_512:.2}% of {NOMINAL_GBS:.1} GB/s nominal)");
+    println!("  max_buffer_length: {max_buf_len} B ({:.3} GiB) | recommended_working_set: {rec_ws_bytes} B ({:.3} GiB)",
+        max_buf_len as f64 / (1024.0 * 1024.0 * 1024.0),
+        rec_ws_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+    println!("  256 MiB float4 read: {ms_256:.3} ms | {gbs_256:.2} GB/s ({pct_256:.2}% of {nominal_gbs:.1} GB/s nominal)");
+    println!("  512 MiB float4 read: {ms_512:.3} ms | {gbs_512:.2} GB/s ({pct_512:.2}% of {nominal_gbs:.1} GB/s nominal)");
     println!(
-        "  Measured read-only ceiling: {ceil_gbs:.2} GB/s ({:.2}% of {NOMINAL_GBS:.1} GB/s nominal)",
-        100.0 * ceil_gbs / NOMINAL_GBS
+        "  Measured read-only ceiling: {ceil_gbs:.2} GB/s ({:.2}% of {nominal_gbs:.1} GB/s nominal)",
+        100.0 * ceil_gbs / nominal_gbs
     );
 
     let report = json!({
         "device_name": device_name,
-        "nominal_gbs": NOMINAL_GBS,
+        "nominal_gbs": nominal_gbs,
+        "max_buffer_length_bytes": max_buf_len,
+        "recommended_max_working_set_bytes": rec_ws_bytes,
         "warmup": WARMUP,
         "iters": ITERS,
         "probe_256mib_ms": ms_256,
@@ -146,11 +160,12 @@ kernel void kernel_evon_bw_probe_f4(
         "probe_512mib_gbs": gbs_512,
         "probe_512mib_pct_nominal": pct_512,
         "measured_readonly_ceiling_gbs": ceil_gbs,
-        "measured_readonly_ceiling_pct_nominal": 100.0 * ceil_gbs / NOMINAL_GBS,
+        "measured_readonly_ceiling_pct_nominal": 100.0 * ceil_gbs / nominal_gbs,
         "methodology": "contiguous 128-bit float4 read-only StorageModeShared buffer, non-zero page touch, zero barriers, conditional sink write, median of 25 timed command buffers after 5 warmup",
     });
 
     let out_path = std::env::var("EVON_BW_PROBE_OUT")
+        .or_else(|_| std::env::var("EVON_BW_OUT"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("experiments/data/m2max_bw_ceiling.json"));
     std::fs::create_dir_all(out_path.parent().unwrap()).expect("mkdir experiments/data");

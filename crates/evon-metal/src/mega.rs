@@ -484,8 +484,8 @@ impl<'a> ZeroCopyMmapView<'a> {
                 buffer: buf,
             });
         } else {
-            // Overlapping page-aligned views (512 MiB overlap comfortably covers any single tensor).
-            let overlap = (512usize * 1024 * 1024).min(max_chunk / 4);
+            // Overlapping page-aligned views (384 MiB overlap exceeds largest tensor output.weight 333.44 MiB).
+            let overlap = (384usize * 1024 * 1024).min(max_chunk / 4);
             let step = max_chunk - overlap;
             let mut off = 0usize;
             while off < mapped_len {
@@ -573,6 +573,179 @@ impl<'a> ZeroCopyMmapView<'a> {
             )));
         }
         Ok(self.views[0].buffer.clone())
+    }
+
+    /// Consumes this zero-copy mapping into an owned [`ShardWeights`] handle that transparently
+    /// resolves GGUF file offsets across one or more overlapping `MTLBuffer` views (required on
+    /// `16 GiB` Apple Silicon Macs where `device.max_buffer_length()` < shard 1 size).
+    #[must_use]
+    pub fn into_shard_weights(self) -> ShardWeights {
+        let n = self.views.len();
+        let mut owned = Vec::with_capacity(n);
+        for (i, v) in self.views.iter().enumerate() {
+            let usable_end = self.views.get(i + 1).map_or(u64::MAX, |next| next.start);
+            owned.push(OwnedWeightSlice {
+                start: v.start,
+                usable_end,
+                buffer: v.buffer.clone(),
+            });
+        }
+        ShardWeights {
+            views: owned,
+            file_len: self.file_len,
+            max_buf_len: self.max_buf_len,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct OwnedWeightSlice {
+    start: u64,
+    usable_end: u64,
+    buffer: Buffer,
+}
+
+/// Owned zero-copy weight backing spanning 1+ overlapping `MTLBuffer` views.
+///
+/// Safety: the backing mmap (`GgufFile`) **must** outlive this struct (drop `ShardWeights` first).
+#[cfg(target_os = "macos")]
+pub struct ShardWeights {
+    views: Vec<OwnedWeightSlice>,
+    file_len: usize,
+    max_buf_len: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl ShardWeights {
+    /// Number of underlying `MTLBuffer` views backing this shard (`1` on 96 GB M2 Max, `2` on 16 GB M1 Pro).
+    #[must_use]
+    pub fn view_count(&self) -> usize {
+        self.views.len()
+    }
+
+    /// Reported `device.max_buffer_length()` at mapping time.
+    #[must_use]
+    pub fn max_buffer_length(&self) -> u64 {
+        self.max_buf_len
+    }
+
+    /// Validates that `[file_offset, file_offset + byte_len)` falls entirely inside a single view.
+    pub fn validate_range(&self, file_offset: u64, byte_len: usize) -> Result<(), MetalError> {
+        let end = file_offset
+            .checked_add(byte_len as u64)
+            .ok_or_else(|| CoreError::InvalidShape("tensor offset overflow".into()))?;
+        if end as usize > self.file_len {
+            return Err(CoreError::InvalidShape(format!(
+                "tensor range [{file_offset}..{end}) exceeds file_len {}",
+                self.file_len
+            ))
+            .into());
+        }
+        let (buf, boff) = self.weight_slice(file_offset);
+        if boff.saturating_add(byte_len as u64) > buf.length() {
+            return Err(MetalError::Compile(format!(
+                "tensor range [{file_offset}..{end}) straddles ShardWeights view boundary (views={}, boff={boff}, view_len={})",
+                self.views.len(),
+                buf.length()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn from_views_for_test(views: Vec<(u64, u64, Buffer)>, file_len: usize) -> Self {
+        let owned = views
+            .into_iter()
+            .map(|(start, usable_end, buffer)| OwnedWeightSlice {
+                start,
+                usable_end,
+                buffer,
+            })
+            .collect();
+        Self {
+            views: owned,
+            file_len,
+            max_buf_len: 0,
+        }
+    }
+}
+
+/// Zero-overhead resolver mapping a tensor byte offset to its owning `(&BufferRef, buffer_offset)`.
+#[cfg(target_os = "macos")]
+pub trait WeightSource {
+    /// Returns the `MTLBuffer` and buffer-relative byte offset for `file_offset`.
+    fn weight_slice(&self, file_offset: u64) -> (&BufferRef, u64);
+}
+
+#[cfg(target_os = "macos")]
+impl WeightSource for BufferRef {
+    #[inline(always)]
+    fn weight_slice(&self, file_offset: u64) -> (&BufferRef, u64) {
+        (self, file_offset)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl WeightSource for Buffer {
+    #[inline(always)]
+    fn weight_slice(&self, file_offset: u64) -> (&BufferRef, u64) {
+        (self.as_ref(), file_offset)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl WeightSource for ShardWeights {
+    #[inline(always)]
+    fn weight_slice(&self, file_offset: u64) -> (&BufferRef, u64) {
+        let v0 = &self.views[0];
+        if file_offset < v0.usable_end {
+            return (v0.buffer.as_ref(), file_offset);
+        }
+        for v in &self.views[1..] {
+            if file_offset >= v.start && file_offset < v.usable_end {
+                return (v.buffer.as_ref(), file_offset - v.start);
+            }
+        }
+        panic!(
+            "ShardWeights offset {file_offset} out of bounds (file_len={}, views={})",
+            self.file_len,
+            self.views.len()
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl<T: WeightSource + ?Sized> WeightSource for &T {
+    #[inline(always)]
+    fn weight_slice(&self, file_offset: u64) -> (&BufferRef, u64) {
+        (**self).weight_slice(file_offset)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod shard_weights_tests {
+    use super::*;
+
+    #[test]
+    fn multiview_shard_weights_resolves_across_overlap() {
+        let dev = metal::Device::system_default().expect("Metal device");
+        let opts = MTLResourceOptions::StorageModeShared;
+        let b0 = dev.new_buffer(1024, opts);
+        let b1 = dev.new_buffer(1024, opts);
+        // Simulate view 0 covering [0..1024), view 1 covering [512..1536) (overlap [512..1024)).
+        let sw = ShardWeights::from_views_for_test(vec![(0, 512, b0), (512, u64::MAX, b1)], 1536);
+        assert_eq!(sw.view_count(), 2);
+        let (_, o0) = sw.weight_slice(128);
+        assert_eq!(o0, 128);
+        let (_, o_ov) = sw.weight_slice(512);
+        assert_eq!(o_ov, 0);
+        let (_, o1) = sw.weight_slice(1024);
+        assert_eq!(o1, 512);
+        assert!(sw.validate_range(256, 769).is_err()); // 256 resolves to view0 (len 1024): 256+769 > 1024
+        assert!(sw.validate_range(256, 768).is_ok()); // 256+768 == 1024 fits view0
+        assert!(sw.validate_range(512, 512).is_ok());
+        assert!(sw.validate_range(1024, 512).is_ok());
+        assert!(sw.validate_range(1024, 513).is_err());
     }
 }
 

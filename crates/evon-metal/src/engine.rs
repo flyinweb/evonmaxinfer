@@ -54,6 +54,77 @@ pub struct PrefillStats {
     pub prefill_tok_s: f64,
 }
 
+/// Configuration for the bounded NVMe + optional RAM prefix checkpoint store.
+#[derive(Debug, Clone)]
+pub struct PrefixCacheConfig {
+    /// Directory storing `EVONSNAP` v2 `.evonsnap` files (`None` disables disk persistence).
+    pub snapshot_dir: Option<std::path::PathBuf>,
+    /// Maximum SSD bytes occupied by indexed `.evonsnap` files (default `20 GiB`).
+    pub max_ssd_bytes: u64,
+    /// Optional hot RAM fallback budget in bytes (default `0` when `snapshot_dir` is set).
+    pub hot_ram_budget_bytes: u64,
+    /// Hard active-core ceiling in GiB enforced before admitting RAM checkpoints.
+    pub max_active_core_gib: f64,
+}
+
+impl Default for PrefixCacheConfig {
+    fn default() -> Self {
+        Self {
+            snapshot_dir: None,
+            max_ssd_bytes: evon_kv::DEFAULT_NVME_CACHE_BYTES,
+            hot_ram_budget_bytes: 0,
+            max_active_core_gib: 12.0,
+        }
+    }
+}
+
+/// A starter or custom prompt prefix to pre-compile into a pinned `EVONSNAP` v2 cartridge.
+#[derive(Debug, Clone)]
+pub struct WarmupPrefixSpec {
+    /// Stable human-readable cartridge ID (e.g., `"pi-agent-low"`, `"dsh-coding-low"`).
+    pub name: String,
+    /// Tokenized prompt prefix (aligned down to a multiple of `64` tokens).
+    pub tokens: Vec<u32>,
+}
+
+/// Result summary for a single warmed cartridge.
+#[derive(Debug, Clone)]
+pub struct WarmupReport {
+    /// Cartridge identifier.
+    pub name: String,
+    /// Exact cached token count (`0` if skipped as `< 64` tokens).
+    pub cached_tokens: usize,
+    /// Source: `"nvme_cached"`, `"compiled_to_nvme"`, `"already_warm"`, or `"skipped_short"`.
+    pub source: &'static str,
+    /// Wall-clock duration spent preparing/indexing this cartridge (ms).
+    pub elapsed_ms: f64,
+    /// Persisted `.evonsnap` size on disk in bytes (`0` if not persisted).
+    pub file_bytes: u64,
+}
+
+/// Lightweight telemetry snapshot of the prefix checkpoint store.
+#[derive(Debug, Clone, Default)]
+pub struct PrefixCacheStats {
+    /// Whether an NVMe checkpoint store is active.
+    pub nvme_enabled: bool,
+    /// Number of indexed `.evonsnap` files on SSD.
+    pub nvme_entries: usize,
+    /// Number of pinned startup cartridges.
+    pub pinned_cartridges: usize,
+    /// Total SSD bytes occupied by indexed `.evonsnap` files.
+    pub nvme_bytes: u64,
+    /// Configured SSD byte ceiling.
+    pub max_ssd_bytes: u64,
+    /// Number of prefixes restored from NVMe/cache.
+    pub cache_hits_total: u64,
+    /// Total prompt tokens saved via restore or live reuse.
+    pub cached_tokens_total: u64,
+    /// Most recent checkpoint restore latency (ms).
+    pub last_restore_ms: f64,
+    /// Most recent checkpoint save latency (ms).
+    pub last_save_ms: f64,
+}
+
 /// Complete generation output and timing telemetry from [`Qwen4NativeEngine`].
 #[derive(Debug, Clone)]
 pub struct GenerateOutput {
@@ -97,7 +168,7 @@ mod macos {
         qwen4_ple_ngram_hashes, EngramPleCache, GgufFile, Qwen4GgufMeta, Qwen4Tokenizer,
     };
     use evon_sampler::{ReasoningBudgetSampler, StopReason};
-    use metal::{Buffer, MTLDispatchType};
+    use metal::MTLDispatchType;
 
     use crate::{
         encode_full_40l_forward_multislot_paged, BatchLogitsMode, BatchSlotRun, BatchTokenEntry,
@@ -106,7 +177,20 @@ mod macos {
         Qwen4BatchScratch, Qwen4MetalState, RecurrentPrefixCache, BATCH_MAX, MAX_LOGITS_SLOTS,
     };
 
-    use super::{GenerateOptions, GenerateOutput, PrefillStats};
+    use super::{
+        GenerateOptions, GenerateOutput, PrefillStats, PrefixCacheConfig, PrefixCacheStats,
+        WarmupPrefixSpec, WarmupReport,
+    };
+
+    fn ensure_cb_completed(cb: &metal::CommandBufferRef, stage: &str) -> Result<(), MetalError> {
+        let status = cb.status();
+        if status != metal::MTLCommandBufferStatus::Completed {
+            return Err(MetalError::Runtime(format!(
+                "Metal command buffer failed in {stage} (status={status:?})"
+            )));
+        }
+        Ok(())
+    }
 
     fn phys_footprint_gib() -> f64 {
         let mut usage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
@@ -278,7 +362,7 @@ mod macos {
         slot_page_tables: Vec<Vec<u32>>,
         /// Single-entry hot recurrent prefix snapshot for zero-copy cross-session reuse.
         prefix_cache: Option<RecurrentPrefixCache>,
-        weights_buf: Buffer,
+        weights_buf: crate::ShardWeights,
         layer_descs: Vec<PersistentMoeLayerDesc>,
         qsa_layers: Vec<QsaLayerOffsets>,
         ple_offsets: Option<PleLayerOffsets>,
@@ -312,6 +396,20 @@ mod macos {
         frspec_seen: Box<[u64; 3880]>,
         /// Active entry count inside `mtp_batch.extra_ids` (`<= FRSPEC_EXTRA_CAP`).
         frspec_extra_len: usize,
+        /// Deterministic model/tokenizer compatibility fingerprint for `EVONSNAP` v2.
+        model_fingerprint: [u8; 32],
+        /// Optional bounded NVMe SSD checkpoint index (`20 GiB` default, `< 4 MiB` RAM).
+        nvme_index: Option<evon_kv::NvmeCheckpointIndex>,
+        /// High-water mark of dirty token slots written in `slots[0]` since reset/restore.
+        slot0_dirty_tokens: usize,
+        /// High-water mark of dirty token slots written in `mtp_state` since reset/restore.
+        mtp_dirty_tokens: usize,
+        /// Tenant scope that produced the currently live `slots[0]` history.
+        last_live_scope: Option<String>,
+        /// Cumulative prefix cache telemetry counters.
+        prefix_stats: PrefixCacheStats,
+        /// Cumulative bytes of the shard1 file mapped read-only (for active-core check).
+        shard1_bytes: u64,
     }
 
     impl Qwen4NativeEngine {
@@ -353,8 +451,16 @@ mod macos {
             let shard1_gib = (s1.as_bytes().len() as f64) / (1024.0 * 1024.0 * 1024.0);
             let ctx = EvonMetalContext::new()?;
             let (slot_ctx, paged_pool_opt) = if max_slots > 1 {
-                let mut pool =
-                    evon_kv::PagedKvPool::for_memory_budget(11.6, shard1_gib, 0.345, max_slots);
+                let kv_budget_gib = match ctx.chip_profile() {
+                    crate::ChipProfile::M2Max38c => 11.6,
+                    crate::ChipProfile::M1Pro14c => 10.30,
+                };
+                let mut pool = evon_kv::PagedKvPool::for_memory_budget(
+                    kv_budget_gib,
+                    shard1_gib,
+                    0.345,
+                    max_slots,
+                );
                 if matches!(kv_mode, QsaKvMode::F16) {
                     let bytes_per_tok_f16 = meta.n_qsa_layers() * (4 * 512 + 64);
                     let scaled = (pool.total_pages() * evon_kv::QSA_MTP_KV_BYTES_PER_TOKEN)
@@ -367,7 +473,7 @@ mod macos {
                 (max_ctx, None)
             };
             let zview = ctx.map_zero_copy(s1.as_bytes())?;
-            let weights_buf = zview.single_buffer()?;
+            let weights_buf = zview.into_shard_weights();
 
             let ple_tensor = s2
                 .tensor("per_layer_token_embd.weight")
@@ -388,8 +494,8 @@ mod macos {
                     .ok_or_else(|| MetalError::Runtime(format!("missing tensor {name}")))?;
                 let off = s1.tensor_file_offset(info)?;
                 let len = s1.tensor_byte_len(info)?;
-                let (_buf, boff) = zview.resolve(off, len)?;
-                Ok((boff, info.dtype, len as u64))
+                weights_buf.validate_range(off, len)?;
+                Ok((off, info.dtype, len as u64))
             };
 
             let mut layer_descs = Vec::with_capacity(meta.n_layers);
@@ -577,7 +683,13 @@ mod macos {
                     .collect();
                 (ss, None, None)
             };
-            let mtp_state = MtpMetalState::new(ctx.device(), slot_ctx, kv_mode, meta.n_vocab);
+            let mtp_ctx =
+                if max_slots > 1 && matches!(ctx.chip_profile(), crate::ChipProfile::M1Pro14c) {
+                    slot_ctx.min(256)
+                } else {
+                    slot_ctx
+                };
+            let mtp_state = MtpMetalState::new(ctx.device(), mtp_ctx, kv_mode, meta.n_vocab);
             let batch = Qwen4BatchScratch::new(
                 ctx.device(),
                 meta.n_gdn_layers(),
@@ -585,8 +697,19 @@ mod macos {
                 slot_ctx,
                 meta.n_vocab,
             );
-            let mtp_batch = MtpBatchScratch::new(ctx.device(), slot_ctx);
-            drop(zview);
+            let mtp_batch = MtpBatchScratch::new(ctx.device(), mtp_ctx);
+
+            let shard1_bytes = s1.as_bytes().len() as u64;
+            let model_fingerprint = evon_kv::compute_model_fingerprint(&[
+                shard1_bytes,
+                meta.n_layers as u64,
+                meta.n_embd as u64,
+                meta.n_vocab as u64,
+                meta.n_expert as u64,
+                meta.n_ff_exp as u64,
+                tokenizer.vocab_size() as u64,
+                tokenizer.eos_token_id() as u64,
+            ]);
 
             Ok(Self {
                 ctx,
@@ -620,6 +743,13 @@ mod macos {
                     .unwrap_or(crate::batch::FRSPEC_DEFAULT_BASE),
                 frspec_seen: Box::new([0u64; 3880]),
                 frspec_extra_len: 0,
+                model_fingerprint,
+                nvme_index: None,
+                slot0_dirty_tokens: 0,
+                mtp_dirty_tokens: 0,
+                last_live_scope: None,
+                prefix_stats: PrefixCacheStats::default(),
+                shard1_bytes,
             })
         }
 
@@ -929,6 +1059,735 @@ mod macos {
             Ok(cached_len)
         }
 
+        /// Returns the `EVONSNAP` v2 KV mode tag matching `slots[0].kv_mode`.
+        #[inline]
+        fn kv_mode_tag(&self) -> u8 {
+            match self.slots[0].kv_mode {
+                QsaKvMode::F16 => evon_kv::KV_MODE_TAG_F16,
+                QsaKvMode::HadamardQ4_0 => evon_kv::KV_MODE_TAG_HADAMARD_Q4_0,
+            }
+        }
+
+        /// Returns the deterministic 32-byte model/tokenizer compatibility fingerprint.
+        #[must_use]
+        pub fn model_fingerprint(&self) -> [u8; 32] {
+            self.model_fingerprint
+        }
+
+        /// Returns the shard1 byte size mapped read-only by this engine.
+        #[must_use]
+        pub fn shard1_bytes(&self) -> u64 {
+            self.shard1_bytes
+        }
+
+        /// Returns the detected Metal GPU device name.
+        #[must_use]
+        pub fn device_name(&self) -> String {
+            self.ctx.device_name()
+        }
+
+        /// Returns the active Apple Silicon wave-geometry profile.
+        #[must_use]
+        pub fn chip_profile(&self) -> crate::ChipProfile {
+            self.ctx.chip_profile()
+        }
+
+        /// Configures the bounded NVMe SSD checkpoint store (`20 GiB` default, `< 4 MiB` RAM).
+        pub fn configure_prefix_cache(&mut self, cfg: PrefixCacheConfig) -> Result<(), MetalError> {
+            let tag = self.kv_mode_tag();
+            if let Some(dir) = cfg.snapshot_dir {
+                let idx = evon_kv::NvmeCheckpointIndex::open(
+                    dir,
+                    cfg.max_ssd_bytes,
+                    &self.model_fingerprint,
+                    tag,
+                )
+                .map_err(|e| MetalError::Runtime(format!("open nvme prefix cache: {e}")))?;
+                self.prefix_stats.nvme_enabled = true;
+                self.prefix_stats.nvme_entries = idx.len();
+                self.prefix_stats.pinned_cartridges = idx.pinned_count();
+                self.prefix_stats.nvme_bytes = idx.total_disk_bytes();
+                self.prefix_stats.max_ssd_bytes = idx.max_disk_bytes();
+                self.nvme_index = Some(idx);
+            } else {
+                self.nvme_index = None;
+                self.prefix_stats.nvme_enabled = false;
+                self.prefix_stats.nvme_entries = 0;
+                self.prefix_stats.pinned_cartridges = 0;
+                self.prefix_stats.nvme_bytes = 0;
+                self.prefix_stats.max_ssd_bytes = 0;
+            }
+            Ok(())
+        }
+
+        /// Returns a snapshot of prefix cache stats.
+        #[must_use]
+        pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
+            let mut st = self.prefix_stats.clone();
+            if let Some(ref idx) = self.nvme_index {
+                st.nvme_enabled = true;
+                st.nvme_entries = idx.len();
+                st.pinned_cartridges = idx.pinned_count();
+                st.nvme_bytes = idx.total_disk_bytes();
+                st.max_ssd_bytes = idx.max_disk_bytes();
+            }
+            st
+        }
+
+        /// Clears indexed prefix checkpoints (unpinned only when `include_pinned == false`).
+        pub fn clear_prefix_checkpoints(&mut self, include_pinned: bool) {
+            if let Some(ref mut idx) = self.nvme_index {
+                idx.clear(include_pinned);
+                self.prefix_stats.nvme_entries = idx.len();
+                self.prefix_stats.pinned_cartridges = idx.pinned_count();
+                self.prefix_stats.nvme_bytes = idx.total_disk_bytes();
+            }
+        }
+
+        /// Streams `slots[0]` (+ optional `blk.40` MTP state & `h_prev`) directly into an
+        /// `EVONSNAP` v2 file on NVMe SSD with zero large heap allocations (`0o600` on Unix).
+        fn save_slot0_checkpoint_nvme(
+            &mut self,
+            tokens: &[u32],
+            sync_mtp: bool,
+            scope: Option<&str>,
+            label: &str,
+            pinned: bool,
+            is_anchor: bool,
+        ) -> Result<u64, MetalError> {
+            if self.paged_kv.is_some() {
+                return Ok(0);
+            }
+            let n_tok = tokens.len();
+            if n_tok < evon_kv::PAGE_TOKENS || !n_tok.is_multiple_of(evon_kv::PAGE_TOKENS) {
+                return Ok(0);
+            }
+            let has_mtp = sync_mtp && self.mtp_pos + 1 == n_tok && self.mtp_sync_toks.is_empty();
+            let tag = self.kv_mode_tag();
+            let expected_payload = evon_kv::expected_v2_payload_bytes(n_tok as u32, tag, has_mtp)
+                .map_err(|e| MetalError::Runtime(e.to_string()))?;
+            let needed = evon_kv::SNAPSHOT_V2_HEADER_BYTES + (n_tok as u64) * 4 + expected_payload;
+
+            let (filename, path) = {
+                let Some(ref mut idx) = self.nvme_index else {
+                    return Ok(0);
+                };
+                idx.evict_for_bytes(needed);
+                let fname = idx.filename_for(scope, label, tokens, is_anchor);
+                let p = idx.path_for(&fname);
+                (fname, p)
+            };
+
+            let t0 = Instant::now();
+            let slot = &self.slots[0];
+            let live_conv = if !slot.conv_flip {
+                &slot.conv_a
+            } else {
+                &slot.conv_b
+            };
+            let elem = slot.kv_elem_bytes as usize;
+            let s0_max_ctx = slot.max_ctx;
+            let s0_kv_layer_bytes = 2 * s0_max_ctx * elem;
+            let s0_head_stride = s0_max_ctx * elem;
+            let s0_pool_layer_bytes = (s0_max_ctx / 4).max(1) * 256;
+            let copy_kv_bytes = n_tok * elem;
+            let copy_pool_bytes = (n_tok / 4) * 256;
+            let n_qsa = slot.n_qsa;
+
+            let mtp_n = n_tok - 1;
+            let mtp_max_ctx = self.mtp_state.max_ctx;
+            let mtp_head_stride = mtp_max_ctx * elem;
+            let mtp_copy_kv_bytes = mtp_n * elem;
+            let mtp_copy_pool_bytes = (mtp_n / 4) * 256;
+
+            let ssm_ptr = slot.ssm_state.contents().cast::<u8>();
+            let conv_ptr = live_conv.contents().cast::<u8>();
+            let ple_ptr = slot.ple_conv_state.contents().cast::<u8>();
+            let ring_ptr = slot.idx_k_ring.contents().cast::<u8>();
+            let kv_k_ptr = slot.kv_k.contents().cast::<u8>();
+            let kv_v_ptr = slot.kv_v.contents().cast::<u8>();
+            let pool_ptr = slot.idx_k_pooled.contents().cast::<u8>();
+            let h_prev_ptr = unsafe {
+                self.batch
+                    .h_out_ring
+                    .contents()
+                    .cast::<u8>()
+                    .add(BATCH_MAX * 8192 * 4)
+            };
+            let mtp_ring_ptr = self.mtp_state.idx_k_ring.contents().cast::<u8>();
+            let mtp_kv_k_ptr = self.mtp_state.kv_k.contents().cast::<u8>();
+            let mtp_kv_v_ptr = self.mtp_state.kv_v.contents().cast::<u8>();
+            let mtp_pool_ptr = self.mtp_state.idx_k_pooled.contents().cast::<u8>();
+
+            let (_hdr, file_bytes) = evon_kv::write_v2_streaming_0600(
+                &path,
+                self.model_fingerprint,
+                tag,
+                has_mtp,
+                pinned,
+                tokens,
+                expected_payload,
+                |sink| {
+                    unsafe {
+                        sink.write_all(std::slice::from_raw_parts(
+                            ssm_ptr,
+                            evon_kv::CHECKPOINT_SSM_BYTES as usize,
+                        ))?;
+                        sink.write_all(std::slice::from_raw_parts(
+                            conv_ptr,
+                            evon_kv::CHECKPOINT_CONV_BYTES as usize,
+                        ))?;
+                        sink.write_all(std::slice::from_raw_parts(
+                            ple_ptr,
+                            evon_kv::CHECKPOINT_PLE_CONV_BYTES as usize,
+                        ))?;
+                        sink.write_all(std::slice::from_raw_parts(
+                            ring_ptr,
+                            evon_kv::CHECKPOINT_QSA_RING_BYTES as usize,
+                        ))?;
+                        for qs in 0..n_qsa {
+                            for kh in 0..2 {
+                                let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
+                                sink.write_all(std::slice::from_raw_parts(
+                                    kv_k_ptr.add(off),
+                                    copy_kv_bytes,
+                                ))?;
+                            }
+                        }
+                        for qs in 0..n_qsa {
+                            for kh in 0..2 {
+                                let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
+                                sink.write_all(std::slice::from_raw_parts(
+                                    kv_v_ptr.add(off),
+                                    copy_kv_bytes,
+                                ))?;
+                            }
+                        }
+                        for qs in 0..n_qsa {
+                            let off = qs * s0_pool_layer_bytes;
+                            sink.write_all(std::slice::from_raw_parts(
+                                pool_ptr.add(off),
+                                copy_pool_bytes,
+                            ))?;
+                        }
+                        if has_mtp {
+                            sink.write_all(std::slice::from_raw_parts(
+                                h_prev_ptr,
+                                evon_kv::CHECKPOINT_MTP_H_PREV_BYTES as usize,
+                            ))?;
+                            sink.write_all(std::slice::from_raw_parts(
+                                mtp_ring_ptr,
+                                evon_kv::CHECKPOINT_MTP_RING_BYTES as usize,
+                            ))?;
+                            for kh in 0..2 {
+                                let off = kh * mtp_head_stride;
+                                sink.write_all(std::slice::from_raw_parts(
+                                    mtp_kv_k_ptr.add(off),
+                                    mtp_copy_kv_bytes,
+                                ))?;
+                            }
+                            for kh in 0..2 {
+                                let off = kh * mtp_head_stride;
+                                sink.write_all(std::slice::from_raw_parts(
+                                    mtp_kv_v_ptr.add(off),
+                                    mtp_copy_kv_bytes,
+                                ))?;
+                            }
+                            sink.write_all(std::slice::from_raw_parts(
+                                mtp_pool_ptr,
+                                mtp_copy_pool_bytes,
+                            ))?;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| MetalError::Runtime(format!("save EVONSNAP v2: {e}")))?;
+
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+            self.prefix_stats.last_save_ms = elapsed_ms;
+            if let Some(ref mut idx) = self.nvme_index {
+                idx.register(
+                    filename,
+                    evon_kv::NvmeCheckpointEntry {
+                        path,
+                        scope: scope.map(evon_kv::canonical_scope_tag),
+                        label: label.to_string(),
+                        tokens: tokens.to_vec(),
+                        has_mtp_kv: has_mtp,
+                        pinned,
+                        is_anchor,
+                        file_bytes,
+                        last_access: 0,
+                        created_ms: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0),
+                    },
+                );
+                self.prefix_stats.nvme_entries = idx.len();
+                self.prefix_stats.pinned_cartridges = idx.pinned_count();
+                self.prefix_stats.nvme_bytes = idx.total_disk_bytes();
+            }
+            Ok(file_bytes)
+        }
+
+        /// Streams an `EVONSNAP` v2 file directly from NVMe into `slots[0]` (+ `blk.40` MTP state
+        /// & `h_prev`), verifying CRC32 before committing and zeroing any stale dirty tails.
+        fn restore_slot0_checkpoint_nvme(
+            &mut self,
+            entry: &evon_kv::NvmeCheckpointEntry,
+        ) -> Result<usize, MetalError> {
+            let t0 = Instant::now();
+            let tag = self.kv_mode_tag();
+            let s0_max_ctx = self.slots[0].max_ctx;
+            let mtp_max_ctx = self.mtp_state.max_ctx;
+            let old_dirty_s0 = self
+                .slot0_dirty_tokens
+                .max(self.seq_pos.saturating_add(32))
+                .min(s0_max_ctx);
+            let old_dirty_mtp = self
+                .mtp_dirty_tokens
+                .max(self.mtp_pos.saturating_add(16))
+                .min(mtp_max_ctx);
+
+            let n_tok = entry.tokens.len();
+            let has_mtp = entry.has_mtp_kv;
+            let slot = &self.slots[0];
+            let elem = slot.kv_elem_bytes as usize;
+            let s0_kv_layer_bytes = 2 * s0_max_ctx * elem;
+            let s0_head_stride = s0_max_ctx * elem;
+            let s0_pool_layer_bytes = (s0_max_ctx / 4).max(1) * 256;
+            let copy_kv_bytes = n_tok * elem;
+            let copy_pool_bytes = (n_tok / 4) * 256;
+            let n_qsa = slot.n_qsa;
+
+            let mtp_n = n_tok - 1;
+            let mtp_head_stride = mtp_max_ctx * elem;
+            let mtp_copy_kv_bytes = mtp_n * elem;
+            let mtp_copy_pool_bytes = (mtp_n / 4) * 256;
+
+            let ssm_ptr = slot.ssm_state.contents().cast::<u8>();
+            let conv_a_ptr = slot.conv_a.contents().cast::<u8>();
+            let ple_ptr = slot.ple_conv_state.contents().cast::<u8>();
+            let ring_ptr = slot.idx_k_ring.contents().cast::<u8>();
+            let kv_k_ptr = slot.kv_k.contents().cast::<u8>();
+            let kv_v_ptr = slot.kv_v.contents().cast::<u8>();
+            let pool_ptr = slot.idx_k_pooled.contents().cast::<u8>();
+            let h_prev_ptr = unsafe {
+                self.batch
+                    .h_out_ring
+                    .contents()
+                    .cast::<u8>()
+                    .add(BATCH_MAX * 8192 * 4)
+            };
+            let mtp_ring_ptr = self.mtp_state.idx_k_ring.contents().cast::<u8>();
+            let mtp_kv_k_ptr = self.mtp_state.kv_k.contents().cast::<u8>();
+            let mtp_kv_v_ptr = self.mtp_state.kv_v.contents().cast::<u8>();
+            let mtp_pool_ptr = self.mtp_state.idx_k_pooled.contents().cast::<u8>();
+
+            let res = evon_kv::read_v2_streaming_verified(
+                &entry.path,
+                &self.model_fingerprint,
+                tag,
+                |src, _len| {
+                    unsafe {
+                        src.read_exact(std::slice::from_raw_parts_mut(
+                            ssm_ptr,
+                            evon_kv::CHECKPOINT_SSM_BYTES as usize,
+                        ))?;
+                        src.read_exact(std::slice::from_raw_parts_mut(
+                            conv_a_ptr,
+                            evon_kv::CHECKPOINT_CONV_BYTES as usize,
+                        ))?;
+                        src.read_exact(std::slice::from_raw_parts_mut(
+                            ple_ptr,
+                            evon_kv::CHECKPOINT_PLE_CONV_BYTES as usize,
+                        ))?;
+                        src.read_exact(std::slice::from_raw_parts_mut(
+                            ring_ptr,
+                            evon_kv::CHECKPOINT_QSA_RING_BYTES as usize,
+                        ))?;
+                        for qs in 0..n_qsa {
+                            for kh in 0..2 {
+                                let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
+                                src.read_exact(std::slice::from_raw_parts_mut(
+                                    kv_k_ptr.add(off),
+                                    copy_kv_bytes,
+                                ))?;
+                            }
+                        }
+                        for qs in 0..n_qsa {
+                            for kh in 0..2 {
+                                let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
+                                src.read_exact(std::slice::from_raw_parts_mut(
+                                    kv_v_ptr.add(off),
+                                    copy_kv_bytes,
+                                ))?;
+                            }
+                        }
+                        for qs in 0..n_qsa {
+                            let off = qs * s0_pool_layer_bytes;
+                            src.read_exact(std::slice::from_raw_parts_mut(
+                                pool_ptr.add(off),
+                                copy_pool_bytes,
+                            ))?;
+                        }
+                        if has_mtp {
+                            src.read_exact(std::slice::from_raw_parts_mut(
+                                h_prev_ptr,
+                                evon_kv::CHECKPOINT_MTP_H_PREV_BYTES as usize,
+                            ))?;
+                            src.read_exact(std::slice::from_raw_parts_mut(
+                                mtp_ring_ptr,
+                                evon_kv::CHECKPOINT_MTP_RING_BYTES as usize,
+                            ))?;
+                            for kh in 0..2 {
+                                let off = kh * mtp_head_stride;
+                                src.read_exact(std::slice::from_raw_parts_mut(
+                                    mtp_kv_k_ptr.add(off),
+                                    mtp_copy_kv_bytes,
+                                ))?;
+                            }
+                            for kh in 0..2 {
+                                let off = kh * mtp_head_stride;
+                                src.read_exact(std::slice::from_raw_parts_mut(
+                                    mtp_kv_v_ptr.add(off),
+                                    mtp_copy_kv_bytes,
+                                ))?;
+                            }
+                            src.read_exact(std::slice::from_raw_parts_mut(
+                                mtp_pool_ptr,
+                                mtp_copy_pool_bytes,
+                            ))?;
+                        }
+                    }
+                    Ok(())
+                },
+            );
+
+            let (hdr, tokens) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(ref mut idx) = self.nvme_index {
+                        idx.remove_by_path(&entry.path);
+                    }
+                    self.reset_slot(0);
+                    return Err(MetalError::Runtime(format!(
+                        "corrupt EVONSNAP v2 dropped: {e}"
+                    )));
+                }
+            };
+
+            // Zero any previously dirty tail beyond the restored range so zero stale bytes remain.
+            unsafe {
+                if old_dirty_s0 > n_tok {
+                    let z_len = (old_dirty_s0.min(s0_max_ctx) - n_tok) * elem;
+                    let zp_start = n_tok / 4;
+                    let zp_end = old_dirty_s0.min(s0_max_ctx).div_ceil(4);
+                    let zp_len = zp_end.saturating_sub(zp_start) * 256;
+                    for qs in 0..n_qsa {
+                        for kh in 0..2 {
+                            let off = qs * s0_kv_layer_bytes + kh * s0_head_stride + n_tok * elem;
+                            std::ptr::write_bytes(kv_k_ptr.add(off), 0, z_len);
+                            std::ptr::write_bytes(kv_v_ptr.add(off), 0, z_len);
+                        }
+                        if zp_len > 0 {
+                            let poff = qs * s0_pool_layer_bytes + zp_start * 256;
+                            std::ptr::write_bytes(pool_ptr.add(poff), 0, zp_len);
+                        }
+                    }
+                }
+                if hdr.has_mtp_kv && old_dirty_mtp > mtp_n {
+                    let z_len = (old_dirty_mtp.min(mtp_max_ctx) - mtp_n) * elem;
+                    let zp_start = mtp_n / 4;
+                    let zp_end = old_dirty_mtp.min(mtp_max_ctx).div_ceil(4);
+                    let zp_len = zp_end.saturating_sub(zp_start) * 256;
+                    for kh in 0..2 {
+                        let off = kh * mtp_head_stride + mtp_n * elem;
+                        std::ptr::write_bytes(mtp_kv_k_ptr.add(off), 0, z_len);
+                        std::ptr::write_bytes(mtp_kv_v_ptr.add(off), 0, z_len);
+                    }
+                    if zp_len > 0 {
+                        std::ptr::write_bytes(mtp_pool_ptr.add(zp_start * 256), 0, zp_len);
+                    }
+                } else if !hdr.has_mtp_kv {
+                    self.mtp_state.reset();
+                }
+            }
+
+            self.slots[0].conv_flip = false;
+            self.slot0_dirty_tokens = n_tok;
+            self.mtp_dirty_tokens = if hdr.has_mtp_kv { mtp_n } else { 0 };
+            self.seq_pos = n_tok;
+            self.mtp_pos = if hdr.has_mtp_kv { mtp_n } else { 0 };
+            self.mtp_sync_toks.clear();
+            self.mtp_sync_h.clear();
+            self.live_h_prev_valid = false;
+            self.slot_histories[0] = tokens.iter().map(|&t| t as i32).collect();
+
+            self.prefix_stats.last_restore_ms = t0.elapsed().as_secs_f64() * 1e3;
+            Ok(n_tok)
+        }
+
+        /// Eagerly pre-warms starter/custom prefix cartridges into pinned `EVONSNAP` v2 files on
+        /// NVMe SSD so brand-new user sessions start with `< 2 s` TTFT from request #1.
+        pub fn warmup_prefixes(
+            &mut self,
+            specs: &[WarmupPrefixSpec],
+        ) -> Result<Vec<WarmupReport>, MetalError> {
+            let mut reports = Vec::with_capacity(specs.len());
+            if self.nvme_index.is_none() || self.paged_kv.is_some() {
+                for spec in specs {
+                    reports.push(WarmupReport {
+                        name: spec.name.clone(),
+                        cached_tokens: 0,
+                        source: "skipped_short",
+                        elapsed_ms: 0.0,
+                        file_bytes: 0,
+                    });
+                }
+                return Ok(reports);
+            }
+
+            for spec in specs {
+                let t0 = Instant::now();
+                let aligned = (spec.tokens.len().min(self.max_ctx.saturating_sub(1))) & !63;
+                if aligned < evon_kv::PAGE_TOKENS {
+                    reports.push(WarmupReport {
+                        name: spec.name.clone(),
+                        cached_tokens: 0,
+                        source: "skipped_short",
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                        file_bytes: 0,
+                    });
+                    continue;
+                }
+                let prefix = &spec.tokens[..aligned];
+                let existing = self
+                    .nvme_index
+                    .as_ref()
+                    .and_then(|idx| idx.find_exact(prefix, None, true).cloned());
+                if let Some(ent) = existing {
+                    reports.push(WarmupReport {
+                        name: spec.name.clone(),
+                        cached_tokens: aligned,
+                        source: "nvme_cached",
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                        file_bytes: ent.file_bytes,
+                    });
+                    continue;
+                }
+
+                // Compile from longest available matching prefix (saves startup GPU time!).
+                let start_off = if let Some(lcp) = self
+                    .nvme_index
+                    .as_mut()
+                    .and_then(|idx| idx.find_lcp_key(prefix, None, true, true))
+                {
+                    self.restore_slot0_checkpoint_nvme(&lcp).unwrap_or(0)
+                } else {
+                    self.reset_slot(0);
+                    0
+                };
+                self.prefill_chunks_range(prefix, start_off, true, BatchLogitsMode::None)?;
+                let file_bytes =
+                    self.save_slot0_checkpoint_nvme(prefix, true, None, &spec.name, true, true)?;
+                self.reset_slot(0);
+                reports.push(WarmupReport {
+                    name: spec.name.clone(),
+                    cached_tokens: aligned,
+                    source: "compiled_to_nvme",
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                    file_bytes,
+                });
+            }
+            Ok(reports)
+        }
+
+        /// Runs double-buffered async `B=32` prefill chunks over `tokens[start_off..tokens.len()]`.
+        fn prefill_chunks_range(
+            &mut self,
+            tokens: &[u32],
+            start_off: usize,
+            sync_mtp: bool,
+            last_logits_mode: BatchLogitsMode,
+        ) -> Result<(), MetalError> {
+            let mut inflight: [Option<metal::CommandBuffer>; 2] = [None, None];
+            let mut chunk_idx = 0usize;
+            let mut off = start_off;
+            while off < tokens.len() {
+                let slot = chunk_idx & 1;
+                if let Some(prev) = inflight[slot].take() {
+                    prev.wait_until_completed();
+                    ensure_cb_completed(&prev, "prefill_chunks_range")?;
+                }
+                let nb = (tokens.len() - off).min(BATCH_MAX);
+                let is_last = off + nb == tokens.len();
+                let chunk = &tokens[off..off + nb];
+                for &tok in chunk {
+                    self.slot_histories[0].push(tok as i32);
+                }
+                self.batch.write_token_ids_slot(slot, chunk);
+                for b in 0..nb {
+                    let pe = self.gather_ple(off + b)?;
+                    self.batch.write_ple_emb_slot(slot, b, &pe);
+                }
+                let cb = self.ctx.queue().new_command_buffer();
+                let enc =
+                    cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+                let pt_buf = self.slots[0].page_table.clone();
+                let paged_arg = self.paged_kv.as_ref().map(|p| (p, pt_buf.as_ref()));
+                self.slots[0].encode_full_40l_forward_batch_paged(
+                    &self.ctx,
+                    enc,
+                    &self.batch,
+                    &self.weights_buf,
+                    &self.layer_descs,
+                    &self.qsa_layers,
+                    self.ple_offsets.as_ref(),
+                    &self.head,
+                    nb,
+                    off as u32,
+                    self.meta.rope_sections,
+                    self.meta.rope_freq_base,
+                    self.meta.indexer_top_k as u32,
+                    self.meta.indexer_kpool as u32,
+                    self.meta.n_expert as u32,
+                    self.meta.n_expert_used as u32,
+                    self.meta.rms_eps,
+                    0,
+                    if is_last {
+                        last_logits_mode
+                    } else {
+                        BatchLogitsMode::None
+                    },
+                    slot,
+                    false,
+                    false,
+                    paged_arg,
+                );
+                enc.end_encoding();
+
+                // Sync blk.40 MTP KV cache in the same chunk command buffer using a blit to stage h_in
+                if sync_mtp && off == 0 && nb >= 2 {
+                    let m_len = nb - 1;
+                    self.mtp_batch.write_token_ids_slot(slot, &chunk[1..nb]);
+                    let blit = cb.new_blit_command_encoder();
+                    blit.copy_from_buffer(
+                        &self.batch.h_out_ring,
+                        0,
+                        &self.mtp_batch.h_in_batch,
+                        0,
+                        (m_len * 8192 * 4) as u64,
+                    );
+                    blit.end_encoding();
+                    let enc_m =
+                        cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+                    self.mtp_state.encode_mtp_batch(
+                        &self.ctx,
+                        enc_m,
+                        &self.mtp_batch,
+                        &self.weights_buf,
+                        &self.mtp_offsets,
+                        &self.head,
+                        (self.mtp_batch.token_ids_buf(slot), 0),
+                        (&self.mtp_batch.h_in_batch, 0),
+                        (&self.mtp_batch.argmax_out, 0),
+                        m_len,
+                        0,
+                        self.meta.rope_sections,
+                        self.meta.rope_freq_base,
+                        self.meta.indexer_top_k as u32,
+                        self.meta.indexer_kpool as u32,
+                        self.meta.n_expert as u32,
+                        self.meta.n_expert_used as u32,
+                        self.meta.n_ff_exp as u32,
+                        self.meta.rms_eps,
+                        0,
+                        false,
+                        self.meta.n_vocab,
+                    );
+                    enc_m.end_encoding();
+                    self.mtp_pos = m_len;
+                    self.mtp_dirty_tokens = self.mtp_dirty_tokens.max(self.mtp_pos);
+                } else if sync_mtp && off > 0 {
+                    self.mtp_batch.write_token_ids_slot(slot, chunk);
+                    let blit = cb.new_blit_command_encoder();
+                    blit.copy_from_buffer(
+                        &self.batch.h_out_ring,
+                        (BATCH_MAX * 8192 * 4) as u64,
+                        &self.mtp_batch.h_in_batch,
+                        0,
+                        8192 * 4,
+                    );
+                    if nb > 1 {
+                        blit.copy_from_buffer(
+                            &self.batch.h_out_ring,
+                            0,
+                            &self.mtp_batch.h_in_batch,
+                            8192 * 4,
+                            ((nb - 1) * 8192 * 4) as u64,
+                        );
+                    }
+                    blit.end_encoding();
+                    let enc_m =
+                        cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+                    self.mtp_state.encode_mtp_batch(
+                        &self.ctx,
+                        enc_m,
+                        &self.mtp_batch,
+                        &self.weights_buf,
+                        &self.mtp_offsets,
+                        &self.head,
+                        (self.mtp_batch.token_ids_buf(slot), 0),
+                        (&self.mtp_batch.h_in_batch, 0),
+                        (&self.mtp_batch.argmax_out, 0),
+                        nb,
+                        (off - 1) as u32,
+                        self.meta.rope_sections,
+                        self.meta.rope_freq_base,
+                        self.meta.indexer_top_k as u32,
+                        self.meta.indexer_kpool as u32,
+                        self.meta.n_expert as u32,
+                        self.meta.n_expert_used as u32,
+                        self.meta.n_ff_exp as u32,
+                        self.meta.rms_eps,
+                        0,
+                        false,
+                        self.meta.n_vocab,
+                    );
+                    enc_m.end_encoding();
+                    self.mtp_pos = off - 1 + nb;
+                    self.mtp_dirty_tokens = self.mtp_dirty_tokens.max(self.mtp_pos);
+                }
+
+                // Keep h_target[off + nb - 1] in slot BATCH_MAX (`h_prev`)
+                let blit_prev = cb.new_blit_command_encoder();
+                blit_prev.copy_from_buffer(
+                    &self.batch.h_out_ring,
+                    ((nb - 1) * 8192 * 4) as u64,
+                    &self.batch.h_out_ring,
+                    (BATCH_MAX * 8192 * 4) as u64,
+                    8192 * 4,
+                );
+                blit_prev.end_encoding();
+
+                cb.commit();
+                inflight[slot] = Some(cb.to_owned());
+                off += nb;
+                self.slot0_dirty_tokens = self.slot0_dirty_tokens.max(off);
+                chunk_idx += 1;
+            }
+            for slot_cb in &mut inflight {
+                if let Some(cb) = slot_cb.take() {
+                    cb.wait_until_completed();
+                    ensure_cb_completed(&cb, "prefill_chunks_range_drain")?;
+                }
+            }
+            Ok(())
+        }
+
         /// Resets recurrent and KV cache state for a single concurrent slot.
         pub fn reset_slot(&mut self, slot_id: usize) {
             assert!(slot_id < self.slots.len(), "slot_id out of range");
@@ -948,6 +1807,9 @@ mod macos {
                 self.mtp_sync_toks.clear();
                 self.mtp_sync_h.clear();
                 self.live_h_prev_valid = false;
+                self.slot0_dirty_tokens = 0;
+                self.mtp_dirty_tokens = 0;
+                self.last_live_scope = None;
             }
         }
 
@@ -1172,6 +2034,7 @@ mod macos {
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
+            ensure_cb_completed(cb, "step_multislot")?;
 
             let mut out = Vec::with_capacity(logit_slots.len());
             for (out_i, &slot_id) in logit_slots.iter().enumerate() {
@@ -1212,6 +2075,18 @@ mod macos {
             tokens: &[u32],
             sync_mtp: bool,
         ) -> Result<PrefillStats, MetalError> {
+            self.prefill_tokens_scoped(tokens, sync_mtp, None, None)
+        }
+
+        /// Scoped batched prefill integrating in-place live reuse, bounded NVMe `EVONSNAP` v2
+        /// LCP restore, automatic System+Tools anchor promotion, and pre-`<think>` checkpointing.
+        pub fn prefill_tokens_scoped(
+            &mut self,
+            tokens: &[u32],
+            sync_mtp: bool,
+            cache_scope: Option<&str>,
+            user_anchor_tokens: Option<usize>,
+        ) -> Result<PrefillStats, MetalError> {
             if tokens.is_empty() {
                 return Err(MetalError::Runtime("empty prompt".into()));
             }
@@ -1222,7 +2097,13 @@ mod macos {
                     self.max_ctx
                 )));
             }
-            let can_reuse_prefix = self.live_h_prev_valid
+            let scope_matches_live = match (&self.last_live_scope, cache_scope) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            };
+            let can_reuse_prefix = scope_matches_live
+                && self.live_h_prev_valid
                 && self.seq_pos > 0
                 && self.seq_pos < tokens.len()
                 && self.slot_histories[0].len() == self.seq_pos
@@ -1236,188 +2117,121 @@ mod macos {
                 if sync_mtp && !self.mtp_sync_toks.is_empty() {
                     self.flush_mtp_sync_chunks(1);
                 }
+                self.prefix_stats.cache_hits_total += 1;
+                self.prefix_stats.cached_tokens_total += self.seq_pos as u64;
                 self.seq_pos
             } else {
-                self.reset_slot(0);
-                0
+                // Attempt LCP restore from bounded NVMe EVONSNAP v2 index (strictly C < tokens.len()).
+                let lcp_opt = if self.paged_kv.is_none() {
+                    self.nvme_index
+                        .as_mut()
+                        .and_then(|idx| idx.find_lcp_key(tokens, cache_scope, sync_mtp, true))
+                } else {
+                    None
+                };
+                if let Some(entry) = lcp_opt {
+                    match self.restore_slot0_checkpoint_nvme(&entry) {
+                        Ok(restored) => {
+                            self.prefix_stats.cache_hits_total += 1;
+                            self.prefix_stats.cached_tokens_total += restored as u64;
+                            restored
+                        }
+                        Err(_) => {
+                            self.reset_slot(0);
+                            0
+                        }
+                    }
+                } else {
+                    self.reset_slot(0);
+                    0
+                }
             };
             self.live_h_prev_valid = false;
             let extra = tokens.len() - cached_tokens;
             self.ensure_slot_writable_pages(0, cached_tokens, tokens.len())?;
             self.slot_histories[0].reserve(extra + 64);
 
-            // Double-buffered async prefill pipeline (in-flight = 2): overlaps CPU PLE gather
-            // and command-buffer encoding of chunk `i` with GPU execution of chunk `i - 1`.
-            let mut inflight: [Option<metal::CommandBuffer>; 2] = [None, None];
-            let mut chunk_idx = 0usize;
-            let mut off = cached_tokens;
-            while off < tokens.len() {
-                let slot = chunk_idx & 1;
-                if let Some(prev) = inflight[slot].take() {
-                    prev.wait_until_completed();
-                }
-                let nb = (tokens.len() - off).min(BATCH_MAX);
-                let is_last = off + nb == tokens.len();
-                let chunk = &tokens[off..off + nb];
-                for &tok in chunk {
-                    self.slot_histories[0].push(tok as i32);
-                }
-                self.batch.write_token_ids_slot(slot, chunk);
-                for b in 0..nb {
-                    let pe = self.gather_ple(off + b)?;
-                    self.batch.write_ple_emb_slot(slot, b, &pe);
-                }
-                let cb = self.ctx.queue().new_command_buffer();
-                let enc =
-                    cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                let pt_buf = self.slots[0].page_table.clone();
-                let paged_arg = self.paged_kv.as_ref().map(|p| (p, pt_buf.as_ref()));
-                self.slots[0].encode_full_40l_forward_batch_paged(
-                    &self.ctx,
-                    enc,
-                    &self.batch,
-                    &self.weights_buf,
-                    &self.layer_descs,
-                    &self.qsa_layers,
-                    self.ple_offsets.as_ref(),
-                    &self.head,
-                    nb,
-                    off as u32,
-                    self.meta.rope_sections,
-                    self.meta.rope_freq_base,
-                    self.meta.indexer_top_k as u32,
-                    self.meta.indexer_kpool as u32,
-                    self.meta.n_expert as u32,
-                    self.meta.n_expert_used as u32,
-                    self.meta.rms_eps,
-                    0,
-                    if is_last {
-                        BatchLogitsMode::LastOnly
-                    } else {
-                        BatchLogitsMode::None
-                    },
-                    slot,
+            // Capture checkpoints strictly on 64-token (`2 * BATCH_MAX`) phase boundaries so
+            // resumed prefill executes the exact same B=32 chunk sequence (diff_bits == 0).
+            let c_end = (tokens.len() - 1) & !63;
+            let capture_enabled = self.paged_kv.is_none() && self.nvme_index.is_some();
+            let c_sys = if capture_enabled {
+                user_anchor_tokens
+                    .map(|u| (u & !63).min(c_end))
+                    .filter(|&c| c >= evon_kv::PAGE_TOKENS && c > cached_tokens)
+            } else {
+                None
+            };
+            let need_sys_capture = c_sys.is_some_and(|c| {
+                self.nvme_index
+                    .as_ref()
+                    .is_some_and(|idx| idx.find_exact(&tokens[..c], None, sync_mtp).is_none())
+            });
+            let need_end_capture = capture_enabled
+                && cache_scope.is_some()
+                && c_end >= evon_kv::PAGE_TOKENS
+                && c_end > cached_tokens
+                && self.nvme_index.as_ref().is_some_and(|idx| {
+                    idx.find_exact(&tokens[..c_end], cache_scope, sync_mtp)
+                        .is_none()
+                });
+
+            let mut cur = cached_tokens;
+            if let (true, Some(cs)) = (need_sys_capture, c_sys) {
+                self.prefill_chunks_range(&tokens[..cs], cur, sync_mtp, BatchLogitsMode::None)?;
+                cur = cs;
+                let _ = self.save_slot0_checkpoint_nvme(
+                    &tokens[..cs],
+                    sync_mtp,
+                    None,
+                    "auto-sys",
                     false,
+                    true,
+                );
+            }
+            if need_end_capture && c_end > cur {
+                self.prefill_chunks_range(&tokens[..c_end], cur, sync_mtp, BatchLogitsMode::None)?;
+                cur = c_end;
+                let is_scope_anchor =
+                    self.nvme_index
+                        .as_ref()
+                        .zip(cache_scope)
+                        .is_some_and(|(idx, sc)| {
+                            let want_sc = evon_kv::canonical_scope_tag(sc);
+                            let scope_anchors: Vec<usize> = idx
+                                .entries()
+                                .filter(|e| {
+                                    !e.pinned
+                                        && e.is_anchor
+                                        && e.scope.as_deref() == Some(want_sc.as_str())
+                                })
+                                .map(|e| e.tokens.len())
+                                .collect();
+                            if scope_anchors.is_empty() {
+                                true
+                            } else {
+                                let first = *scope_anchors.iter().min().unwrap();
+                                c_end >= first + 2048
+                                    && scope_anchors.iter().all(|&a| c_end.abs_diff(a) >= 2048)
+                            }
+                        });
+                let label = if is_scope_anchor { "anchor" } else { "tail" };
+                let _ = self.save_slot0_checkpoint_nvme(
+                    &tokens[..c_end],
+                    sync_mtp,
+                    cache_scope,
+                    label,
                     false,
-                    paged_arg,
+                    is_scope_anchor,
                 );
-                enc.end_encoding();
-
-                // Sync blk.40 MTP KV cache in the same chunk command buffer using a blit to stage h_in
-                if sync_mtp && off == 0 && nb >= 2 {
-                    let m_len = nb - 1;
-                    self.mtp_batch.write_token_ids_slot(slot, &chunk[1..nb]);
-                    let blit = cb.new_blit_command_encoder();
-                    blit.copy_from_buffer(
-                        &self.batch.h_out_ring,
-                        0,
-                        &self.mtp_batch.h_in_batch,
-                        0,
-                        (m_len * 8192 * 4) as u64,
-                    );
-                    blit.end_encoding();
-                    let enc_m =
-                        cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                    self.mtp_state.encode_mtp_batch(
-                        &self.ctx,
-                        enc_m,
-                        &self.mtp_batch,
-                        &self.weights_buf,
-                        &self.mtp_offsets,
-                        &self.head,
-                        (self.mtp_batch.token_ids_buf(slot), 0),
-                        (&self.mtp_batch.h_in_batch, 0),
-                        (&self.mtp_batch.argmax_out, 0),
-                        m_len,
-                        0,
-                        self.meta.rope_sections,
-                        self.meta.rope_freq_base,
-                        self.meta.indexer_top_k as u32,
-                        self.meta.indexer_kpool as u32,
-                        self.meta.n_expert as u32,
-                        self.meta.n_expert_used as u32,
-                        self.meta.n_ff_exp as u32,
-                        self.meta.rms_eps,
-                        0,
-                        false,
-                        self.meta.n_vocab,
-                    );
-                    enc_m.end_encoding();
-                    self.mtp_pos = m_len;
-                } else if sync_mtp && off > 0 {
-                    self.mtp_batch.write_token_ids_slot(slot, chunk);
-                    let blit = cb.new_blit_command_encoder();
-                    blit.copy_from_buffer(
-                        &self.batch.h_out_ring,
-                        (BATCH_MAX * 8192 * 4) as u64,
-                        &self.mtp_batch.h_in_batch,
-                        0,
-                        8192 * 4,
-                    );
-                    if nb > 1 {
-                        blit.copy_from_buffer(
-                            &self.batch.h_out_ring,
-                            0,
-                            &self.mtp_batch.h_in_batch,
-                            8192 * 4,
-                            ((nb - 1) * 8192 * 4) as u64,
-                        );
-                    }
-                    blit.end_encoding();
-                    let enc_m =
-                        cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                    self.mtp_state.encode_mtp_batch(
-                        &self.ctx,
-                        enc_m,
-                        &self.mtp_batch,
-                        &self.weights_buf,
-                        &self.mtp_offsets,
-                        &self.head,
-                        (self.mtp_batch.token_ids_buf(slot), 0),
-                        (&self.mtp_batch.h_in_batch, 0),
-                        (&self.mtp_batch.argmax_out, 0),
-                        nb,
-                        (off - 1) as u32,
-                        self.meta.rope_sections,
-                        self.meta.rope_freq_base,
-                        self.meta.indexer_top_k as u32,
-                        self.meta.indexer_kpool as u32,
-                        self.meta.n_expert as u32,
-                        self.meta.n_expert_used as u32,
-                        self.meta.n_ff_exp as u32,
-                        self.meta.rms_eps,
-                        0,
-                        false,
-                        self.meta.n_vocab,
-                    );
-                    enc_m.end_encoding();
-                    self.mtp_pos = off - 1 + nb;
-                }
-
-                // Keep h_target[off + nb - 1] in slot BATCH_MAX (`h_prev`)
-                let blit_prev = cb.new_blit_command_encoder();
-                blit_prev.copy_from_buffer(
-                    &self.batch.h_out_ring,
-                    ((nb - 1) * 8192 * 4) as u64,
-                    &self.batch.h_out_ring,
-                    (BATCH_MAX * 8192 * 4) as u64,
-                    8192 * 4,
-                );
-                blit_prev.end_encoding();
-
-                cb.commit();
-                inflight[slot] = Some(cb.to_owned());
-                off += nb;
-                chunk_idx += 1;
             }
-            for slot_cb in &mut inflight {
-                if let Some(cb) = slot_cb.take() {
-                    cb.wait_until_completed();
-                }
-            }
+
+            self.prefill_chunks_range(tokens, cur, sync_mtp, BatchLogitsMode::LastOnly)?;
 
             self.seq_pos = tokens.len();
+            self.slot0_dirty_tokens = self.slot0_dirty_tokens.max(self.seq_pos);
             self.live_h_prev_valid = true;
+            self.last_live_scope = cache_scope.map(str::to_string);
             let logits = self.batch.read_logits_slot(0);
             let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
             let prefill_tok_s = (extra as f64) / (prefill_ms / 1e3).max(1e-9);
@@ -1476,6 +2290,7 @@ mod macos {
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
+            ensure_cb_completed(cb, "decode_token")?;
             self.copy_h_slot_to_prev(0);
             self.seq_pos += 1;
             self.live_h_prev_valid = true;
@@ -1528,6 +2343,7 @@ mod macos {
             enc.end_encoding();
             cb.commit();
             cb.wait_until_completed();
+            ensure_cb_completed(cb, "decode_token_argmax")?;
             self.copy_h_slot_to_prev(0);
             self.seq_pos += 1;
             self.live_h_prev_valid = true;
@@ -1902,6 +2718,19 @@ mod macos {
             &mut self,
             prompt_tokens: &[u32],
             opts: &GenerateOptions,
+            on_token: impl FnMut(u32, &str),
+        ) -> Result<GenerateOutput, MetalError> {
+            self.generate_with_scope_and_callback(prompt_tokens, opts, None, None, on_token)
+        }
+
+        /// Scoped generation using NVMe-backed LCP prefix restore, auto System+Tools anchors,
+        /// and pre-`<think>` checkpoint capture.
+        pub fn generate_with_scope_and_callback(
+            &mut self,
+            prompt_tokens: &[u32],
+            opts: &GenerateOptions,
+            cache_scope: Option<&str>,
+            user_anchor_tokens: Option<usize>,
             mut on_token: impl FnMut(u32, &str),
         ) -> Result<GenerateOutput, MetalError> {
             if opts.presence_penalty != 0.0 {
@@ -1914,7 +2743,12 @@ mod macos {
             if opts.temperature <= 0.0 && draft_k > 0 {
                 self.reset_frspec_shortlist(prompt_tokens);
             }
-            let pf = self.prefill_tokens_ex(prompt_tokens, draft_k > 0)?;
+            let pf = self.prefill_tokens_scoped(
+                prompt_tokens,
+                draft_k > 0,
+                cache_scope,
+                user_anchor_tokens,
+            )?;
             let mut rng = opts.seed.unwrap_or_else(|| {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -2110,6 +2944,7 @@ mod macos {
                         enc.end_encoding();
                         cb.commit();
                         cb.wait_until_completed();
+                        ensure_cb_completed(cb, "generate_single_step")?;
                         self.mtp_sync_toks.push(last_tok);
                         self.mtp_sync_h
                             .extend_from_slice(&self.copy_prev_h_to_slice());
@@ -2192,6 +3027,7 @@ mod macos {
                     enc.end_encoding();
                     cb.commit();
                     cb.wait_until_completed();
+                    ensure_cb_completed(cb, "generate_mtp_verify")?;
 
                     // 3. Exact greedy or lossless rejection sampling verification
                     let mut n_acc = 0usize;

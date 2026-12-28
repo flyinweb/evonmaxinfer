@@ -8,7 +8,7 @@ use clap::Parser;
 use evon_core::{MemoryBudget, Qwen4Config};
 use evon_server::{
     build_router, AppState, InferenceBackend, KeyStore, MockBackend, RequestScheduler,
-    SchedulerConfig, ServerMetrics, SidecarBackend,
+    SchedulerConfig, ServerMetrics, SidecarBackend, TtftConfig, TtftFramework,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -58,9 +58,34 @@ struct Args {
     /// Optional JSON file storing issued key metadata and SHA-256 digests (`0o600`).
     #[arg(long, env = "EVON_KEYS_FILE")]
     keys_file: Option<PathBuf>,
+    /// Comma-separated TTFT agent framework presets to enable (`all`, `none`, or IDs).
+    #[arg(
+        long,
+        default_value = "pi-agent,deepseek-harness,evonwork",
+        env = "EVON_TTFT_PRESETS"
+    )]
+    ttft_presets: String,
+    /// Optional declarative JSON manifest declaring custom TTFT cartridges.
+    #[arg(long, env = "EVON_TTFT_CONFIG")]
+    ttft_config: Option<PathBuf>,
+    /// Disable eager startup cartridge pre-compilation (keeps NVMe index/auto-anchors).
+    #[arg(long, default_value_t = false, env = "EVON_NO_TTFT_WARMUP")]
+    no_ttft_warmup: bool,
+    /// Directory storing `EVONSNAP` v2 NVMe checkpoints (defaults to `$HOME/.cache/evonmaxinfer/ttft_v2`).
+    #[arg(long, env = "EVON_TTFT_CACHE_DIR")]
+    ttft_cache_dir: Option<PathBuf>,
+    /// Maximum NVMe SSD pool size in GiB for `EVONSNAP` v2 cartridges/checkpoints.
+    #[arg(long, default_value_t = 20.0, env = "EVON_TTFT_SSD_GB")]
+    ttft_ssd_gb: f64,
     /// Print effective JSON configuration and exit (code-agent friendly introspection).
     #[arg(long)]
     print_config_json: bool,
+}
+
+fn default_ttft_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".cache").join("evonmaxinfer").join("ttft_v2"))
 }
 
 async fn shutdown_signal(scheduler: Arc<RequestScheduler>) {
@@ -108,6 +133,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_queue_depth: args.max_queue_depth,
         queue_timeout_ms: args.queue_timeout_ms,
     };
+    let enabled_presets: Vec<String> = args
+        .ttft_presets
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .map(str::to_string)
+        .collect();
+    let cache_dir = args.ttft_cache_dir.clone().or_else(|| {
+        args.model_dir
+            .as_ref()
+            .and_then(|_| default_ttft_cache_dir())
+    });
+    let max_ssd_bytes = (args.ttft_ssd_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64;
+    let ttft_cfg = TtftConfig {
+        enabled_presets,
+        manifest_path: args.ttft_config.clone(),
+        cache_dir,
+        max_ssd_bytes,
+        eager_warmup: !args.no_ttft_warmup,
+    };
+    let ttft = Arc::new(TtftFramework::from_config(ttft_cfg)?);
     let key_store = KeyStore::new(args.admin_key.as_deref(), args.keys_file)?;
 
     if args.print_config_json {
@@ -122,6 +168,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "auth_enabled": key_store.auth_enabled(),
             "sidecar_configured": args.sidecar_url.is_some(),
             "native_model_dir_configured": args.model_dir.is_some(),
+            "ttft": {
+                "enabled_presets": ttft.config().enabled_presets,
+                "eager_warmup": ttft.config().eager_warmup,
+                "max_ssd_bytes": ttft.config().max_ssd_bytes,
+                "configured_cartridges": ttft.startup_cartridges().len(),
+            },
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -131,12 +183,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend: Arc<dyn InferenceBackend> = if let Some(dir) = args.model_dir {
         #[cfg(target_os = "macos")]
         {
-            let nb = evon_server::NativeMetalBackend::load_concurrent(
+            let nb = evon_server::NativeMetalBackend::load_with_ttft(
                 dir,
                 args.model.clone(),
                 args.max_ctx,
                 evon_core::QsaKvMode::HadamardQ4_0,
                 sched_cfg.effective_max_concurrent(),
+                Arc::clone(&ttft),
             )?;
             if active_shard_bytes == 0 {
                 active_shard_bytes = nb.active_shard_bytes();
@@ -164,6 +217,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         metrics: Arc::new(ServerMetrics::default()),
         scheduler: Arc::clone(&scheduler),
         key_store,
+        ttft,
     };
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;

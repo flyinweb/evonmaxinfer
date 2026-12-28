@@ -47,9 +47,14 @@ pub use batch::{BatchLogitsMode, BatchSlotRun, BATCH_MAX, MAX_LOGITS_SLOTS, SNAP
 pub use scheduler::{BatchStepPlan, BatchTokenEntry, ContinuousBatchScheduler, SeqPhase, SeqSlot};
 
 #[cfg(target_os = "macos")]
-pub use engine::{GenerateOptions, GenerateOutput, PrefillStats, Qwen4NativeEngine};
+pub use engine::{
+    GenerateOptions, GenerateOutput, PrefillStats, PrefixCacheConfig, PrefixCacheStats,
+    Qwen4NativeEngine, WarmupPrefixSpec, WarmupReport,
+};
 #[cfg(target_os = "macos")]
-pub use mega::{command_buffer_gpu_seconds, MegaPipelines, ZeroCopyMmapView};
+pub use mega::{
+    command_buffer_gpu_seconds, MegaPipelines, ShardWeights, WeightSource, ZeroCopyMmapView,
+};
 #[cfg(target_os = "macos")]
 pub use moe::{
     build_persistent_moe_source, moe_scratch_layout, MoeDownMergeArgs, MoeGateUpArgs,
@@ -67,6 +72,54 @@ pub use qwen4::{
     QsaPrepArgs, QsaPrepBatchArgs, QsaProjArgs, QsaRingSnapArgs, QsaSelBatchArgs, Qwen4MetalState,
     RecurrentPrefixCache, RouterShexpArgs, SsmOutEvdnArgs, TokEmbdArgs,
 };
+
+/// Phase-1 bare-metal Apple Silicon GPU specialization profiles (`0` new PSOs, bit-exact).
+/// Performance is strictly #1 — zero generic fallback overhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipProfile {
+    /// Apple M2 Max (`38` GPU cores, `48 MiB` SLC, `346.48 GB/s` measured read-only DRAM ceiling).
+    M2Max38c,
+    /// Apple M1 Pro (`14` GPU cores, `24 MiB` SLC, `16 GiB` physical RAM reference MacBook Pro).
+    M1Pro14c,
+}
+
+impl ChipProfile {
+    /// Detects the active Phase-1 profile from the Metal device name, honoring optional
+    /// `EVON_CHIP_PROFILE=m2max|m1pro` for cross-profile A/B benchmarking.
+    #[must_use]
+    pub fn detect(device_name: &str) -> Self {
+        if let Ok(ov) = std::env::var("EVON_CHIP_PROFILE") {
+            match ov.trim().to_ascii_lowercase().as_str() {
+                "m2max" | "m2-max" | "m2max38c" => return Self::M2Max38c,
+                "m1pro" | "m1-pro" | "m1pro14c" => return Self::M1Pro14c,
+                _ => {}
+            }
+        }
+        if device_name.contains("M1 Pro") {
+            Self::M1Pro14c
+        } else {
+            Self::M2Max38c
+        }
+    }
+
+    /// Returns the short canonical label for telemetry and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::M2Max38c => "m2max-38c",
+            Self::M1Pro14c => "m1pro-14c",
+        }
+    }
+
+    /// Returns the wave-aligned threadgroup count for `blk.40` MTP `Q4_K` `moe_dn`.
+    #[must_use]
+    pub const fn mtp_moe_dn_ng(self) -> u64 {
+        match self {
+            Self::M2Max38c => 76,
+            Self::M1Pro14c => 56,
+        }
+    }
+}
 
 /// Errors returned by Metal initialization, shader compilation, or kernel dispatch.
 #[derive(Debug, thiserror::Error)]
@@ -106,9 +159,9 @@ mod macos_impl {
         moe::{build_persistent_moe_source, MoePipelines},
         persistent::{BarrierStressArgs, PersistentPipelines},
         qwen4::QsaPlePipelines,
-        BatchPipelines, MetalError, SHADER_BATCH, SHADER_DECODE_FUSE, SHADER_HYPER_HADAMARD,
-        SHADER_MEGA_DECODE, SHADER_MOE_IQ, SHADER_PERSISTENT_DECODE, SHADER_QSA_PLE,
-        SHADER_QSA_SELVEC,
+        BatchPipelines, ChipProfile, MetalError, SHADER_BATCH, SHADER_DECODE_FUSE,
+        SHADER_HYPER_HADAMARD, SHADER_MEGA_DECODE, SHADER_MOE_IQ, SHADER_PERSISTENT_DECODE,
+        SHADER_QSA_PLE, SHADER_QSA_SELVEC,
     };
 
     #[repr(C)]
@@ -164,6 +217,7 @@ mod macos_impl {
     /// Compiled Metal compute engine holding prebuilt pipeline states.
     pub struct EvonMetalContext {
         device: Device,
+        chip_profile: ChipProfile,
         queue: CommandQueue,
         p_had_fwd: ComputePipelineState,
         p_had_inv: ComputePipelineState,
@@ -229,8 +283,10 @@ mod macos_impl {
             let qsa_ple = QsaPlePipelines::from_library(&device, &lib_qsa_ple)?;
             let batch = BatchPipelines::from_library(&device, &lib_batch)?;
 
+            let chip_profile = ChipProfile::detect(device.name());
             Ok(Self {
                 device: device.clone(),
+                chip_profile,
                 queue,
                 p_had_fwd: make_pipe(&lib_had, "kernel_evon_hadamard_256_fwd")?,
                 p_had_inv: make_pipe(&lib_had, "kernel_evon_hadamard_256_inv")?,
@@ -252,6 +308,12 @@ mod macos_impl {
         #[must_use]
         pub fn device(&self) -> &DeviceRef {
             &self.device
+        }
+
+        /// Returns the active Apple Silicon GPU wave geometry profile.
+        #[must_use]
+        pub fn chip_profile(&self) -> ChipProfile {
+            self.chip_profile
         }
 
         /// Returns a borrowed handle to the Metal command queue.

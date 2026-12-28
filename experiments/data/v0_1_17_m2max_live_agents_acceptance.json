@@ -1,0 +1,164 @@
+{
+  "suite": "accept_real_agents",
+  "host_label": "m2max-96gb",
+  "model_alias": "qwen4-35b-a3b",
+  "max_ctx": 32768,
+  "ttft_sla_ms": 2000.0,
+  "server_lifecycle": {
+    "cold_boot_with_warmup_ms": 57046.7,
+    "warm_restart_ms": 259.5,
+    "pinned_cartridges": 13,
+    "nvme_entries_after_warmup": 13,
+    "nvme_mb_after_warmup": 1096.05,
+    "nano_diagnostics_ok": true
+  },
+  "agents": {
+    "pi_agent": {
+      "passed": true,
+      "followup_passed": true,
+      "turn1_http_ttft_ms": 653.82,
+      "total_wall_ms": 2339.4,
+      "calls": [
+        {
+          "status": 200,
+          "adapter": "pi-agent",
+          "first_sse_ms": 653.82,
+          "first_reasoning_ms": null,
+          "first_content_ms": null,
+          "first_tool_ms": 653.82,
+          "total_ms": 833.86,
+          "prompt_tokens": 1440,
+          "cached_tokens": 1280,
+          "completion_tokens": 25,
+          "finish_reason": "tool_calls"
+        },
+        {
+          "status": 200,
+          "adapter": "pi-agent",
+          "first_sse_ms": 125.69,
+          "first_reasoning_ms": null,
+          "first_content_ms": 125.69,
+          "first_tool_ms": null,
+          "total_ms": 817.1,
+          "prompt_tokens": 1488,
+          "cached_tokens": 1465,
+          "completion_tokens": 75,
+          "finish_reason": "stop"
+        }
+      ],
+      "followup_calls": [
+        {
+          "status": 200,
+          "adapter": "pi-agent",
+          "first_sse_ms": 94.06,
+          "first_reasoning_ms": null,
+          "first_content_ms": 94.06,
+          "first_tool_ms": null,
+          "total_ms": 173.25,
+          "prompt_tokens": 1588,
+          "cached_tokens": 1563,
+          "completion_tokens": 7,
+          "finish_reason": "stop"
+        }
+      ],
+      "exit_code": 0
+    },
+    "deepseek_harness": {
+      "passed": true,
+      "turn1_http_ttft_ms": 652.3,
+      "total_wall_ms": 5649.3,
+      "calls": [
+        {
+          "status": 200,
+          "adapter": "deepseek-harness",
+          "first_sse_ms": 652.3,
+          "first_reasoning_ms": 652.3,
+          "first_content_ms": null,
+          "first_tool_ms": 1088.28,
+          "total_ms": 1471.12,
+          "prompt_tokens": 5161,
+          "cached_tokens": 4992,
+          "completion_tokens": 72,
+          "finish_reason": "tool_calls"
+        },
+        {
+          "status": 200,
+          "adapter": "deepseek-harness",
+          "first_sse_ms": 262.56,
+          "first_reasoning_ms": 262.56,
+          "first_content_ms": 566.81,
+          "first_tool_ms": null,
+          "total_ms": 1785.96,
+          "prompt_tokens": 5310,
+          "cached_tokens": 5233,
+          "completion_tokens": 133,
+          "finish_reason": "stop"
+        }
+      ],
+      "exit_code": 0
+    },
+    "evonwork": {
+      "passed": true,
+      "turn1_http_ttft_ms": 616.82,
+      "total_wall_ms": 4470.4,
+      "calls": [
+        {
+          "status": 200,
+          "adapter": "evonwork",
+          "first_sse_ms": 616.82,
+          "first_reasoning_ms": 616.82,
+          "first_content_ms": null,
+          "first_tool_ms": 960.55,
+          "total_ms": 1286.89,
+          "prompt_tokens": 5416,
+          "cached_tokens": 5248,
+          "completion_tokens": 69,
+          "finish_reason": "tool_calls"
+        },
+        {
+          "status": 200,
+          "adapter": "evonwork",
+          "first_sse_ms": 231.8,
+          "first_reasoning_ms": 231.8,
+          "first_content_ms": 615.02,
+          "first_tool_ms": null,
+          "total_ms": 2026.02,
+          "prompt_tokens": 5563,
+          "cached_tokens": 5485,
+          "completion_tokens": 159,
+          "finish_reason": "stop"
+        }
+      ],
+      "exit_code": 0
+    }
+  },
+  "ttft_status_final": {
+    "adapter_hits": {
+      "deepseek-harness": 2,
+      "evonwork": 2,
+      "pi-agent": 3
+    },
+    "cache_hits_total": 7,
+    "cached_tokens_total": 25266,
+    "configured_cartridges": 14,
+    "enabled": true,
+    "max_ssd_bytes": 21474836480,
+    "nvme_bytes": 1997667840,
+    "nvme_entries": 22,
+    "pinned_cartridges": 13,
+    "registered_adapters": [
+      "evonwork",
+      "pi-agent",
+      "deepseek-harness"
+    ]
+  },
+  "memory": {
+    "active_core_gib": 10.2002,
+    "rss_gib": 0.7961,
+    "active_core_limit_gib": 12.0,
+    "swap_before_mb": 0.0,
+    "swap_after_mb": 0.0,
+    "swap_delta_mb": 0.0
+  },
+  "all_passed": true
+}

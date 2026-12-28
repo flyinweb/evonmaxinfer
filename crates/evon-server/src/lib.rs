@@ -13,6 +13,7 @@ pub mod native_backend;
 pub mod protocol;
 pub mod queue;
 pub mod routes;
+pub mod ttft;
 
 pub use auth::{
     scoped_cache_key, sha256, sha256_hex, AuthError, AuthenticatedCaller, CreateKeyRequest,
@@ -25,13 +26,19 @@ pub use memory::read_process_memory;
 pub use native_backend::NativeMetalBackend;
 pub use protocol::{
     ChatCompletionRequest, ChatCompletionResponse, CompletionChoice, CompletionMessage,
-    ContentPart, FunctionCall, FunctionDefinition, ImageUrlPart, MessageContent, ToolCall,
-    ToolChoice, ToolDefinition,
+    ContentPart, FunctionCall, FunctionDefinition, ImageUrlPart, MessageContent,
+    PromptTokensDetails, ToolCall, ToolChoice, ToolDefinition, TtftStatusResponse,
+    TtftWarmupRequest, Usage,
 };
 pub use queue::{
     ExecutionPermit, QueueError, QueuePriority, RequestScheduler, SchedulerConfig, SchedulerStats,
 };
 pub use routes::{build_router, AppState, ServerMetrics};
+pub use ttft::{
+    canonical_tool_json, canonicalize_json_value, normalize_reasoning_effort,
+    AgentFrameworkAdapter, CartridgeSpec, DeepSeekHarnessAdapter, EvonWorkAdapter, PiAgentAdapter,
+    TtftConfig, TtftFramework, TtftManifestFile,
+};
 
 /// Server error type mapped to OpenAI-compatible HTTP status codes and JSON error envelopes.
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +58,9 @@ pub enum ServerError {
     /// Invalid request parameter or violated coding-agent preset (`HTTP 400`).
     #[error("bad request: {0}")]
     BadRequest(String),
+    /// Prompt exceeds allocated engine context window (`HTTP 400`, `code: "context_length_exceeded"`).
+    #[error("context length exceeded: {0}")]
+    ContextLengthExceeded(String),
     /// Admission queue capacity saturated (`HTTP 429` + `Retry-After: 1`).
     #[error("{0}")]
     QueueFull(String),

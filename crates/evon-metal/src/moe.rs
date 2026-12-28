@@ -2512,7 +2512,17 @@ mod tests {
 /// Returns `None` for `IQ2_XXS` (16).
 #[must_use]
 pub fn iq1_b01_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
-    match (n_tok, dtype) {
+    iq1_b01_gu_cfg_for(crate::ChipProfile::M2Max38c, n_tok, dtype)
+}
+
+/// Chip-profile-aware `IQ1_S` / `IQ1_M` `p81h` MoE `gate+up+SiLU` config (`0.000e0` bit-exact).
+#[must_use]
+pub fn iq1_b01_gu_cfg_for(
+    profile: crate::ChipProfile,
+    n_tok: usize,
+    dtype: u32,
+) -> Option<(&'static str, u64)> {
+    let base = match (n_tok, dtype) {
         // v0.1.15: cold 40L AB/BA proved i2_r32 @64 beats pipe_t256 @76 (-0.038 ms 16/16),
         // qpipe_r16 @128 beats i2_t256 @64 (-0.032 ms 16/16), and dead-TG caps win at B=2..4.
         (1, 19) => Some(("p81h_i2_r32", 64)),
@@ -2530,7 +2540,18 @@ pub fn iq1_b01_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
         (_, 19) => Some(("p81h_i2_r32", 38)),
         (_, 29) => Some(("p81h_qpipe_r32", 48)),
         _ => None,
+    }?;
+    if profile == crate::ChipProfile::M1Pro14c {
+        // Keep exact 1-tile-per-TG counts (64/96/128/48) intact; only replace 38-core wave multiples.
+        let aligned = match base.1 {
+            76 => 56, // 4 waves of 14 cores (vs 76 % 14 = 6 tail)
+            57 => 56, // eliminates lone 1-TG tail wave (57 % 14 = 1)!
+            38 => 42, // 3 waves of 14 cores (vs 38 % 14 = 10 tail)
+            other => other,
+        };
+        return Some((base.0, aligned));
     }
+    Some(base)
 }
 
 /// Stage 2C-4T/5E/5I/5K/5L/5M + v0.1.15: 38-core M2 Max wave-aligned `moe_dn` threadgroup count (`0.000e0` bit-exact).
@@ -2539,7 +2560,13 @@ pub fn iq1_b01_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
 /// at `B=3`, `pre_r32 @ 48` beats purged `h4_algsgn @ 96` (`-0.220..-0.252 ms 16/16`).
 #[must_use]
 pub fn moe_dn_ng_dt(n_tok: usize, dtype: u32) -> u64 {
-    match (n_tok, dtype) {
+    moe_dn_ng_dt_for(crate::ChipProfile::M2Max38c, n_tok, dtype)
+}
+
+/// Chip-profile-aware wave-aligned `moe_dn` threadgroup count (`0.000e0` bit-exact).
+#[must_use]
+pub fn moe_dn_ng_dt_for(profile: crate::ChipProfile, n_tok: usize, dtype: u32) -> u64 {
+    let base = match (n_tok, dtype) {
         (1, _) => 64,
         (2, _) => 64,
         (3, _) => 48,
@@ -2548,7 +2575,15 @@ pub fn moe_dn_ng_dt(n_tok: usize, dtype: u32) -> u64 {
         (5..=16, _) => 48,
         (_, 16 | 17) => 24,
         _ => 32,
+    };
+    if profile == crate::ChipProfile::M1Pro14c {
+        // Keep exact 1-tile-per-TG counts (64/48/32/96) intact; only align 24 -> 28 (2 waves of 14).
+        return match base {
+            24 => 28,
+            other => other,
+        };
     }
+    base
 }
 
 /// Stage 2C-4T/5E: 38-core M2 Max wave-aligned `moe_dn` threadgroup count (dtype-agnostic fallback).
@@ -2561,18 +2596,38 @@ pub fn moe_dn_ng(n_tok: usize) -> u64 {
 /// MoE `gate+up+SiLU` config for `IQ2_XXS` (16).
 #[must_use]
 pub fn iq2_algsgn_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
+    iq2_algsgn_gu_cfg_for(crate::ChipProfile::M2Max38c, n_tok, dtype)
+}
+
+/// Chip-profile-aware `IQ2_XXS` `tg_g4^tg_s4` MoE `gate+up+SiLU` config (`0.000e0` bit-exact).
+#[must_use]
+pub fn iq2_algsgn_gu_cfg_for(
+    profile: crate::ChipProfile,
+    n_tok: usize,
+    dtype: u32,
+) -> Option<(&'static str, u64)> {
     if dtype != 16 {
         return None;
     }
-    match n_tok {
-        1 => Some(("pre_sp_r16", 128)),
-        2 | 3 => Some(("pre_i2_r16", 128)),
-        4 => Some(("pre_sp_r16", 96)),
-        5 => Some(("pre_sp_r32", 64)),
-        6 => Some(("pre_sp_r32", 48)),
-        7 | 8 => Some(("pre_sp_r32", 57)),
-        _ => Some(("pre_sp_r32", 38)),
+    let base = match n_tok {
+        1 => ("pre_sp_r16", 128),
+        2 | 3 => ("pre_i2_r16", 128),
+        4 => ("pre_sp_r16", 96),
+        5 => ("pre_sp_r32", 64),
+        6 => ("pre_sp_r32", 48),
+        7 | 8 => ("pre_sp_r32", 57),
+        _ => ("pre_sp_r32", 38),
+    };
+    if profile == crate::ChipProfile::M1Pro14c {
+        // Keep exact 1-tile-per-TG counts (128/96/64/48) intact; only replace 38-core wave multiples.
+        let aligned = match base.1 {
+            57 => 56, // eliminates lone 1-TG tail wave (57 % 14 = 1)!
+            38 => 42, // 3 waves of 14 cores
+            other => other,
+        };
+        return Some((base.0, aligned));
     }
+    Some(base)
 }
 
 /// Builds the pre-expanded FP16 `IQ2_XXS` grid & sign LUT buffer used by MoE kernels.

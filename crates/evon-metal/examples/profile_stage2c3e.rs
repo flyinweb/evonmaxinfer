@@ -16,7 +16,7 @@ fn main() {
         command_buffer_gpu_seconds, BatchLogitsMode, EvonMetalContext, ModelHeadOffsets,
         MoeDownMergeArgs, MoeGateUpArgs, MoeGateUpRoutedArgs, PersistentMoeLayerDesc,
         PleLayerOffsets, QsaAttnBatchArgs, QsaLayerOffsets, QsaSelBatchArgs, Qwen4BatchScratch,
-        Qwen4MetalState,
+        Qwen4MetalState, WeightSource,
     };
     use metal::MTLDispatchType;
     use serde_json::json;
@@ -40,7 +40,7 @@ fn main() {
     let meta = Qwen4GgufMeta::from_gguf(&s1).expect("meta");
     let ctx = EvonMetalContext::new().expect("metal ctx");
     let zview = ctx.map_zero_copy(s1.as_bytes()).expect("map shard1");
-    let weights = zview.single_buffer().expect("single buf");
+    let weights = zview.into_shard_weights();
 
     let off_of = |name: &str| -> (u64, DType, u64) {
         let info = s1
@@ -48,8 +48,8 @@ fn main() {
             .unwrap_or_else(|| panic!("missing tensor {name}"));
         let off = s1.tensor_file_offset(info).expect("file off");
         let len = s1.tensor_byte_len(info).expect("len");
-        let (_buf, boff) = zview.resolve(off, len).expect("resolve");
-        (boff, info.dtype, len as u64)
+        weights.validate_range(off, len).expect("validate_range");
+        (off, info.dtype, len as u64)
     };
 
     let mut layer_descs = Vec::with_capacity(meta.n_layers);
@@ -419,7 +419,7 @@ fn main() {
                     (&batch.res_hc, 0),
                     (&batch.blk_out, 0),
                     (&batch.inj, 0),
-                    (&weights, desc.hc_attn_norm_off),
+                    weights.weight_slice(desc.hc_attn_norm_off),
                     (&batch.xn, 0),
                     (&batch.res_hc, 0),
                 );
@@ -438,7 +438,7 @@ fn main() {
                     (&batch.res_hc, 0),
                     (&batch.blk_out, 0),
                     (&batch.inj, 0),
-                    (&weights, desc.hc_ffn_norm_off),
+                    weights.weight_slice(desc.hc_ffn_norm_off),
                     (&batch.xn, 0),
                     (&batch.res_hc, 0),
                 );
@@ -460,7 +460,7 @@ fn main() {
                         _pad0: 0,
                         _pad1: 0,
                     },
-                    (&weights, desc.hc_attn_down_off),
+                    weights.weight_slice(desc.hc_attn_down_off),
                     (&batch.xn, 0),
                     (&batch.lo, 0),
                     (&batch.inj, 0),
@@ -478,7 +478,7 @@ fn main() {
                         _pad0: 0,
                         _pad1: 0,
                     },
-                    (&weights, desc.hc_ffn_down_off),
+                    weights.weight_slice(desc.hc_ffn_down_off),
                     (&batch.xn, 0),
                     (&batch.lo, 0),
                     (&batch.inj, 0),
@@ -501,7 +501,7 @@ fn main() {
                         _pad1: 0,
                         _pad2: 0,
                     },
-                    (&weights, desc.hc_attn_up_off),
+                    weights.weight_slice(desc.hc_attn_up_off),
                     (&batch.lo, 0),
                     (&batch.xn, 0),
                     (&batch.mixed, 0),
@@ -519,7 +519,7 @@ fn main() {
                         _pad1: 0,
                         _pad2: 0,
                     },
-                    (&weights, desc.hc_ffn_up_off),
+                    weights.weight_slice(desc.hc_ffn_up_off),
                     (&batch.lo, 0),
                     (&batch.xn, 0),
                     (&batch.mixed, 0),
@@ -537,7 +537,7 @@ fn main() {
                         nt,
                         2048,
                         64,
-                        (&weights, desc.ssm_beta_alpha_off),
+                        weights.weight_slice(desc.ssm_beta_alpha_off),
                         (&batch.mixed, 0),
                         (&batch.ba, 0),
                     );
@@ -548,7 +548,7 @@ fn main() {
                         nt,
                         2048,
                         12_288,
-                        (&weights, desc.attn_qkv_gate_off),
+                        weights.weight_slice(desc.attn_qkv_gate_off),
                         (&batch.mixed, 0),
                         (&batch.qkvz, 0),
                     );
@@ -560,7 +560,7 @@ fn main() {
                         nt,
                         2048,
                         12_288,
-                        (&weights, desc.attn_qkv_gate_off),
+                        weights.weight_slice(desc.attn_qkv_gate_off),
                         (&batch.mixed, 0),
                         (&batch.qkvz, 0),
                     );
@@ -571,7 +571,7 @@ fn main() {
                         nt,
                         2048,
                         64,
-                        (&weights, desc.ssm_beta_alpha_off),
+                        weights.weight_slice(desc.ssm_beta_alpha_off),
                         (&batch.mixed, 0),
                         (&batch.ba, 0),
                     );
@@ -588,7 +588,7 @@ fn main() {
                     nt,
                     4096,
                     2048,
-                    (&weights, desc.ssm_out_off),
+                    weights.weight_slice(desc.ssm_out_off),
                     (&batch.gdn_out, 0),
                     (&batch.blk_out, 0),
                 );
@@ -622,10 +622,10 @@ fn main() {
                     (&batch.ba, 0),
                     (&state.conv_a, cv_bytes),
                     (&state.conv_b, cv_bytes),
-                    (&weights, desc.ssm_conv1d_off),
-                    (&weights, desc.ssm_dt_off),
-                    (&weights, desc.ssm_a_off),
-                    (&weights, desc.ssm_norm_off),
+                    weights.weight_slice(desc.ssm_conv1d_off),
+                    weights.weight_slice(desc.ssm_dt_off),
+                    weights.weight_slice(desc.ssm_a_off),
+                    weights.weight_slice(desc.ssm_norm_off),
                     (&state.ssm_state, st_bytes),
                     (&batch.gdn_out, 0),
                     (&batch.conv_snap, 0),
@@ -643,7 +643,7 @@ fn main() {
                     nt,
                     2048,
                     8192,
-                    (&weights, q.attn_q_off),
+                    weights.weight_slice(q.attn_q_off),
                     (&batch.mixed, 0),
                     (&batch.q_full, 0),
                 );
@@ -654,7 +654,7 @@ fn main() {
                     nt,
                     2048,
                     512,
-                    (&weights, q.attn_k_off),
+                    weights.weight_slice(q.attn_k_off),
                     (&batch.mixed, 0),
                     (&batch.k, 0),
                 );
@@ -665,7 +665,7 @@ fn main() {
                     nt,
                     2048,
                     512,
-                    (&weights, q.attn_v_off),
+                    weights.weight_slice(q.attn_v_off),
                     (&batch.mixed, 0),
                     (&batch.v, 0),
                 );
@@ -681,7 +681,7 @@ fn main() {
                     nt,
                     2048,
                     512,
-                    (&weights, q.idx_q_off),
+                    weights.weight_slice(q.idx_q_off),
                     (&batch.mixed, 0),
                     (&batch.idx_q_raw, 0),
                 );
@@ -692,7 +692,7 @@ fn main() {
                     nt,
                     2048,
                     128,
-                    (&weights, q.idx_k_off),
+                    weights.weight_slice(q.idx_k_off),
                     (&batch.mixed, 0),
                     (&batch.idx_k_raw, 0),
                 );
@@ -708,7 +708,7 @@ fn main() {
                     nt,
                     4096,
                     2048,
-                    (&weights, q.attn_out_off),
+                    weights.weight_slice(q.attn_out_off),
                     (&batch.attn_gated, 0),
                     (&batch.blk_out, 0),
                 );
@@ -750,10 +750,10 @@ fn main() {
                     (&batch.idx_q_raw, 0),
                     (&batch.idx_k_raw, 0),
                     (&state.idx_k_ring, qs * ring_layer_bytes),
-                    (&weights, q.q_norm_off),
-                    (&weights, q.k_norm_off),
-                    (&weights, q.idx_q_norm_off),
-                    (&weights, q.idx_k_norm_off),
+                    weights.weight_slice(q.q_norm_off),
+                    weights.weight_slice(q.k_norm_off),
+                    weights.weight_slice(q.idx_q_norm_off),
+                    weights.weight_slice(q.idx_k_norm_off),
                     (&batch.q, 0),
                     (&batch.gate, 0),
                     (&batch.idx_q, 0),
@@ -875,7 +875,7 @@ fn main() {
                     nt,
                     2048,
                     8192,
-                    (&weights, p.key_off),
+                    weights.weight_slice(p.key_off),
                     (&batch.ple_emb, 0),
                     (&batch.q_full, 0),
                 );
@@ -884,7 +884,7 @@ fn main() {
                     nt,
                     2048,
                     2048,
-                    (&weights, p.value_off),
+                    weights.weight_slice(p.value_off),
                     (&batch.ple_emb, 0),
                     (&batch.mixed, 0),
                 );
@@ -907,11 +907,11 @@ fn main() {
                     },
                     (&batch.q_full, 0),
                     (&batch.mixed, 0),
-                    (&weights, p.norm_key_off),
-                    (&weights, p.norm_query_off),
-                    (&weights, p.norm_conv_off),
-                    (&weights, p.conv1d_off),
-                    (&weights, desc.hc_attn_norm_off),
+                    weights.weight_slice(p.norm_key_off),
+                    weights.weight_slice(p.norm_query_off),
+                    weights.weight_slice(p.norm_conv_off),
+                    weights.weight_slice(p.conv1d_off),
+                    weights.weight_slice(desc.hc_attn_norm_off),
                     (&state.ple_conv_state, 0),
                     (&batch.res_hc, 0),
                     (&batch.xn, 0),
@@ -934,10 +934,10 @@ fn main() {
                     enc,
                     false,
                     &rs_args,
-                    (&weights, desc.ffn_gate_inp_off),
-                    (&weights, desc.ffn_gate_inp_shexp_off),
-                    (&weights, desc.ffn_gate_shexp_off),
-                    (&weights, desc.ffn_up_shexp_off),
+                    weights.weight_slice(desc.ffn_gate_inp_off),
+                    weights.weight_slice(desc.ffn_gate_inp_shexp_off),
+                    weights.weight_slice(desc.ffn_gate_shexp_off),
+                    weights.weight_slice(desc.ffn_up_shexp_off),
                     (&batch.mixed, 0),
                     (&batch.router_logits, 0),
                     (&batch.shexp_gate, 0),
@@ -959,7 +959,7 @@ fn main() {
                     enc,
                     false,
                     &rs_args,
-                    (&weights, desc.ffn_down_shexp_off),
+                    weights.weight_slice(desc.ffn_down_shexp_off),
                     (&batch.shexp_mid, 0),
                     (&batch.shexp_gate, 0),
                     (&batch.blk_out, 0),
@@ -986,8 +986,8 @@ fn main() {
                             enc,
                             b_var,
                             &gu_rargs,
-                            (&weights, desc.ffn_gate_exps_off),
-                            (&weights, desc.ffn_up_exps_off),
+                            weights.weight_slice(desc.ffn_gate_exps_off),
+                            weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
                             (&batch.router_logits, 0),
                             (&batch.exp_ids, 0),
@@ -1003,8 +1003,8 @@ fn main() {
                             enc,
                             a_var,
                             &gu_rargs,
-                            (&weights, desc.ffn_gate_exps_off),
-                            (&weights, desc.ffn_up_exps_off),
+                            weights.weight_slice(desc.ffn_gate_exps_off),
+                            weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
                             (&batch.router_logits, 0),
                             (&batch.exp_ids, 0),
@@ -1035,8 +1035,8 @@ fn main() {
                         moe.encode_gate_up_silu_split_m12_5n_batch(
                             enc,
                             &gu_args,
-                            (&weights, desc.ffn_gate_exps_off),
-                            (&weights, desc.ffn_up_exps_off),
+                            weights.weight_slice(desc.ffn_gate_exps_off),
+                            weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
                             (&batch.exp_ids, 0),
                             &batch.moe_grp,
@@ -1050,8 +1050,8 @@ fn main() {
                             enc,
                             b_var,
                             &gu_args,
-                            (&weights, desc.ffn_gate_exps_off),
-                            (&weights, desc.ffn_up_exps_off),
+                            weights.weight_slice(desc.ffn_gate_exps_off),
+                            weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
                             (&batch.exp_ids, 0),
                             (&batch.moe_mid, 0),
@@ -1065,8 +1065,8 @@ fn main() {
                             enc,
                             a_var,
                             &gu_args,
-                            (&weights, desc.ffn_gate_exps_off),
-                            (&weights, desc.ffn_up_exps_off),
+                            weights.weight_slice(desc.ffn_gate_exps_off),
+                            weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
                             (&batch.exp_ids, 0),
                             (&batch.moe_mid, 0),
@@ -1104,7 +1104,7 @@ fn main() {
                     moe.encode_down_merge_cap_5p_batch(
                         enc,
                         &dn_args,
-                        (&weights, desc.ffn_down_exps_off),
+                        weights.weight_slice(desc.ffn_down_exps_off),
                         (&batch.moe_mid, 0),
                         (&batch.exp_ids, 0),
                         (&batch.exp_w, 0),
@@ -1118,7 +1118,7 @@ fn main() {
                     moe.encode_down_merge_r32_batch(
                         enc,
                         &dn_args,
-                        (&weights, desc.ffn_down_exps_off),
+                        weights.weight_slice(desc.ffn_down_exps_off),
                         (&batch.moe_mid, 0),
                         (&batch.exp_ids, 0),
                         (&batch.exp_w, 0),
@@ -1153,7 +1153,7 @@ fn main() {
                         _pad0: 0,
                         _pad1: 0,
                     },
-                    (&weights, head.output_hc_down_off),
+                    weights.weight_slice(head.output_hc_down_off),
                     (&batch.xn, 0),
                     (&batch.lo, 0),
                     (&batch.inj, 0),
@@ -1171,7 +1171,7 @@ fn main() {
                         _pad1: 0,
                         _pad2: 0,
                     },
-                    (&weights, head.output_hc_up_off),
+                    weights.weight_slice(head.output_hc_up_off),
                     (&batch.lo, 0),
                     (&batch.xn, 0),
                     (&batch.mixed, 0),
@@ -1183,7 +1183,7 @@ fn main() {
                     h_nt,
                     2048,
                     meta.n_vocab as u32,
-                    (&weights, head.output_weight_off),
+                    weights.weight_slice(head.output_weight_off),
                     (&batch.mixed, 0),
                     (&batch.logits_batch, 0),
                 );

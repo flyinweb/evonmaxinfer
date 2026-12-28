@@ -2692,7 +2692,7 @@ impl Qwen4MetalState {
         &mut self,
         ctx: &EvonMetalContext,
         enc: &ComputeCommandEncoderRef,
-        weights: &BufferRef,
+        weights: &(impl crate::WeightSource + ?Sized),
         layer_descs: &[PersistentMoeLayerDesc],
         qsa_layers: &[QsaLayerOffsets],
         ple: Option<&PleLayerOffsets>,
@@ -2740,7 +2740,7 @@ impl Qwen4MetalState {
         &mut self,
         ctx: &EvonMetalContext,
         enc: &ComputeCommandEncoderRef,
-        weights: &BufferRef,
+        weights: &(impl crate::WeightSource + ?Sized),
         layer_descs: &[PersistentMoeLayerDesc],
         qsa_layers: &[QsaLayerOffsets],
         ple: Option<&PleLayerOffsets>,
@@ -2799,8 +2799,8 @@ impl Qwen4MetalState {
         qsa_ple.encode_token_embd(
             enc,
             &emb_args,
-            (weights, head.token_embd_off),
-            (weights, layer_descs[0].hc_attn_norm_off),
+            weights.weight_slice(head.token_embd_off),
+            weights.weight_slice(layer_descs[0].hc_attn_norm_off),
             (scratch, 0),
         );
 
@@ -2842,7 +2842,7 @@ impl Qwen4MetalState {
                     enc,
                     &fin_prev,
                     (&self.descs_buf, 0),
-                    (weights, 0),
+                    weights.weight_slice(0),
                     (scratch, 0),
                     (conv_in, 0),
                     (conv_out, 0),
@@ -2860,8 +2860,8 @@ impl Qwen4MetalState {
                         _pad0: 0,
                         _pad1: 0,
                     },
-                    (weights, p.key_off),
-                    (weights, p.value_off),
+                    weights.weight_slice(p.key_off),
+                    weights.weight_slice(p.value_off),
                     (&self.ple_emb_buf, 0),
                     (&self.ple_key_buf, 0),
                     (&self.ple_val_buf, 0),
@@ -2880,11 +2880,11 @@ impl Qwen4MetalState {
                     },
                     (&self.ple_key_buf, 0),
                     (&self.ple_val_buf, 0),
-                    (weights, p.norm_key_off),
-                    (weights, p.norm_query_off),
-                    (weights, p.norm_conv_off),
-                    (weights, p.conv1d_off),
-                    (weights, desc.hc_attn_norm_off),
+                    weights.weight_slice(p.norm_key_off),
+                    weights.weight_slice(p.norm_query_off),
+                    weights.weight_slice(p.norm_conv_off),
+                    weights.weight_slice(p.conv1d_off),
+                    weights.weight_slice(desc.hc_attn_norm_off),
                     (&self.ple_conv_state, 0),
                     (scratch, 0),
                 );
@@ -2906,7 +2906,7 @@ impl Qwen4MetalState {
                     enc,
                     &step,
                     (&self.descs_buf, 0),
-                    (weights, 0),
+                    weights.weight_slice(0),
                     (scratch, 0),
                     (conv_in, 0),
                     (conv_out, 0),
@@ -2931,7 +2931,7 @@ impl Qwen4MetalState {
                     enc,
                     &pre,
                     (&self.descs_buf, 0),
-                    (weights, 0),
+                    weights.weight_slice(0),
                     (scratch, 0),
                     (conv_in, 0),
                     (conv_out, 0),
@@ -2958,11 +2958,11 @@ impl Qwen4MetalState {
                         _pad0: 0,
                         _pad1: 0,
                     },
-                    (weights, q.attn_q_off),
-                    (weights, q.attn_k_off),
-                    (weights, q.attn_v_off),
-                    (weights, q.idx_q_off),
-                    (weights, q.idx_k_off),
+                    weights.weight_slice(q.attn_q_off),
+                    weights.weight_slice(q.attn_k_off),
+                    weights.weight_slice(q.attn_v_off),
+                    weights.weight_slice(q.idx_q_off),
+                    weights.weight_slice(q.idx_k_off),
                     (scratch, off_mixed),
                     (qt, o_qfull),
                     (qt, o_k),
@@ -2995,10 +2995,10 @@ impl Qwen4MetalState {
                     (qt, o_v),
                     (qt, o_iq_raw),
                     (&self.idx_k_ring, qs * ring_layer_bytes),
-                    (weights, q.q_norm_off),
-                    (weights, q.k_norm_off),
-                    (weights, q.idx_q_norm_off),
-                    (weights, q.idx_k_norm_off),
+                    weights.weight_slice(q.q_norm_off),
+                    weights.weight_slice(q.k_norm_off),
+                    weights.weight_slice(q.idx_q_norm_off),
+                    weights.weight_slice(q.idx_k_norm_off),
                     (qt, o_q),
                     (qt, o_gate),
                     (qt, o_iq),
@@ -3096,7 +3096,7 @@ impl Qwen4MetalState {
                 qsa_ple.encode_qsa_out_proj(
                     enc,
                     &QsaOutArgs { k: 4096, n: 2048 },
-                    (weights, q.attn_out_off),
+                    weights.weight_slice(q.attn_out_off),
                     (qt, o_attn_gated),
                     (scratch, off_blk_out),
                 );
@@ -3116,7 +3116,7 @@ impl Qwen4MetalState {
                     enc,
                     &post,
                     (&self.descs_buf, 0),
-                    (weights, 0),
+                    weights.weight_slice(0),
                     (scratch, 0),
                     (conv_in, 0),
                     (conv_out, 0),
@@ -3136,8 +3136,8 @@ impl Qwen4MetalState {
                     dtype: desc.moe_gate_dtype,
                     expert_bytes: desc.moe_gate_exp_bytes,
                 },
-                (weights, desc.ffn_gate_exps_off),
-                (weights, desc.ffn_up_exps_off),
+                weights.weight_slice(desc.ffn_gate_exps_off),
+                weights.weight_slice(desc.ffn_up_exps_off),
                 (scratch, off_mixed),
                 (scratch, off_exp_ids),
                 (scratch, off_moe_mid),
@@ -3156,7 +3156,7 @@ impl Qwen4MetalState {
                     _pad: 0,
                     expert_bytes: desc.moe_down_exp_bytes,
                 },
-                (weights, desc.ffn_down_exps_off),
+                weights.weight_slice(desc.ffn_down_exps_off),
                 (scratch, off_moe_mid),
                 (scratch, off_exp_ids),
                 (scratch, off_exp_w),
@@ -3182,7 +3182,7 @@ impl Qwen4MetalState {
             enc,
             &fin,
             (&self.descs_buf, 0),
-            (weights, 0),
+            weights.weight_slice(0),
             (scratch, 0),
             (conv_in, 0),
             (conv_out, 0),
@@ -3206,15 +3206,15 @@ impl Qwen4MetalState {
                     hc_lr: 256,
                     rms_eps,
                 },
-                (weights, head.output_hc_norm_off),
-                (weights, head.output_hc_down_off),
-                (weights, head.output_hc_up_off),
+                weights.weight_slice(head.output_hc_norm_off),
+                weights.weight_slice(head.output_hc_down_off),
+                weights.weight_slice(head.output_hc_up_off),
                 (scratch, 0),
             );
 
             mega.encode_mv_q5_k(
                 enc,
-                (weights, head.output_weight_off),
+                weights.weight_slice(head.output_weight_off),
                 (scratch, off_mixed),
                 (&self.logits, 0),
                 2048,
@@ -3235,7 +3235,7 @@ impl Qwen4MetalState {
         &mut self,
         ctx: &EvonMetalContext,
         enc: &ComputeCommandEncoderRef,
-        weights: &BufferRef,
+        weights: &(impl crate::WeightSource + ?Sized),
         layer_descs: &[PersistentMoeLayerDesc],
         qsa_layers: &[QsaLayerOffsets],
         ple: Option<&PleLayerOffsets>,
@@ -3280,7 +3280,7 @@ impl Qwen4MetalState {
         &mut self,
         ctx: &EvonMetalContext,
         enc: &ComputeCommandEncoderRef,
-        weights: &BufferRef,
+        weights: &(impl crate::WeightSource + ?Sized),
         layer_descs: &[PersistentMoeLayerDesc],
         qsa_layers: &[QsaLayerOffsets],
         ple: Option<&PleLayerOffsets>,
@@ -3355,8 +3355,8 @@ impl Qwen4MetalState {
                 rms_eps,
                 _pad: 0,
             },
-            (weights, head.token_embd_off),
-            (weights, layer_descs[0].hc_attn_norm_off),
+            weights.weight_slice(head.token_embd_off),
+            weights.weight_slice(layer_descs[0].hc_attn_norm_off),
             (scratch, 0),
         );
         bar(enc, &[scratch]);
@@ -3391,7 +3391,7 @@ impl Qwen4MetalState {
                         (scratch, off_res_hc),
                         (scratch, off_blk_out),
                         (scratch, off_inj),
-                        (weights, desc.hc_attn_norm_off),
+                        weights.weight_slice(desc.hc_attn_norm_off),
                         (scratch, off_xn),
                         2048,
                         4,
@@ -3407,8 +3407,8 @@ impl Qwen4MetalState {
                             _pad0: 0,
                             _pad1: 0,
                         },
-                        (weights, p.key_off),
-                        (weights, p.value_off),
+                        weights.weight_slice(p.key_off),
+                        weights.weight_slice(p.value_off),
                         (&self.ple_emb_buf, 0),
                         (&self.ple_key_buf, 0),
                         (&self.ple_val_buf, 0),
@@ -3428,11 +3428,11 @@ impl Qwen4MetalState {
                         },
                         (&self.ple_key_buf, 0),
                         (&self.ple_val_buf, 0),
-                        (weights, p.norm_key_off),
-                        (weights, p.norm_query_off),
-                        (weights, p.norm_conv_off),
-                        (weights, p.conv1d_off),
-                        (weights, desc.hc_attn_norm_off),
+                        weights.weight_slice(p.norm_key_off),
+                        weights.weight_slice(p.norm_query_off),
+                        weights.weight_slice(p.norm_conv_off),
+                        weights.weight_slice(p.conv1d_off),
+                        weights.weight_slice(desc.hc_attn_norm_off),
                         (&self.ple_conv_state, 0),
                         (scratch, 0),
                     );
@@ -3443,7 +3443,7 @@ impl Qwen4MetalState {
                         (scratch, off_res_hc),
                         (scratch, off_blk_out),
                         (scratch, off_inj),
-                        (weights, desc.hc_attn_norm_off),
+                        weights.weight_slice(desc.hc_attn_norm_off),
                         (scratch, off_xn),
                         2048,
                         4,
@@ -3456,7 +3456,7 @@ impl Qwen4MetalState {
             // Attn HC down (130x256 split-K Q8_0) -> up_mix (L1-cached!)
             qsa_ple.encode_hc_down_q8_0_fast(
                 enc,
-                (weights, desc.hc_attn_down_off),
+                weights.weight_slice(desc.hc_attn_down_off),
                 (scratch, off_xn),
                 (scratch, off_lo),
                 (scratch, off_inj),
@@ -3467,7 +3467,7 @@ impl Qwen4MetalState {
             bar(enc, &[scratch]);
             mega.encode_mega_hc_up_mix_q4_k(
                 enc,
-                (weights, desc.hc_attn_up_off),
+                weights.weight_slice(desc.hc_attn_up_off),
                 (scratch, off_lo),
                 (scratch, off_xn),
                 (scratch, off_mixed),
@@ -3483,7 +3483,7 @@ impl Qwen4MetalState {
                 // Concurrent overlap: qkvz || ba (both read OFF_MIXED, disjoint outputs)
                 mega.encode_mv_q4_k(
                     enc,
-                    (weights, desc.attn_qkv_gate_off),
+                    weights.weight_slice(desc.attn_qkv_gate_off),
                     (scratch, off_mixed),
                     (scratch, off_qkvz),
                     2048,
@@ -3492,7 +3492,7 @@ impl Qwen4MetalState {
                 );
                 mega.encode_mv_q8_0(
                     enc,
-                    (weights, desc.ssm_beta_alpha_off),
+                    weights.weight_slice(desc.ssm_beta_alpha_off),
                     (scratch, off_mixed),
                     (scratch, off_ba),
                     2048,
@@ -3506,9 +3506,9 @@ impl Qwen4MetalState {
                     (scratch, off_ba),
                     (conv_in, cv_off),
                     (conv_out, cv_off),
-                    (weights, desc.ssm_conv1d_off),
-                    (weights, desc.ssm_dt_off),
-                    (weights, desc.ssm_a_off),
+                    weights.weight_slice(desc.ssm_conv1d_off),
+                    weights.weight_slice(desc.ssm_dt_off),
+                    weights.weight_slice(desc.ssm_a_off),
                     (&self.ssm_state, st_off),
                     (scratch, off_gdn_out),
                     (&self.gdn_y_sq, 0),
@@ -3523,14 +3523,14 @@ impl Qwen4MetalState {
                     (scratch, off_gdn_out),
                     (&self.gdn_y_sq, 0),
                     (scratch, off_qkvz),
-                    (weights, desc.ssm_norm_off),
+                    weights.weight_slice(desc.ssm_norm_off),
                     (scratch, off_gdn_out),
                     rms_eps,
                 );
                 bar(enc, &[scratch]);
                 mega.encode_mv_q4_k(
                     enc,
-                    (weights, desc.ssm_out_off),
+                    weights.weight_slice(desc.ssm_out_off),
                     (scratch, off_gdn_out),
                     (scratch, off_blk_out),
                     4096,
@@ -3556,11 +3556,11 @@ impl Qwen4MetalState {
                         _pad0: 0,
                         _pad1: 0,
                     },
-                    (weights, q.attn_q_off),
-                    (weights, q.attn_k_off),
-                    (weights, q.attn_v_off),
-                    (weights, q.idx_q_off),
-                    (weights, q.idx_k_off),
+                    weights.weight_slice(q.attn_q_off),
+                    weights.weight_slice(q.attn_k_off),
+                    weights.weight_slice(q.attn_v_off),
+                    weights.weight_slice(q.idx_q_off),
+                    weights.weight_slice(q.idx_k_off),
                     (scratch, off_mixed),
                     (qt, o_qfull),
                     (qt, o_k),
@@ -3592,10 +3592,10 @@ impl Qwen4MetalState {
                     (qt, o_v),
                     (qt, o_iq_raw),
                     (&self.idx_k_ring, qs * ring_layer_bytes),
-                    (weights, q.q_norm_off),
-                    (weights, q.k_norm_off),
-                    (weights, q.idx_q_norm_off),
-                    (weights, q.idx_k_norm_off),
+                    weights.weight_slice(q.q_norm_off),
+                    weights.weight_slice(q.k_norm_off),
+                    weights.weight_slice(q.idx_q_norm_off),
+                    weights.weight_slice(q.idx_k_norm_off),
                     (qt, o_q),
                     (qt, o_gate),
                     (qt, o_iq),
@@ -3692,7 +3692,7 @@ impl Qwen4MetalState {
                 qsa_ple.encode_qsa_out_proj(
                     enc,
                     &QsaOutArgs { k: 4096, n: 2048 },
-                    (weights, q.attn_out_off),
+                    weights.weight_slice(q.attn_out_off),
                     (qt, o_attn_gated),
                     (scratch, off_blk_out),
                 );
@@ -3705,7 +3705,7 @@ impl Qwen4MetalState {
                 (scratch, off_res_hc),
                 (scratch, off_blk_out),
                 (scratch, off_inj),
-                (weights, desc.hc_ffn_norm_off),
+                weights.weight_slice(desc.hc_ffn_norm_off),
                 (scratch, off_xn),
                 2048,
                 4,
@@ -3714,7 +3714,7 @@ impl Qwen4MetalState {
             bar(enc, &[scratch]);
             qsa_ple.encode_hc_down_q8_0_fast(
                 enc,
-                (weights, desc.hc_ffn_down_off),
+                weights.weight_slice(desc.hc_ffn_down_off),
                 (scratch, off_xn),
                 (scratch, off_lo),
                 (scratch, off_inj),
@@ -3725,7 +3725,7 @@ impl Qwen4MetalState {
             bar(enc, &[scratch]);
             mega.encode_mega_hc_up_mix_q4_k(
                 enc,
-                (weights, desc.hc_ffn_up_off),
+                weights.weight_slice(desc.hc_ffn_up_off),
                 (scratch, off_lo),
                 (scratch, off_xn),
                 (scratch, off_mixed),
@@ -3745,10 +3745,10 @@ impl Qwen4MetalState {
             qsa_ple.encode_ffn_router_shexp_fast(
                 enc,
                 &rs_args,
-                (weights, desc.ffn_gate_inp_off),
-                (weights, desc.ffn_gate_inp_shexp_off),
-                (weights, desc.ffn_gate_shexp_off),
-                (weights, desc.ffn_up_shexp_off),
+                weights.weight_slice(desc.ffn_gate_inp_off),
+                weights.weight_slice(desc.ffn_gate_inp_shexp_off),
+                weights.weight_slice(desc.ffn_gate_shexp_off),
+                weights.weight_slice(desc.ffn_up_shexp_off),
                 (scratch, off_mixed),
                 (scratch, off_router_logit),
                 (scratch, off_shexp_gate),
@@ -3767,7 +3767,7 @@ impl Qwen4MetalState {
             qsa_ple.encode_ffn_shexp_down_fast(
                 enc,
                 &rs_args,
-                (weights, desc.ffn_down_shexp_off),
+                weights.weight_slice(desc.ffn_down_shexp_off),
                 (scratch, off_shexp_mid),
                 (scratch, off_shexp_gate),
                 (scratch, off_blk_out),
@@ -3784,8 +3784,8 @@ impl Qwen4MetalState {
                     dtype: desc.moe_gate_dtype,
                     expert_bytes: desc.moe_gate_exp_bytes,
                 },
-                (weights, desc.ffn_gate_exps_off),
-                (weights, desc.ffn_up_exps_off),
+                weights.weight_slice(desc.ffn_gate_exps_off),
+                weights.weight_slice(desc.ffn_up_exps_off),
                 (scratch, off_mixed),
                 (scratch, off_exp_ids),
                 (scratch, off_moe_mid),
@@ -3804,7 +3804,7 @@ impl Qwen4MetalState {
                     _pad: 0,
                     expert_bytes: desc.moe_down_exp_bytes,
                 },
-                (weights, desc.ffn_down_exps_off),
+                weights.weight_slice(desc.ffn_down_exps_off),
                 (scratch, off_moe_mid),
                 (scratch, off_exp_ids),
                 (scratch, off_exp_w),
@@ -3822,7 +3822,7 @@ impl Qwen4MetalState {
             (scratch, off_res_hc),
             (scratch, off_blk_out),
             (scratch, off_inj),
-            (weights, head.output_hc_norm_off),
+            weights.weight_slice(head.output_hc_norm_off),
             (scratch, off_xn),
             2048,
             4,
@@ -3843,7 +3843,10 @@ impl Qwen4MetalState {
             mem::size_of::<OutputHcArgs>() as u64,
             (&ohc_args as *const OutputHcArgs).cast(),
         );
-        enc.set_buffer(1, Some(weights), head.output_hc_down_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(head.output_hc_down_off);
+            enc.set_buffer(1, Some(_wb), _wo);
+        }
         enc.set_buffer(2, Some(scratch), 0);
         enc.dispatch_thread_groups(MTLSize::new(16, 1, 1), MTLSize::new(256, 1, 1));
         bar(enc, &[scratch]);
@@ -3854,7 +3857,10 @@ impl Qwen4MetalState {
             mem::size_of::<OutputHcArgs>() as u64,
             (&ohc_args as *const OutputHcArgs).cast(),
         );
-        enc.set_buffer(1, Some(weights), head.output_hc_up_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(head.output_hc_up_off);
+            enc.set_buffer(1, Some(_wb), _wo);
+        }
         enc.set_buffer(2, Some(scratch), 0);
         enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
         bar(enc, &[scratch]);
@@ -3872,7 +3878,10 @@ impl Qwen4MetalState {
                 mem::size_of::<crate::batch::EvbMmArgs>() as u64,
                 (&lm_args as *const crate::batch::EvbMmArgs).cast(),
             );
-            enc.set_buffer(1, Some(weights), head.output_weight_off);
+            {
+                let (_wb, _wo) = weights.weight_slice(head.output_weight_off);
+                enc.set_buffer(1, Some(_wb), _wo);
+            }
             enc.set_buffer(2, Some(scratch), off_mixed);
             enc.set_buffer(3, Some(&self.logits), 0);
             enc.dispatch_thread_groups(
@@ -3990,7 +3999,7 @@ impl MtpMetalState {
         &mut self,
         ctx: &EvonMetalContext,
         enc: &ComputeCommandEncoderRef,
-        weights: &BufferRef,
+        weights: &(impl crate::WeightSource + ?Sized),
         mtp: &MtpLayerOffsets,
         head: &ModelHeadOffsets,
         token_id: u32,
@@ -4050,10 +4059,19 @@ impl MtpMetalState {
             mem::size_of::<MtpEhArgs>() as u64,
             (&eh_args as *const MtpEhArgs).cast(),
         );
-        enc.set_buffer(1, Some(weights), head.token_embd_off);
-        enc.set_buffer(2, Some(weights), mtp.nextn_enorm_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(head.token_embd_off);
+            enc.set_buffer(1, Some(_wb), _wo);
+        }
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.nextn_enorm_off);
+            enc.set_buffer(2, Some(_wb), _wo);
+        }
         enc.set_buffer(3, Some(h_in_buf.0), h_in_buf.1);
-        enc.set_buffer(4, Some(weights), mtp.nextn_hnorm_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.nextn_hnorm_off);
+            enc.set_buffer(4, Some(_wb), _wo);
+        }
         enc.set_buffer(5, Some(&self.eh_buf), 0);
         enc.dispatch_thread_groups(MTLSize::new(2, 1, 1), MTLSize::new(256, 1, 1));
 
@@ -4064,7 +4082,10 @@ impl MtpMetalState {
             mem::size_of::<MtpEhArgs>() as u64,
             (&eh_args as *const MtpEhArgs).cast(),
         );
-        enc.set_buffer(1, Some(weights), mtp.nextn_eh_proj_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.nextn_eh_proj_off);
+            enc.set_buffer(1, Some(_wb), _wo);
+        }
         enc.set_buffer(2, Some(&self.eh_buf), 0);
         enc.set_buffer(3, Some(scratch), 0);
         enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
@@ -4082,7 +4103,10 @@ impl MtpMetalState {
             mem::size_of::<OutputHcArgs>() as u64,
             (&ohc_args as *const OutputHcArgs).cast(),
         );
-        enc.set_buffer(1, Some(weights), mtp.hc_attn_norm_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.hc_attn_norm_off);
+            enc.set_buffer(1, Some(_wb), _wo);
+        }
         enc.set_buffer(2, Some(scratch), 0);
         enc.dispatch_thread_groups(MTLSize::new(4, 1, 1), MTLSize::new(256, 1, 1));
 
@@ -4098,13 +4122,16 @@ impl MtpMetalState {
             mem::size_of::<HcDownQ4KArgs>() as u64,
             (&hc_dn_inj as *const HcDownQ4KArgs).cast(),
         );
-        enc.set_buffer(1, Some(weights), mtp.hc_attn_down_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.hc_attn_down_off);
+            enc.set_buffer(1, Some(_wb), _wo);
+        }
         enc.set_buffer(2, Some(scratch), 0);
         enc.dispatch_thread_groups(MTLSize::new(16, 1, 1), MTLSize::new(256, 1, 1));
 
         mega.encode_mega_hc_up_mix_q4_k(
             enc,
-            (weights, mtp.hc_attn_up_off),
+            weights.weight_slice(mtp.hc_attn_up_off),
             (scratch, off_lo),
             (scratch, off_xn),
             (scratch, off_mixed),
@@ -4130,11 +4157,26 @@ impl MtpMetalState {
             mem::size_of::<QsaProjArgs>() as u64,
             (&proj_args as *const QsaProjArgs).cast(),
         );
-        enc.set_buffer(1, Some(weights), mtp.attn_q_off);
-        enc.set_buffer(2, Some(weights), mtp.attn_k_off);
-        enc.set_buffer(3, Some(weights), mtp.attn_v_off);
-        enc.set_buffer(4, Some(weights), mtp.idx_q_off);
-        enc.set_buffer(5, Some(weights), mtp.idx_k_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.attn_q_off);
+            enc.set_buffer(1, Some(_wb), _wo);
+        }
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.attn_k_off);
+            enc.set_buffer(2, Some(_wb), _wo);
+        }
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.attn_v_off);
+            enc.set_buffer(3, Some(_wb), _wo);
+        }
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.idx_q_off);
+            enc.set_buffer(4, Some(_wb), _wo);
+        }
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.idx_k_off);
+            enc.set_buffer(5, Some(_wb), _wo);
+        }
         enc.set_buffer(6, Some(scratch), off_mixed);
         enc.set_buffer(7, Some(qt), o_qfull);
         enc.set_buffer(8, Some(qt), o_k);
@@ -4166,10 +4208,10 @@ impl MtpMetalState {
             (qt, o_v),
             (qt, o_iq_raw),
             (&self.idx_k_ring, 0),
-            (weights, mtp.q_norm_off),
-            (weights, mtp.k_norm_off),
-            (weights, mtp.idx_q_norm_off),
-            (weights, mtp.idx_k_norm_off),
+            weights.weight_slice(mtp.q_norm_off),
+            weights.weight_slice(mtp.k_norm_off),
+            weights.weight_slice(mtp.idx_q_norm_off),
+            weights.weight_slice(mtp.idx_k_norm_off),
             (qt, o_q),
             (qt, o_gate),
             (qt, o_iq),
@@ -4283,7 +4325,10 @@ impl MtpMetalState {
             mem::size_of::<QsaOutArgs>() as u64,
             (&out_args as *const QsaOutArgs).cast(),
         );
-        enc.set_buffer(1, Some(weights), mtp.attn_out_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.attn_out_off);
+            enc.set_buffer(1, Some(_wb), _wo);
+        }
         enc.set_buffer(2, Some(qt), o_attn_gated);
         enc.set_buffer(3, Some(scratch), off_blk_out);
         enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
@@ -4294,7 +4339,7 @@ impl MtpMetalState {
             (scratch, off_res_hc),
             (scratch, off_blk_out),
             (scratch, off_inj),
-            (weights, mtp.hc_ffn_norm_off),
+            weights.weight_slice(mtp.hc_ffn_norm_off),
             (scratch, off_xn),
             2048,
             4,
@@ -4306,13 +4351,16 @@ impl MtpMetalState {
             mem::size_of::<HcDownQ4KArgs>() as u64,
             (&hc_dn_inj as *const HcDownQ4KArgs).cast(),
         );
-        enc.set_buffer(1, Some(weights), mtp.hc_ffn_down_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.hc_ffn_down_off);
+            enc.set_buffer(1, Some(_wb), _wo);
+        }
         enc.set_buffer(2, Some(scratch), 0);
         enc.dispatch_thread_groups(MTLSize::new(16, 1, 1), MTLSize::new(256, 1, 1));
 
         mega.encode_mega_hc_up_mix_q4_k(
             enc,
-            (weights, mtp.hc_ffn_up_off),
+            weights.weight_slice(mtp.hc_ffn_up_off),
             (scratch, off_lo),
             (scratch, off_xn),
             (scratch, off_mixed),
@@ -4334,10 +4382,22 @@ impl MtpMetalState {
             mem::size_of::<RouterShexpArgs>() as u64,
             (&rs_args as *const RouterShexpArgs).cast(),
         );
-        enc.set_buffer(1, Some(weights), mtp.ffn_gate_inp_off);
-        enc.set_buffer(2, Some(weights), mtp.ffn_gate_inp_shexp_off);
-        enc.set_buffer(3, Some(weights), mtp.ffn_gate_shexp_off);
-        enc.set_buffer(4, Some(weights), mtp.ffn_up_shexp_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.ffn_gate_inp_off);
+            enc.set_buffer(1, Some(_wb), _wo);
+        }
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.ffn_gate_inp_shexp_off);
+            enc.set_buffer(2, Some(_wb), _wo);
+        }
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.ffn_gate_shexp_off);
+            enc.set_buffer(3, Some(_wb), _wo);
+        }
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.ffn_up_shexp_off);
+            enc.set_buffer(4, Some(_wb), _wo);
+        }
         enc.set_buffer(5, Some(scratch), off_mixed);
         enc.set_buffer(6, Some(scratch), off_router_logit);
         enc.set_buffer(7, Some(scratch), off_shexp_gate);
@@ -4359,7 +4419,10 @@ impl MtpMetalState {
             mem::size_of::<RouterShexpArgs>() as u64,
             (&rs_args as *const RouterShexpArgs).cast(),
         );
-        enc.set_buffer(1, Some(weights), mtp.ffn_down_shexp_off);
+        {
+            let (_wb, _wo) = weights.weight_slice(mtp.ffn_down_shexp_off);
+            enc.set_buffer(1, Some(_wb), _wo);
+        }
         enc.set_buffer(2, Some(scratch), off_shexp_mid);
         enc.set_buffer(3, Some(scratch), off_shexp_gate);
         enc.set_buffer(4, Some(scratch), off_blk_out);
@@ -4374,8 +4437,8 @@ impl MtpMetalState {
                 dtype: 12, // GGML Q4_K
                 expert_bytes: mtp.moe_gu_exp_bytes,
             },
-            (weights, mtp.ffn_gate_exps_off),
-            (weights, mtp.ffn_up_exps_off),
+            weights.weight_slice(mtp.ffn_gate_exps_off),
+            weights.weight_slice(mtp.ffn_up_exps_off),
             (scratch, off_mixed),
             (scratch, off_exp_ids),
             (scratch, off_moe_mid),
@@ -4393,7 +4456,7 @@ impl MtpMetalState {
                 _pad: 0,
                 expert_bytes: mtp.moe_dn_exp_bytes,
             },
-            (weights, mtp.ffn_down_exps_off),
+            weights.weight_slice(mtp.ffn_down_exps_off),
             (scratch, off_moe_mid),
             (scratch, off_exp_ids),
             (scratch, off_exp_w),
@@ -4409,7 +4472,7 @@ impl MtpMetalState {
             (scratch, off_res_hc),
             (scratch, off_blk_out),
             (scratch, off_inj),
-            (weights, mtp.hc_head_norm_off),
+            weights.weight_slice(mtp.hc_head_norm_off),
             (scratch, off_xn),
             2048,
             4,
@@ -4430,13 +4493,16 @@ impl MtpMetalState {
                 mem::size_of::<HcDownQ4KArgs>() as u64,
                 (&hc_dn_head as *const HcDownQ4KArgs).cast(),
             );
-            enc.set_buffer(1, Some(weights), mtp.hc_head_down_off);
+            {
+                let (_wb, _wo) = weights.weight_slice(mtp.hc_head_down_off);
+                enc.set_buffer(1, Some(_wb), _wo);
+            }
             enc.set_buffer(2, Some(scratch), 0);
             enc.dispatch_thread_groups(MTLSize::new(16, 1, 1), MTLSize::new(256, 1, 1));
 
             mega.encode_mega_hc_up_mix_q4_k(
                 enc,
-                (weights, mtp.hc_head_up_off),
+                weights.weight_slice(mtp.hc_head_up_off),
                 (scratch, off_lo),
                 (scratch, off_xn),
                 (scratch, off_mixed),
@@ -4446,7 +4512,7 @@ impl MtpMetalState {
             );
             mega.encode_mv_q5_k(
                 enc,
-                (weights, head.output_weight_off),
+                weights.weight_slice(head.output_weight_off),
                 (scratch, off_mixed),
                 (&self.logits, 0),
                 2048,

@@ -1691,7 +1691,7 @@ mod macos {
             ctx: &EvonMetalContext,
             enc: &ComputeCommandEncoderRef,
             batch: &Qwen4BatchScratch,
-            weights: &BufferRef,
+            weights: &(impl crate::WeightSource + ?Sized),
             layer_descs: &[PersistentMoeLayerDesc],
             qsa_layers: &[QsaLayerOffsets],
             ple: Option<&PleLayerOffsets>,
@@ -1740,7 +1740,7 @@ mod macos {
             ctx: &EvonMetalContext,
             enc: &ComputeCommandEncoderRef,
             batch: &Qwen4BatchScratch,
-            weights: &BufferRef,
+            weights: &(impl crate::WeightSource + ?Sized),
             layer_descs: &[PersistentMoeLayerDesc],
             qsa_layers: &[QsaLayerOffsets],
             ple: Option<&PleLayerOffsets>,
@@ -1792,7 +1792,7 @@ mod macos {
             ctx: &EvonMetalContext,
             enc: &ComputeCommandEncoderRef,
             batch: &Qwen4BatchScratch,
-            weights: &BufferRef,
+            weights: &(impl crate::WeightSource + ?Sized),
             layer_descs: &[PersistentMoeLayerDesc],
             qsa_layers: &[QsaLayerOffsets],
             ple: Option<&PleLayerOffsets>,
@@ -1846,7 +1846,7 @@ mod macos {
             ctx: &EvonMetalContext,
             enc: &ComputeCommandEncoderRef,
             batch: &Qwen4BatchScratch,
-            weights: &BufferRef,
+            weights: &(impl crate::WeightSource + ?Sized),
             layer_descs: &[PersistentMoeLayerDesc],
             qsa_layers: &[QsaLayerOffsets],
             ple: Option<&PleLayerOffsets>,
@@ -1912,8 +1912,8 @@ mod macos {
                     _pad2: 0,
                 },
                 (batch.token_ids_buf(staging_slot), 0),
-                (weights, head.token_embd_off),
-                (weights, layer_descs[0].hc_attn_norm_off),
+                weights.weight_slice(head.token_embd_off),
+                weights.weight_slice(layer_descs[0].hc_attn_norm_off),
                 (&batch.res_hc, 0),
                 (&batch.xn, 0),
             );
@@ -1973,7 +1973,7 @@ mod macos {
                             (&batch.res_hc, 0),
                             (&batch.blk_out, 0),
                             (&batch.inj, 0),
-                            (weights, desc.hc_attn_norm_off),
+                            weights.weight_slice(desc.hc_attn_norm_off),
                             (&batch.xn, 0),
                             (&batch.res_hc, 0),
                         );
@@ -1982,7 +1982,7 @@ mod macos {
                             nt,
                             2048,
                             8192,
-                            (weights, p.key_off),
+                            weights.weight_slice(p.key_off),
                             (batch.ple_emb_buf(staging_slot), 0),
                             (&batch.q_full, 0),
                         );
@@ -1991,7 +1991,7 @@ mod macos {
                             nt,
                             2048,
                             2048,
-                            (weights, p.value_off),
+                            weights.weight_slice(p.value_off),
                             (batch.ple_emb_buf(staging_slot), 0),
                             (&batch.mixed, 0),
                         );
@@ -2014,11 +2014,11 @@ mod macos {
                             },
                             (&batch.q_full, 0),
                             (&batch.mixed, 0),
-                            (weights, p.norm_key_off),
-                            (weights, p.norm_query_off),
-                            (weights, p.norm_conv_off),
-                            (weights, p.conv1d_off),
-                            (weights, desc.hc_attn_norm_off),
+                            weights.weight_slice(p.norm_key_off),
+                            weights.weight_slice(p.norm_query_off),
+                            weights.weight_slice(p.norm_conv_off),
+                            weights.weight_slice(p.conv1d_off),
+                            weights.weight_slice(desc.hc_attn_norm_off),
                             (&self.ple_conv_state, 0),
                             (&batch.res_hc, 0),
                             (&batch.xn, 0),
@@ -2041,7 +2041,7 @@ mod macos {
                             (&batch.res_hc, 0),
                             (&batch.blk_out, 0),
                             (&batch.inj, 0),
-                            (weights, desc.hc_attn_norm_off),
+                            weights.weight_slice(desc.hc_attn_norm_off),
                             (&batch.xn, 0),
                             (&batch.res_hc, 0),
                         );
@@ -2063,7 +2063,7 @@ mod macos {
                         _pad0: 0,
                         _pad1: 0,
                     },
-                    (weights, desc.hc_attn_down_off),
+                    weights.weight_slice(desc.hc_attn_down_off),
                     (&batch.xn, 0),
                     (&batch.lo, 0),
                     (&batch.inj, 0),
@@ -2083,7 +2083,7 @@ mod macos {
                         _pad1: 0,
                         _pad2: 0,
                     },
-                    (weights, desc.hc_attn_up_off),
+                    weights.weight_slice(desc.hc_attn_up_off),
                     (&batch.lo, 0),
                     (&batch.xn, 0),
                     (&batch.mixed, 0),
@@ -2099,8 +2099,8 @@ mod macos {
                     if use_fused_b1 && n_tok == 1 && n_snaps == 0 {
                         qsa_ple.encode_gdn_qkvz_ba_fast(
                             enc,
-                            (weights, desc.attn_qkv_gate_off),
-                            (weights, desc.ssm_beta_alpha_off),
+                            weights.weight_slice(desc.attn_qkv_gate_off),
+                            weights.weight_slice(desc.ssm_beta_alpha_off),
                             (&batch.mixed, 0),
                             (&batch.qkvz, 0),
                             (&batch.ba, 0),
@@ -2116,9 +2116,9 @@ mod macos {
                             (&batch.ba, 0),
                             (conv_in, cv_bytes),
                             (conv_out, cv_bytes),
-                            (weights, desc.ssm_conv1d_off),
-                            (weights, desc.ssm_dt_off),
-                            (weights, desc.ssm_a_off),
+                            weights.weight_slice(desc.ssm_conv1d_off),
+                            weights.weight_slice(desc.ssm_dt_off),
+                            weights.weight_slice(desc.ssm_a_off),
                             (&self.ssm_state, st_bytes),
                             (&batch.gdn_out, 0),
                             (&batch.y_sq_part, 0),
@@ -2131,11 +2131,11 @@ mod macos {
 
                         qsa_ple.encode_gdn_ssm_out_evdn_fast(
                             enc,
-                            (weights, desc.ssm_out_off),
+                            weights.weight_slice(desc.ssm_out_off),
                             (&batch.gdn_out, 0),
                             (&batch.y_sq_part, 0),
                             (&batch.qkvz, 0),
-                            (weights, desc.ssm_norm_off),
+                            weights.weight_slice(desc.ssm_norm_off),
                             (&batch.blk_out, 0),
                             4096,
                             2048,
@@ -2152,7 +2152,7 @@ mod macos {
                                 nt,
                                 2048,
                                 64,
-                                (weights, desc.ssm_beta_alpha_off),
+                                weights.weight_slice(desc.ssm_beta_alpha_off),
                                 (&batch.mixed, 0),
                                 (&batch.ba, 0),
                             );
@@ -2163,7 +2163,7 @@ mod macos {
                                 nt,
                                 2048,
                                 12_288,
-                                (weights, desc.attn_qkv_gate_off),
+                                weights.weight_slice(desc.attn_qkv_gate_off),
                                 (&batch.mixed, 0),
                                 (&batch.qkvz, 0),
                             );
@@ -2175,7 +2175,7 @@ mod macos {
                                 nt,
                                 2048,
                                 12_288,
-                                (weights, desc.attn_qkv_gate_off),
+                                weights.weight_slice(desc.attn_qkv_gate_off),
                                 (&batch.mixed, 0),
                                 (&batch.qkvz, 0),
                             );
@@ -2186,7 +2186,7 @@ mod macos {
                                 nt,
                                 2048,
                                 64,
-                                (weights, desc.ssm_beta_alpha_off),
+                                weights.weight_slice(desc.ssm_beta_alpha_off),
                                 (&batch.mixed, 0),
                                 (&batch.ba, 0),
                             );
@@ -2214,10 +2214,10 @@ mod macos {
                             (&batch.ba, 0),
                             (conv_in, cv_bytes),
                             (conv_out, cv_bytes),
-                            (weights, desc.ssm_conv1d_off),
-                            (weights, desc.ssm_dt_off),
-                            (weights, desc.ssm_a_off),
-                            (weights, desc.ssm_norm_off),
+                            weights.weight_slice(desc.ssm_conv1d_off),
+                            weights.weight_slice(desc.ssm_dt_off),
+                            weights.weight_slice(desc.ssm_a_off),
+                            weights.weight_slice(desc.ssm_norm_off),
                             (&self.ssm_state, st_bytes),
                             (&batch.gdn_out, 0),
                             (&batch.conv_snap, 0),
@@ -2232,7 +2232,7 @@ mod macos {
                             nt,
                             4096,
                             2048,
-                            (weights, desc.ssm_out_off),
+                            weights.weight_slice(desc.ssm_out_off),
                             (&batch.gdn_out, 0),
                             (&batch.blk_out, 0),
                         );
@@ -2258,11 +2258,11 @@ mod macos {
                                 _pad0: 0,
                                 _pad1: 0,
                             },
-                            (weights, q.attn_q_off),
-                            (weights, q.attn_k_off),
-                            (weights, q.attn_v_off),
-                            (weights, q.idx_q_off),
-                            (weights, q.idx_k_off),
+                            weights.weight_slice(q.attn_q_off),
+                            weights.weight_slice(q.attn_k_off),
+                            weights.weight_slice(q.attn_v_off),
+                            weights.weight_slice(q.idx_q_off),
+                            weights.weight_slice(q.idx_k_off),
                             (&batch.mixed, 0),
                             (&batch.q_full, 0),
                             (&batch.k, 0),
@@ -2305,10 +2305,10 @@ mod macos {
                                 (&batch.v, 0),
                                 (&batch.idx_q_raw, 0),
                                 (&self.idx_k_ring, qs * ring_layer_bytes),
-                                (weights, q.q_norm_off),
-                                (weights, q.k_norm_off),
-                                (weights, q.idx_q_norm_off),
-                                (weights, q.idx_k_norm_off),
+                                weights.weight_slice(q.q_norm_off),
+                                weights.weight_slice(q.k_norm_off),
+                                weights.weight_slice(q.idx_q_norm_off),
+                                weights.weight_slice(q.idx_k_norm_off),
                                 (&batch.q, 0),
                                 (&batch.gate, 0),
                                 (&batch.idx_q, 0),
@@ -2326,10 +2326,10 @@ mod macos {
                                 (&batch.v, 0),
                                 (&batch.idx_q_raw, 0),
                                 (&self.idx_k_ring, qs * ring_layer_bytes),
-                                (weights, q.q_norm_off),
-                                (weights, q.k_norm_off),
-                                (weights, q.idx_q_norm_off),
-                                (weights, q.idx_k_norm_off),
+                                weights.weight_slice(q.q_norm_off),
+                                weights.weight_slice(q.k_norm_off),
+                                weights.weight_slice(q.idx_q_norm_off),
+                                weights.weight_slice(q.idx_k_norm_off),
                                 (&batch.q, 0),
                                 (&batch.gate, 0),
                                 (&batch.idx_q, 0),
@@ -2360,7 +2360,7 @@ mod macos {
                                 nt,
                                 2048,
                                 128,
-                                (weights, q.idx_k_off),
+                                weights.weight_slice(q.idx_k_off),
                                 (&batch.mixed, 0),
                                 (&batch.idx_k_raw, 0),
                             );
@@ -2371,7 +2371,7 @@ mod macos {
                                 nt,
                                 2048,
                                 512,
-                                (weights, q.idx_q_off),
+                                weights.weight_slice(q.idx_q_off),
                                 (&batch.mixed, 0),
                                 (&batch.idx_q_raw, 0),
                             );
@@ -2382,7 +2382,7 @@ mod macos {
                                 nt,
                                 2048,
                                 512,
-                                (weights, q.attn_k_off),
+                                weights.weight_slice(q.attn_k_off),
                                 (&batch.mixed, 0),
                                 (&batch.k, 0),
                             );
@@ -2393,7 +2393,7 @@ mod macos {
                                 nt,
                                 2048,
                                 512,
-                                (weights, q.attn_v_off),
+                                weights.weight_slice(q.attn_v_off),
                                 (&batch.mixed, 0),
                                 (&batch.v, 0),
                             );
@@ -2404,7 +2404,7 @@ mod macos {
                                 nt,
                                 2048,
                                 8192,
-                                (weights, q.attn_q_off),
+                                weights.weight_slice(q.attn_q_off),
                                 (&batch.mixed, 0),
                                 (&batch.q_full, 0),
                             );
@@ -2416,7 +2416,7 @@ mod macos {
                                 nt,
                                 2048,
                                 8192,
-                                (weights, q.attn_q_off),
+                                weights.weight_slice(q.attn_q_off),
                                 (&batch.mixed, 0),
                                 (&batch.q_full, 0),
                             );
@@ -2427,7 +2427,7 @@ mod macos {
                                 nt,
                                 2048,
                                 512,
-                                (weights, q.attn_k_off),
+                                weights.weight_slice(q.attn_k_off),
                                 (&batch.mixed, 0),
                                 (&batch.k, 0),
                             );
@@ -2438,7 +2438,7 @@ mod macos {
                                 nt,
                                 2048,
                                 512,
-                                (weights, q.attn_v_off),
+                                weights.weight_slice(q.attn_v_off),
                                 (&batch.mixed, 0),
                                 (&batch.v, 0),
                             );
@@ -2449,7 +2449,7 @@ mod macos {
                                 nt,
                                 2048,
                                 512,
-                                (weights, q.idx_q_off),
+                                weights.weight_slice(q.idx_q_off),
                                 (&batch.mixed, 0),
                                 (&batch.idx_q_raw, 0),
                             );
@@ -2460,7 +2460,7 @@ mod macos {
                                 nt,
                                 2048,
                                 128,
-                                (weights, q.idx_k_off),
+                                weights.weight_slice(q.idx_k_off),
                                 (&batch.mixed, 0),
                                 (&batch.idx_k_raw, 0),
                             );
@@ -2508,10 +2508,10 @@ mod macos {
                                     (&batch.idx_q_raw, 0),
                                     (&batch.idx_k_raw, 0),
                                     (&self.idx_k_ring, qs * ring_layer_bytes),
-                                    (weights, q.q_norm_off),
-                                    (weights, q.k_norm_off),
-                                    (weights, q.idx_q_norm_off),
-                                    (weights, q.idx_k_norm_off),
+                                    weights.weight_slice(q.q_norm_off),
+                                    weights.weight_slice(q.k_norm_off),
+                                    weights.weight_slice(q.idx_q_norm_off),
+                                    weights.weight_slice(q.idx_k_norm_off),
                                     (&batch.q, 0),
                                     (&batch.gate, 0),
                                     (&batch.idx_q, 0),
@@ -2530,10 +2530,10 @@ mod macos {
                                     (&batch.idx_q_raw, 0),
                                     (&batch.idx_k_raw, 0),
                                     (&self.idx_k_ring, qs * ring_layer_bytes),
-                                    (weights, q.q_norm_off),
-                                    (weights, q.k_norm_off),
-                                    (weights, q.idx_q_norm_off),
-                                    (weights, q.idx_k_norm_off),
+                                    weights.weight_slice(q.q_norm_off),
+                                    weights.weight_slice(q.k_norm_off),
+                                    weights.weight_slice(q.idx_q_norm_off),
+                                    weights.weight_slice(q.idx_k_norm_off),
                                     (&batch.q, 0),
                                     (&batch.gate, 0),
                                     (&batch.idx_q, 0),
@@ -2791,7 +2791,7 @@ mod macos {
                         nt,
                         4096,
                         2048,
-                        (weights, q.attn_out_off),
+                        weights.weight_slice(q.attn_out_off),
                         (&batch.attn_gated, 0),
                         (&batch.blk_out, 0),
                     );
@@ -2814,7 +2814,7 @@ mod macos {
                     (&batch.res_hc, 0),
                     (&batch.blk_out, 0),
                     (&batch.inj, 0),
-                    (weights, desc.hc_ffn_norm_off),
+                    weights.weight_slice(desc.hc_ffn_norm_off),
                     (&batch.xn, 0),
                     (&batch.res_hc, 0),
                 );
@@ -2833,7 +2833,7 @@ mod macos {
                         _pad0: 0,
                         _pad1: 0,
                     },
-                    (weights, desc.hc_ffn_down_off),
+                    weights.weight_slice(desc.hc_ffn_down_off),
                     (&batch.xn, 0),
                     (&batch.lo, 0),
                     (&batch.inj, 0),
@@ -2853,7 +2853,7 @@ mod macos {
                         _pad1: 0,
                         _pad2: 0,
                     },
-                    (weights, desc.hc_ffn_up_off),
+                    weights.weight_slice(desc.hc_ffn_up_off),
                     (&batch.lo, 0),
                     (&batch.xn, 0),
                     (&batch.mixed, 0),
@@ -2871,10 +2871,10 @@ mod macos {
                     enc,
                     false,
                     &rs_args,
-                    (weights, desc.ffn_gate_inp_off),
-                    (weights, desc.ffn_gate_inp_shexp_off),
-                    (weights, desc.ffn_gate_shexp_off),
-                    (weights, desc.ffn_up_shexp_off),
+                    weights.weight_slice(desc.ffn_gate_inp_off),
+                    weights.weight_slice(desc.ffn_gate_inp_shexp_off),
+                    weights.weight_slice(desc.ffn_gate_shexp_off),
+                    weights.weight_slice(desc.ffn_up_shexp_off),
                     (&batch.mixed, 0),
                     (&batch.router_logits, 0),
                     (&batch.shexp_gate, 0),
@@ -2898,15 +2898,17 @@ mod macos {
                         _pad0: 0,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    if let Some((b_var, b_ng)) =
-                        crate::moe::iq1_b01_gu_cfg(n_tok, desc.moe_gate_dtype)
-                    {
+                    if let Some((b_var, b_ng)) = crate::moe::iq1_b01_gu_cfg_for(
+                        ctx.chip_profile(),
+                        n_tok,
+                        desc.moe_gate_dtype,
+                    ) {
                         moe.encode_gate_up_silu_routed_iq1_b01_batch(
                             enc,
                             b_var,
                             &gu_rargs,
-                            (weights, desc.ffn_gate_exps_off),
-                            (weights, desc.ffn_up_exps_off),
+                            weights.weight_slice(desc.ffn_gate_exps_off),
+                            weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
                             (&batch.router_logits, 0),
                             (&batch.exp_ids, 0),
@@ -2915,15 +2917,17 @@ mod macos {
                             nt,
                             b_ng,
                         );
-                    } else if let Some((a_var, a_ng)) =
-                        crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
-                    {
+                    } else if let Some((a_var, a_ng)) = crate::moe::iq2_algsgn_gu_cfg_for(
+                        ctx.chip_profile(),
+                        n_tok,
+                        desc.moe_gate_dtype,
+                    ) {
                         moe.encode_gate_up_silu_routed_iq2_algsgn_batch(
                             enc,
                             a_var,
                             &gu_rargs,
-                            (weights, desc.ffn_gate_exps_off),
-                            (weights, desc.ffn_up_exps_off),
+                            weights.weight_slice(desc.ffn_gate_exps_off),
+                            weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
                             (&batch.router_logits, 0),
                             (&batch.exp_ids, 0),
@@ -2942,7 +2946,7 @@ mod macos {
                         enc,
                         false,
                         &rs_args,
-                        (weights, desc.ffn_down_shexp_off),
+                        weights.weight_slice(desc.ffn_down_shexp_off),
                         (&batch.shexp_mid, 0),
                         (&batch.shexp_gate, 0),
                         (&batch.blk_out, 0),
@@ -2990,7 +2994,7 @@ mod macos {
                             enc,
                             false,
                             &rs_args,
-                            (weights, desc.ffn_down_shexp_off),
+                            weights.weight_slice(desc.ffn_down_shexp_off),
                             (&batch.shexp_mid, 0),
                             (&batch.shexp_gate, 0),
                             (&batch.blk_out, 0),
@@ -2999,8 +3003,8 @@ mod macos {
                         moe.encode_gate_up_silu_split_m12_5n_presorted_batch(
                             enc,
                             &gu_args,
-                            (weights, desc.ffn_gate_exps_off),
-                            (weights, desc.ffn_up_exps_off),
+                            weights.weight_slice(desc.ffn_gate_exps_off),
+                            weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
                             &batch.moe_grp,
                             (&batch.moe_mid, 0),
@@ -3024,7 +3028,7 @@ mod macos {
                             enc,
                             false,
                             &rs_args,
-                            (weights, desc.ffn_down_shexp_off),
+                            weights.weight_slice(desc.ffn_down_shexp_off),
                             (&batch.shexp_mid, 0),
                             (&batch.shexp_gate, 0),
                             (&batch.blk_out, 0),
@@ -3033,38 +3037,42 @@ mod macos {
                             moe.encode_gate_up_silu_split_m12_5n_batch(
                                 enc,
                                 &gu_args,
-                                (weights, desc.ffn_gate_exps_off),
-                                (weights, desc.ffn_up_exps_off),
+                                weights.weight_slice(desc.ffn_gate_exps_off),
+                                weights.weight_slice(desc.ffn_up_exps_off),
                                 (&batch.mixed, 0),
                                 (&batch.exp_ids, 0),
                                 &batch.moe_grp,
                                 (&batch.moe_mid, 0),
                                 nt,
                             );
-                        } else if let Some((b_var, b_ng)) =
-                            crate::moe::iq1_b01_gu_cfg(n_tok, desc.moe_gate_dtype)
-                        {
+                        } else if let Some((b_var, b_ng)) = crate::moe::iq1_b01_gu_cfg_for(
+                            ctx.chip_profile(),
+                            n_tok,
+                            desc.moe_gate_dtype,
+                        ) {
                             moe.encode_gate_up_silu_iq1_b01_batch(
                                 enc,
                                 b_var,
                                 &gu_args,
-                                (weights, desc.ffn_gate_exps_off),
-                                (weights, desc.ffn_up_exps_off),
+                                weights.weight_slice(desc.ffn_gate_exps_off),
+                                weights.weight_slice(desc.ffn_up_exps_off),
                                 (&batch.mixed, 0),
                                 (&batch.exp_ids, 0),
                                 (&batch.moe_mid, 0),
                                 nt,
                                 b_ng,
                             );
-                        } else if let Some((a_var, a_ng)) =
-                            crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
-                        {
+                        } else if let Some((a_var, a_ng)) = crate::moe::iq2_algsgn_gu_cfg_for(
+                            ctx.chip_profile(),
+                            n_tok,
+                            desc.moe_gate_dtype,
+                        ) {
                             moe.encode_gate_up_silu_iq2_algsgn_batch(
                                 enc,
                                 a_var,
                                 &gu_args,
-                                (weights, desc.ffn_gate_exps_off),
-                                (weights, desc.ffn_up_exps_off),
+                                weights.weight_slice(desc.ffn_gate_exps_off),
+                                weights.weight_slice(desc.ffn_up_exps_off),
                                 (&batch.mixed, 0),
                                 (&batch.exp_ids, 0),
                                 (&batch.moe_mid, 0),
@@ -3093,7 +3101,8 @@ mod macos {
                     _pad: 0,
                     expert_bytes: desc.moe_down_exp_bytes,
                 };
-                let dn_ng = crate::moe::moe_dn_ng_dt(n_tok, desc.moe_down_dtype);
+                let dn_ng =
+                    crate::moe::moe_dn_ng_dt_for(ctx.chip_profile(), n_tok, desc.moe_down_dtype);
                 let use_5n_5p_dn = (12..=32).contains(&n_tok)
                     && top_k_exp == 8
                     && n_expert <= 256
@@ -3104,7 +3113,7 @@ mod macos {
                     moe.encode_down_merge_cap_5p_presorted_batch(
                         enc,
                         &dn_args,
-                        (weights, desc.ffn_down_exps_off),
+                        weights.weight_slice(desc.ffn_down_exps_off),
                         (&batch.moe_mid, 0),
                         (&batch.exp_w, 0),
                         &batch.moe_grp,
@@ -3124,7 +3133,7 @@ mod macos {
                     moe.encode_down_merge_cap_5p_batch(
                         enc,
                         &dn_args,
-                        (weights, desc.ffn_down_exps_off),
+                        weights.weight_slice(desc.ffn_down_exps_off),
                         (&batch.moe_mid, 0),
                         (&batch.exp_ids, 0),
                         (&batch.exp_w, 0),
@@ -3139,7 +3148,7 @@ mod macos {
                     moe.encode_down_merge_r32_batch(
                         enc,
                         &dn_args,
-                        (weights, desc.ffn_down_exps_off),
+                        weights.weight_slice(desc.ffn_down_exps_off),
                         (&batch.moe_mid, 0),
                         (&batch.exp_ids, 0),
                         (&batch.exp_w, 0),
@@ -3169,7 +3178,7 @@ mod macos {
                 (&batch.res_hc, 0),
                 (&batch.blk_out, 0),
                 (&batch.inj, 0),
-                (weights, head.output_hc_norm_off),
+                weights.weight_slice(head.output_hc_norm_off),
                 (&batch.xn, 0),
                 (&batch.h_out_ring, 0),
             );
@@ -3192,7 +3201,7 @@ mod macos {
                             _pad0: 0,
                             _pad1: 0,
                         },
-                        (weights, head.output_hc_down_off),
+                        weights.weight_slice(head.output_hc_down_off),
                         (&batch.xn, last_xn),
                         (&batch.lo, 0),
                         (&batch.inj, 0),
@@ -3211,7 +3220,7 @@ mod macos {
                             _pad1: 0,
                             _pad2: 0,
                         },
-                        (weights, head.output_hc_up_off),
+                        weights.weight_slice(head.output_hc_up_off),
                         (&batch.lo, 0),
                         (&batch.xn, last_xn),
                         (&batch.mixed, 0),
@@ -3224,7 +3233,7 @@ mod macos {
                         1,
                         2048,
                         batch.n_vocab as u32,
-                        (weights, head.output_weight_off),
+                        weights.weight_slice(head.output_weight_off),
                         (&batch.mixed, 0),
                         (&batch.logits_batch, 0),
                     );
@@ -3252,7 +3261,7 @@ mod macos {
                             _pad0: 0,
                             _pad1: 0,
                         },
-                        (weights, head.output_hc_down_off),
+                        weights.weight_slice(head.output_hc_down_off),
                         (&batch.xn, 0),
                         (&batch.lo, 0),
                         (&batch.inj, 0),
@@ -3271,7 +3280,7 @@ mod macos {
                             _pad1: 0,
                             _pad2: 0,
                         },
-                        (weights, head.output_hc_up_off),
+                        weights.weight_slice(head.output_hc_up_off),
                         (&batch.lo, 0),
                         (&batch.xn, 0),
                         (&batch.mixed, 0),
@@ -3284,7 +3293,7 @@ mod macos {
                         nt,
                         2048,
                         batch.n_vocab as u32,
-                        (weights, head.output_weight_off),
+                        weights.weight_slice(head.output_weight_off),
                         (&batch.mixed, 0),
                         (&batch.logits_batch, 0),
                     );
@@ -3366,7 +3375,7 @@ mod macos {
             ctx: &EvonMetalContext,
             enc: &ComputeCommandEncoderRef,
             mb: &MtpBatchScratch,
-            weights: &BufferRef,
+            weights: &(impl crate::WeightSource + ?Sized),
             mtp: &MtpLayerOffsets,
             head: &ModelHeadOffsets,
             token_ids: (&BufferRef, u64),
@@ -3421,7 +3430,7 @@ mod macos {
             ctx: &EvonMetalContext,
             enc: &ComputeCommandEncoderRef,
             mb: &MtpBatchScratch,
-            weights: &BufferRef,
+            weights: &(impl crate::WeightSource + ?Sized),
             mtp: &MtpLayerOffsets,
             head: &ModelHeadOffsets,
             token_ids: (&BufferRef, u64),
@@ -3478,7 +3487,7 @@ mod macos {
             ctx: &EvonMetalContext,
             enc: &ComputeCommandEncoderRef,
             mb: &MtpBatchScratch,
-            weights: &BufferRef,
+            weights: &(impl crate::WeightSource + ?Sized),
             mtp: &MtpLayerOffsets,
             head: &ModelHeadOffsets,
             token_ids: (&BufferRef, u64),
@@ -3533,7 +3542,7 @@ mod macos {
             ctx: &EvonMetalContext,
             enc: &ComputeCommandEncoderRef,
             mb: &MtpBatchScratch,
-            weights: &BufferRef,
+            weights: &(impl crate::WeightSource + ?Sized),
             mtp: &MtpLayerOffsets,
             head: &ModelHeadOffsets,
             token_ids: (&BufferRef, u64),
@@ -3587,10 +3596,10 @@ mod macos {
                     rms_eps,
                 },
                 token_ids,
-                (weights, head.token_embd_off),
-                (weights, mtp.nextn_enorm_off),
+                weights.weight_slice(head.token_embd_off),
+                weights.weight_slice(mtp.nextn_enorm_off),
                 h_in,
-                (weights, mtp.nextn_hnorm_off),
+                weights.weight_slice(mtp.nextn_hnorm_off),
                 (&mb.eh_buf, 0),
             );
             b1(enc, &mb.eh_buf);
@@ -3602,7 +3611,7 @@ mod macos {
                     hc_mult: 4,
                     rms_eps,
                 },
-                (weights, mtp.nextn_eh_proj_off),
+                weights.weight_slice(mtp.nextn_eh_proj_off),
                 (&mb.eh_buf, 0),
                 (&mb.res_hc, 0),
             );
@@ -3620,7 +3629,7 @@ mod macos {
                     _pad1: 0,
                 },
                 (&mb.res_hc, 0),
-                (weights, mtp.hc_attn_norm_off),
+                weights.weight_slice(mtp.hc_attn_norm_off),
                 (&mb.xn, 0),
             );
             b1(enc, &mb.xn);
@@ -3639,7 +3648,7 @@ mod macos {
                     _pad0: 0,
                     _pad1: 0,
                 },
-                (weights, mtp.hc_attn_down_off),
+                weights.weight_slice(mtp.hc_attn_down_off),
                 (&mb.xn, 0),
                 (&mb.lo, 0),
                 (&mb.inj, 0),
@@ -3658,7 +3667,7 @@ mod macos {
                     _pad1: 0,
                     _pad2: 0,
                 },
-                (weights, mtp.hc_attn_up_off),
+                weights.weight_slice(mtp.hc_attn_up_off),
                 (&mb.lo, 0),
                 (&mb.xn, 0),
                 (&mb.mixed, 0),
@@ -3685,7 +3694,7 @@ mod macos {
                     1,
                     2048,
                     8192,
-                    (weights, mtp.attn_q_off),
+                    weights.weight_slice(mtp.attn_q_off),
                     (&mb.mixed, last_mixed_off),
                     (&mb.q_full, last_qfull_off),
                 );
@@ -3697,7 +3706,7 @@ mod macos {
                 nt,
                 2048,
                 512,
-                (weights, mtp.attn_k_off),
+                weights.weight_slice(mtp.attn_k_off),
                 (&mb.mixed, 0),
                 (&mb.k, 0),
             );
@@ -3708,7 +3717,7 @@ mod macos {
                 nt,
                 2048,
                 512,
-                (weights, mtp.attn_v_off),
+                weights.weight_slice(mtp.attn_v_off),
                 (&mb.mixed, 0),
                 (&mb.v, 0),
             );
@@ -3720,7 +3729,7 @@ mod macos {
                     1,
                     2048,
                     512,
-                    (weights, mtp.idx_q_off),
+                    weights.weight_slice(mtp.idx_q_off),
                     (&mb.mixed, last_mixed_off),
                     (&mb.idx_q_raw, last_idxq_off),
                 );
@@ -3732,7 +3741,7 @@ mod macos {
                 nt,
                 2048,
                 128,
-                (weights, mtp.idx_k_off),
+                weights.weight_slice(mtp.idx_k_off),
                 (&mb.mixed, 0),
                 (&mb.idx_k_raw, 0),
             );
@@ -3783,10 +3792,10 @@ mod macos {
                     (&mb.idx_q_raw, 0),
                     (&mb.idx_k_raw, 0),
                     (&self.idx_k_ring, 0),
-                    (weights, mtp.q_norm_off),
-                    (weights, mtp.k_norm_off),
-                    (weights, mtp.idx_q_norm_off),
-                    (weights, mtp.idx_k_norm_off),
+                    weights.weight_slice(mtp.q_norm_off),
+                    weights.weight_slice(mtp.k_norm_off),
+                    weights.weight_slice(mtp.idx_q_norm_off),
+                    weights.weight_slice(mtp.idx_k_norm_off),
                     (&mb.q, 0),
                     (&mb.gate, 0),
                     (&mb.idx_q, 0),
@@ -3974,7 +3983,7 @@ mod macos {
                 1,
                 4096,
                 2048,
-                (weights, mtp.attn_out_off),
+                weights.weight_slice(mtp.attn_out_off),
                 (&mb.attn_gated, 0),
                 (&mb.blk_out, 0),
             );
@@ -3996,7 +4005,7 @@ mod macos {
                 (&mb.res_hc, last_hc_off),
                 (&mb.blk_out, 0),
                 (&mb.inj, last_inj_off),
-                (weights, mtp.hc_ffn_norm_off),
+                weights.weight_slice(mtp.hc_ffn_norm_off),
                 (&mb.xn, 0),
                 (&mb.res_hc, last_hc_off),
             );
@@ -4014,7 +4023,7 @@ mod macos {
                     _pad0: 0,
                     _pad1: 0,
                 },
-                (weights, mtp.hc_ffn_down_off),
+                weights.weight_slice(mtp.hc_ffn_down_off),
                 (&mb.xn, 0),
                 (&mb.lo, 0),
                 (&mb.inj, 0),
@@ -4033,7 +4042,7 @@ mod macos {
                     _pad1: 0,
                     _pad2: 0,
                 },
-                (weights, mtp.hc_ffn_up_off),
+                weights.weight_slice(mtp.hc_ffn_up_off),
                 (&mb.lo, 0),
                 (&mb.xn, 0),
                 (&mb.mixed, 0),
@@ -4051,10 +4060,10 @@ mod macos {
                 enc,
                 true,
                 &rs_args,
-                (weights, mtp.ffn_gate_inp_off),
-                (weights, mtp.ffn_gate_inp_shexp_off),
-                (weights, mtp.ffn_gate_shexp_off),
-                (weights, mtp.ffn_up_shexp_off),
+                weights.weight_slice(mtp.ffn_gate_inp_off),
+                weights.weight_slice(mtp.ffn_gate_inp_shexp_off),
+                weights.weight_slice(mtp.ffn_gate_shexp_off),
+                weights.weight_slice(mtp.ffn_up_shexp_off),
                 (&mb.mixed, 0),
                 (&mb.router_logits, 0),
                 (&mb.shexp_gate, 0),
@@ -4077,7 +4086,7 @@ mod macos {
                 enc,
                 true,
                 &rs_args,
-                (weights, mtp.ffn_down_shexp_off),
+                weights.weight_slice(mtp.ffn_down_shexp_off),
                 (&mb.shexp_mid, 0),
                 (&mb.shexp_gate, 0),
                 (&mb.blk_out, 0),
@@ -4094,8 +4103,8 @@ mod macos {
                     dtype: 12,
                     expert_bytes: mtp.moe_gu_exp_bytes,
                 },
-                (weights, mtp.ffn_gate_exps_off),
-                (weights, mtp.ffn_up_exps_off),
+                weights.weight_slice(mtp.ffn_gate_exps_off),
+                weights.weight_slice(mtp.ffn_up_exps_off),
                 (&mb.mixed, 0),
                 (&mb.exp_ids, 0),
                 (&mb.moe_mid, 0),
@@ -4114,13 +4123,13 @@ mod macos {
                     _pad: 0,
                     expert_bytes: mtp.moe_dn_exp_bytes,
                 },
-                (weights, mtp.ffn_down_exps_off),
+                weights.weight_slice(mtp.ffn_down_exps_off),
                 (&mb.moe_mid, 0),
                 (&mb.exp_ids, 0),
                 (&mb.exp_w, 0),
                 (&mb.blk_out, 0),
                 (&mb.blk_out, 0),
-                76,
+                ctx.chip_profile().mtp_moe_dn_ng(),
                 128,
             );
             b1(enc, &mb.blk_out);
@@ -4142,7 +4151,7 @@ mod macos {
                 (&mb.res_hc, last_hc_off),
                 (&mb.blk_out, 0),
                 (&mb.inj, 0),
-                (weights, mtp.hc_head_norm_off),
+                weights.weight_slice(mtp.hc_head_norm_off),
                 (&mb.xn, 0),
                 (&mb.h_out_batch, last_hc_off),
             );
@@ -4162,7 +4171,7 @@ mod macos {
                         _pad0: 0,
                         _pad1: 0,
                     },
-                    (weights, mtp.hc_head_down_off),
+                    weights.weight_slice(mtp.hc_head_down_off),
                     (&mb.xn, 0),
                     (&mb.lo, 0),
                     (&mb.inj, 0),
@@ -4181,7 +4190,7 @@ mod macos {
                         _pad1: 0,
                         _pad2: 0,
                     },
-                    (weights, mtp.hc_head_up_off),
+                    weights.weight_slice(mtp.hc_head_up_off),
                     (&mb.lo, 0),
                     (&mb.xn, 0),
                     (&mb.mixed, 0),
@@ -4193,7 +4202,7 @@ mod macos {
                         n_base,
                         n_extra,
                         2048,
-                        (weights, head.output_weight_off),
+                        weights.weight_slice(head.output_weight_off),
                         (&mb.mixed, 0),
                         (&mb.extra_ids, 0),
                         (&self.logits, 0),
@@ -4208,7 +4217,7 @@ mod macos {
                         1,
                         2048,
                         n_vocab as u32,
-                        (weights, head.output_weight_off),
+                        weights.weight_slice(head.output_weight_off),
                         (&mb.mixed, 0),
                         (&self.logits, 0),
                     );
@@ -4260,7 +4269,7 @@ mod macos {
         enc: &ComputeCommandEncoderRef,
         slots: &mut [Qwen4MetalState],
         batch: &Qwen4BatchScratch,
-        weights: &BufferRef,
+        weights: &(impl crate::WeightSource + ?Sized),
         layer_descs: &[PersistentMoeLayerDesc],
         qsa_layers: &[QsaLayerOffsets],
         ple: Option<&PleLayerOffsets>,
@@ -4306,7 +4315,7 @@ mod macos {
         enc: &ComputeCommandEncoderRef,
         slots: &mut [Qwen4MetalState],
         batch: &Qwen4BatchScratch,
-        weights: &BufferRef,
+        weights: &(impl crate::WeightSource + ?Sized),
         layer_descs: &[PersistentMoeLayerDesc],
         qsa_layers: &[QsaLayerOffsets],
         ple: Option<&PleLayerOffsets>,
@@ -4353,7 +4362,7 @@ mod macos {
         enc: &ComputeCommandEncoderRef,
         slots: &mut [Qwen4MetalState],
         batch: &Qwen4BatchScratch,
-        weights: &BufferRef,
+        weights: &(impl crate::WeightSource + ?Sized),
         layer_descs: &[PersistentMoeLayerDesc],
         qsa_layers: &[QsaLayerOffsets],
         ple: Option<&PleLayerOffsets>,
@@ -4427,8 +4436,8 @@ mod macos {
                 _pad2: 0,
             },
             (batch.token_ids_buf(0), 0),
-            (weights, head.token_embd_off),
-            (weights, layer_descs[0].hc_attn_norm_off),
+            weights.weight_slice(head.token_embd_off),
+            weights.weight_slice(layer_descs[0].hc_attn_norm_off),
             (&batch.res_hc, 0),
             (&batch.xn, 0),
         );
@@ -4456,7 +4465,7 @@ mod macos {
                     (&batch.res_hc, 0),
                     (&batch.blk_out, 0),
                     (&batch.inj, 0),
-                    (weights, desc.hc_attn_norm_off),
+                    weights.weight_slice(desc.hc_attn_norm_off),
                     (&batch.xn, 0),
                     (&batch.res_hc, 0),
                 );
@@ -4465,7 +4474,7 @@ mod macos {
                     nt,
                     2048,
                     8192,
-                    (weights, p.key_off),
+                    weights.weight_slice(p.key_off),
                     (batch.ple_emb_buf(0), 0),
                     (&batch.q_full, 0),
                 );
@@ -4474,7 +4483,7 @@ mod macos {
                     nt,
                     2048,
                     2048,
-                    (weights, p.value_off),
+                    weights.weight_slice(p.value_off),
                     (batch.ple_emb_buf(0), 0),
                     (&batch.mixed, 0),
                 );
@@ -4499,11 +4508,11 @@ mod macos {
                         },
                         (&batch.q_full, 0),
                         (&batch.mixed, 0),
-                        (weights, p.norm_key_off),
-                        (weights, p.norm_query_off),
-                        (weights, p.norm_conv_off),
-                        (weights, p.conv1d_off),
-                        (weights, desc.hc_attn_norm_off),
+                        weights.weight_slice(p.norm_key_off),
+                        weights.weight_slice(p.norm_query_off),
+                        weights.weight_slice(p.norm_conv_off),
+                        weights.weight_slice(p.conv1d_off),
+                        weights.weight_slice(desc.hc_attn_norm_off),
                         (&slot.ple_conv_state, 0),
                         (&batch.res_hc, 0),
                         (&batch.xn, 0),
@@ -4527,7 +4536,7 @@ mod macos {
                     (&batch.res_hc, 0),
                     (&batch.blk_out, 0),
                     (&batch.inj, 0),
-                    (weights, desc.hc_attn_norm_off),
+                    weights.weight_slice(desc.hc_attn_norm_off),
                     (&batch.xn, 0),
                     (&batch.res_hc, 0),
                 );
@@ -4548,7 +4557,7 @@ mod macos {
                     _pad0: 0,
                     _pad1: 0,
                 },
-                (weights, desc.hc_attn_down_off),
+                weights.weight_slice(desc.hc_attn_down_off),
                 (&batch.xn, 0),
                 (&batch.lo, 0),
                 (&batch.inj, 0),
@@ -4568,7 +4577,7 @@ mod macos {
                     _pad1: 0,
                     _pad2: 0,
                 },
-                (weights, desc.hc_attn_up_off),
+                weights.weight_slice(desc.hc_attn_up_off),
                 (&batch.lo, 0),
                 (&batch.xn, 0),
                 (&batch.mixed, 0),
@@ -4590,7 +4599,7 @@ mod macos {
                         nt,
                         2048,
                         64,
-                        (weights, desc.ssm_beta_alpha_off),
+                        weights.weight_slice(desc.ssm_beta_alpha_off),
                         (&batch.mixed, 0),
                         (&batch.ba, 0),
                     );
@@ -4601,7 +4610,7 @@ mod macos {
                         nt,
                         2048,
                         12_288,
-                        (weights, desc.attn_qkv_gate_off),
+                        weights.weight_slice(desc.attn_qkv_gate_off),
                         (&batch.mixed, 0),
                         (&batch.qkvz, 0),
                     );
@@ -4613,7 +4622,7 @@ mod macos {
                         nt,
                         2048,
                         12_288,
-                        (weights, desc.attn_qkv_gate_off),
+                        weights.weight_slice(desc.attn_qkv_gate_off),
                         (&batch.mixed, 0),
                         (&batch.qkvz, 0),
                     );
@@ -4624,7 +4633,7 @@ mod macos {
                         nt,
                         2048,
                         64,
-                        (weights, desc.ssm_beta_alpha_off),
+                        weights.weight_slice(desc.ssm_beta_alpha_off),
                         (&batch.mixed, 0),
                         (&batch.ba, 0),
                     );
@@ -4661,10 +4670,10 @@ mod macos {
                         (&batch.ba, off * 64 * 4),
                         (conv_in, cv_bytes),
                         (conv_out, cv_bytes),
-                        (weights, desc.ssm_conv1d_off),
-                        (weights, desc.ssm_dt_off),
-                        (weights, desc.ssm_a_off),
-                        (weights, desc.ssm_norm_off),
+                        weights.weight_slice(desc.ssm_conv1d_off),
+                        weights.weight_slice(desc.ssm_dt_off),
+                        weights.weight_slice(desc.ssm_a_off),
+                        weights.weight_slice(desc.ssm_norm_off),
                         (&slot.ssm_state, st_bytes),
                         (&batch.gdn_out, off * 4096 * 4),
                         (&batch.conv_snap, 0),
@@ -4680,7 +4689,7 @@ mod macos {
                     nt,
                     4096,
                     2048,
-                    (weights, desc.ssm_out_off),
+                    weights.weight_slice(desc.ssm_out_off),
                     (&batch.gdn_out, 0),
                     (&batch.blk_out, 0),
                 );
@@ -4702,7 +4711,7 @@ mod macos {
                         nt,
                         2048,
                         128,
-                        (weights, q.idx_k_off),
+                        weights.weight_slice(q.idx_k_off),
                         (&batch.mixed, 0),
                         (&batch.idx_k_raw, 0),
                     );
@@ -4713,7 +4722,7 @@ mod macos {
                         nt,
                         2048,
                         512,
-                        (weights, q.idx_q_off),
+                        weights.weight_slice(q.idx_q_off),
                         (&batch.mixed, 0),
                         (&batch.idx_q_raw, 0),
                     );
@@ -4724,7 +4733,7 @@ mod macos {
                         nt,
                         2048,
                         512,
-                        (weights, q.attn_k_off),
+                        weights.weight_slice(q.attn_k_off),
                         (&batch.mixed, 0),
                         (&batch.k, 0),
                     );
@@ -4735,7 +4744,7 @@ mod macos {
                         nt,
                         2048,
                         512,
-                        (weights, q.attn_v_off),
+                        weights.weight_slice(q.attn_v_off),
                         (&batch.mixed, 0),
                         (&batch.v, 0),
                     );
@@ -4746,7 +4755,7 @@ mod macos {
                         nt,
                         2048,
                         8192,
-                        (weights, q.attn_q_off),
+                        weights.weight_slice(q.attn_q_off),
                         (&batch.mixed, 0),
                         (&batch.q_full, 0),
                     );
@@ -4758,7 +4767,7 @@ mod macos {
                         nt,
                         2048,
                         8192,
-                        (weights, q.attn_q_off),
+                        weights.weight_slice(q.attn_q_off),
                         (&batch.mixed, 0),
                         (&batch.q_full, 0),
                     );
@@ -4769,7 +4778,7 @@ mod macos {
                         nt,
                         2048,
                         512,
-                        (weights, q.attn_k_off),
+                        weights.weight_slice(q.attn_k_off),
                         (&batch.mixed, 0),
                         (&batch.k, 0),
                     );
@@ -4780,7 +4789,7 @@ mod macos {
                         nt,
                         2048,
                         512,
-                        (weights, q.attn_v_off),
+                        weights.weight_slice(q.attn_v_off),
                         (&batch.mixed, 0),
                         (&batch.v, 0),
                     );
@@ -4791,7 +4800,7 @@ mod macos {
                         nt,
                         2048,
                         512,
-                        (weights, q.idx_q_off),
+                        weights.weight_slice(q.idx_q_off),
                         (&batch.mixed, 0),
                         (&batch.idx_q_raw, 0),
                     );
@@ -4802,7 +4811,7 @@ mod macos {
                         nt,
                         2048,
                         128,
-                        (weights, q.idx_k_off),
+                        weights.weight_slice(q.idx_k_off),
                         (&batch.mixed, 0),
                         (&batch.idx_k_raw, 0),
                     );
@@ -4885,10 +4894,10 @@ mod macos {
                             (&batch.idx_q_raw, off * 512 * 4),
                             (&batch.idx_k_raw, off * 128 * 4),
                             (&slot.idx_k_ring, qs * ring_layer_bytes),
-                            (weights, q.q_norm_off),
-                            (weights, q.k_norm_off),
-                            (weights, q.idx_q_norm_off),
-                            (weights, q.idx_k_norm_off),
+                            weights.weight_slice(q.q_norm_off),
+                            weights.weight_slice(q.k_norm_off),
+                            weights.weight_slice(q.idx_q_norm_off),
+                            weights.weight_slice(q.idx_k_norm_off),
                             (&batch.q, off * 4096 * 4),
                             (&batch.gate, off * 4096 * 4),
                             (&batch.idx_q, off * 512 * 4),
@@ -4907,10 +4916,10 @@ mod macos {
                             (&batch.idx_q_raw, off * 512 * 4),
                             (&batch.idx_k_raw, off * 128 * 4),
                             (&slot.idx_k_ring, qs * ring_layer_bytes),
-                            (weights, q.q_norm_off),
-                            (weights, q.k_norm_off),
-                            (weights, q.idx_q_norm_off),
-                            (weights, q.idx_k_norm_off),
+                            weights.weight_slice(q.q_norm_off),
+                            weights.weight_slice(q.k_norm_off),
+                            weights.weight_slice(q.idx_q_norm_off),
+                            weights.weight_slice(q.idx_k_norm_off),
                             (&batch.q, off * 4096 * 4),
                             (&batch.gate, off * 4096 * 4),
                             (&batch.idx_q, off * 512 * 4),
@@ -5219,7 +5228,7 @@ mod macos {
                     nt,
                     4096,
                     2048,
-                    (weights, q.attn_out_off),
+                    weights.weight_slice(q.attn_out_off),
                     (&batch.attn_gated, 0),
                     (&batch.blk_out, 0),
                 );
@@ -5242,7 +5251,7 @@ mod macos {
                 (&batch.res_hc, 0),
                 (&batch.blk_out, 0),
                 (&batch.inj, 0),
-                (weights, desc.hc_ffn_norm_off),
+                weights.weight_slice(desc.hc_ffn_norm_off),
                 (&batch.xn, 0),
                 (&batch.res_hc, 0),
             );
@@ -5261,7 +5270,7 @@ mod macos {
                     _pad0: 0,
                     _pad1: 0,
                 },
-                (weights, desc.hc_ffn_down_off),
+                weights.weight_slice(desc.hc_ffn_down_off),
                 (&batch.xn, 0),
                 (&batch.lo, 0),
                 (&batch.inj, 0),
@@ -5281,7 +5290,7 @@ mod macos {
                     _pad1: 0,
                     _pad2: 0,
                 },
-                (weights, desc.hc_ffn_up_off),
+                weights.weight_slice(desc.hc_ffn_up_off),
                 (&batch.lo, 0),
                 (&batch.xn, 0),
                 (&batch.mixed, 0),
@@ -5298,10 +5307,10 @@ mod macos {
                 enc,
                 false,
                 &rs_args,
-                (weights, desc.ffn_gate_inp_off),
-                (weights, desc.ffn_gate_inp_shexp_off),
-                (weights, desc.ffn_gate_shexp_off),
-                (weights, desc.ffn_up_shexp_off),
+                weights.weight_slice(desc.ffn_gate_inp_off),
+                weights.weight_slice(desc.ffn_gate_inp_shexp_off),
+                weights.weight_slice(desc.ffn_gate_shexp_off),
+                weights.weight_slice(desc.ffn_up_shexp_off),
                 (&batch.mixed, 0),
                 (&batch.router_logits, 0),
                 (&batch.shexp_gate, 0),
@@ -5324,14 +5333,15 @@ mod macos {
                     _pad0: 0,
                     expert_bytes: desc.moe_gate_exp_bytes,
                 };
-                if let Some((b_var, b_ng)) = crate::moe::iq1_b01_gu_cfg(n_tok, desc.moe_gate_dtype)
+                if let Some((b_var, b_ng)) =
+                    crate::moe::iq1_b01_gu_cfg_for(ctx.chip_profile(), n_tok, desc.moe_gate_dtype)
                 {
                     moe.encode_gate_up_silu_routed_iq1_b01_batch(
                         enc,
                         b_var,
                         &gu_rargs,
-                        (weights, desc.ffn_gate_exps_off),
-                        (weights, desc.ffn_up_exps_off),
+                        weights.weight_slice(desc.ffn_gate_exps_off),
+                        weights.weight_slice(desc.ffn_up_exps_off),
                         (&batch.mixed, 0),
                         (&batch.router_logits, 0),
                         (&batch.exp_ids, 0),
@@ -5340,15 +5350,17 @@ mod macos {
                         nt,
                         b_ng,
                     );
-                } else if let Some((a_var, a_ng)) =
-                    crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
-                {
+                } else if let Some((a_var, a_ng)) = crate::moe::iq2_algsgn_gu_cfg_for(
+                    ctx.chip_profile(),
+                    n_tok,
+                    desc.moe_gate_dtype,
+                ) {
                     moe.encode_gate_up_silu_routed_iq2_algsgn_batch(
                         enc,
                         a_var,
                         &gu_rargs,
-                        (weights, desc.ffn_gate_exps_off),
-                        (weights, desc.ffn_up_exps_off),
+                        weights.weight_slice(desc.ffn_gate_exps_off),
+                        weights.weight_slice(desc.ffn_up_exps_off),
                         (&batch.mixed, 0),
                         (&batch.router_logits, 0),
                         (&batch.exp_ids, 0),
@@ -5367,7 +5379,7 @@ mod macos {
                     enc,
                     false,
                     &rs_args,
-                    (weights, desc.ffn_down_shexp_off),
+                    weights.weight_slice(desc.ffn_down_shexp_off),
                     (&batch.shexp_mid, 0),
                     (&batch.shexp_gate, 0),
                     (&batch.blk_out, 0),
@@ -5412,7 +5424,7 @@ mod macos {
                         enc,
                         false,
                         &rs_args,
-                        (weights, desc.ffn_down_shexp_off),
+                        weights.weight_slice(desc.ffn_down_shexp_off),
                         (&batch.shexp_mid, 0),
                         (&batch.shexp_gate, 0),
                         (&batch.blk_out, 0),
@@ -5421,8 +5433,8 @@ mod macos {
                     moe.encode_gate_up_silu_split_m12_5n_presorted_batch(
                         enc,
                         &gu_args,
-                        (weights, desc.ffn_gate_exps_off),
-                        (weights, desc.ffn_up_exps_off),
+                        weights.weight_slice(desc.ffn_gate_exps_off),
+                        weights.weight_slice(desc.ffn_up_exps_off),
                         (&batch.mixed, 0),
                         &batch.moe_grp,
                         (&batch.moe_mid, 0),
@@ -5446,7 +5458,7 @@ mod macos {
                         enc,
                         false,
                         &rs_args,
-                        (weights, desc.ffn_down_shexp_off),
+                        weights.weight_slice(desc.ffn_down_shexp_off),
                         (&batch.shexp_mid, 0),
                         (&batch.shexp_gate, 0),
                         (&batch.blk_out, 0),
@@ -5455,38 +5467,42 @@ mod macos {
                         moe.encode_gate_up_silu_split_m12_5n_batch(
                             enc,
                             &gu_args,
-                            (weights, desc.ffn_gate_exps_off),
-                            (weights, desc.ffn_up_exps_off),
+                            weights.weight_slice(desc.ffn_gate_exps_off),
+                            weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
                             (&batch.exp_ids, 0),
                             &batch.moe_grp,
                             (&batch.moe_mid, 0),
                             nt,
                         );
-                    } else if let Some((b_var, b_ng)) =
-                        crate::moe::iq1_b01_gu_cfg(n_tok, desc.moe_gate_dtype)
-                    {
+                    } else if let Some((b_var, b_ng)) = crate::moe::iq1_b01_gu_cfg_for(
+                        ctx.chip_profile(),
+                        n_tok,
+                        desc.moe_gate_dtype,
+                    ) {
                         moe.encode_gate_up_silu_iq1_b01_batch(
                             enc,
                             b_var,
                             &gu_args,
-                            (weights, desc.ffn_gate_exps_off),
-                            (weights, desc.ffn_up_exps_off),
+                            weights.weight_slice(desc.ffn_gate_exps_off),
+                            weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
                             (&batch.exp_ids, 0),
                             (&batch.moe_mid, 0),
                             nt,
                             b_ng,
                         );
-                    } else if let Some((a_var, a_ng)) =
-                        crate::moe::iq2_algsgn_gu_cfg(n_tok, desc.moe_gate_dtype)
-                    {
+                    } else if let Some((a_var, a_ng)) = crate::moe::iq2_algsgn_gu_cfg_for(
+                        ctx.chip_profile(),
+                        n_tok,
+                        desc.moe_gate_dtype,
+                    ) {
                         moe.encode_gate_up_silu_iq2_algsgn_batch(
                             enc,
                             a_var,
                             &gu_args,
-                            (weights, desc.ffn_gate_exps_off),
-                            (weights, desc.ffn_up_exps_off),
+                            weights.weight_slice(desc.ffn_gate_exps_off),
+                            weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
                             (&batch.exp_ids, 0),
                             (&batch.moe_mid, 0),
@@ -5515,7 +5531,8 @@ mod macos {
                 _pad: 0,
                 expert_bytes: desc.moe_down_exp_bytes,
             };
-            let dn_ng = crate::moe::moe_dn_ng_dt(n_tok, desc.moe_down_dtype);
+            let dn_ng =
+                crate::moe::moe_dn_ng_dt_for(ctx.chip_profile(), n_tok, desc.moe_down_dtype);
             let use_5n_5p_dn = (12..=32).contains(&n_tok)
                 && top_k_exp == 8
                 && n_expert <= 256
@@ -5526,7 +5543,7 @@ mod macos {
                 moe.encode_down_merge_cap_5p_presorted_batch(
                     enc,
                     &dn_args,
-                    (weights, desc.ffn_down_exps_off),
+                    weights.weight_slice(desc.ffn_down_exps_off),
                     (&batch.moe_mid, 0),
                     (&batch.exp_w, 0),
                     &batch.moe_grp,
@@ -5546,7 +5563,7 @@ mod macos {
                 moe.encode_down_merge_cap_5p_batch(
                     enc,
                     &dn_args,
-                    (weights, desc.ffn_down_exps_off),
+                    weights.weight_slice(desc.ffn_down_exps_off),
                     (&batch.moe_mid, 0),
                     (&batch.exp_ids, 0),
                     (&batch.exp_w, 0),
@@ -5561,7 +5578,7 @@ mod macos {
                 moe.encode_down_merge_r32_batch(
                     enc,
                     &dn_args,
-                    (weights, desc.ffn_down_exps_off),
+                    weights.weight_slice(desc.ffn_down_exps_off),
                     (&batch.moe_mid, 0),
                     (&batch.exp_ids, 0),
                     (&batch.exp_w, 0),
@@ -5592,7 +5609,7 @@ mod macos {
             (&batch.res_hc, 0),
             (&batch.blk_out, 0),
             (&batch.inj, 0),
-            (weights, head.output_hc_norm_off),
+            weights.weight_slice(head.output_hc_norm_off),
             (&batch.xn, 0),
             (&batch.h_out_ring, 0),
         );
@@ -5623,7 +5640,7 @@ mod macos {
                     _pad0: 0,
                     _pad1: 0,
                 },
-                (weights, head.output_hc_down_off),
+                weights.weight_slice(head.output_hc_down_off),
                 (&batch.xn_logits, 0),
                 (&batch.lo, 0),
                 (&batch.inj, 0),
@@ -5642,7 +5659,7 @@ mod macos {
                     _pad1: 0,
                     _pad2: 0,
                 },
-                (weights, head.output_hc_up_off),
+                weights.weight_slice(head.output_hc_up_off),
                 (&batch.lo, 0),
                 (&batch.xn_logits, 0),
                 (&batch.mixed, 0),
@@ -5655,7 +5672,7 @@ mod macos {
                 nl,
                 2048,
                 batch.n_vocab as u32,
-                (weights, head.output_weight_off),
+                weights.weight_slice(head.output_weight_off),
                 (&batch.mixed, 0),
                 (&batch.logits_batch, 0),
             );
@@ -6333,7 +6350,7 @@ mod tests {
                 );
             }
         }
-        // 4. v0.1.16 narrow-M Q4_K s64 (nt=2,3) parity vs mm_q4_k_mma32_b8
+        // 4. v0.1.16 narrow-M Q4_K s64 (nt=2,3) parity directly vs mm_q4_k_f32 (AUD-026-B1 NB-05)
         for nt in [2u32, 3u32] {
             let args = EvbMmArgs {
                 n_tok: nt,
@@ -6354,7 +6371,7 @@ mod tests {
                 (&x_buf, 0),
                 (&y_a, 0),
             );
-            e4.set_compute_pipeline_state(&bt.mm_q4_k_mma32_b8);
+            e4.set_compute_pipeline_state(&bt.mm_q4_k_f32);
             e4.set_bytes(
                 0,
                 mem::size_of::<EvbMmArgs>() as u64,
@@ -6363,7 +6380,10 @@ mod tests {
             e4.set_buffer(1, Some(&w_q4_buf), 0);
             e4.set_buffer(2, Some(&x_buf), 0);
             e4.set_buffer(3, Some(&y_b), 0);
-            e4.dispatch_thread_groups(MTLSize::new(1024 / 32, 1, 1), MTLSize::new(128, 1, 1));
+            e4.dispatch_thread_groups(
+                MTLSize::new(1024 / 4, nt as u64, 1),
+                MTLSize::new(128, 1, 1),
+            );
             e4.end_encoding();
             cb4.commit();
             cb4.wait_until_completed();
@@ -6378,7 +6398,7 @@ mod tests {
                     .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
                     .fold(0.0f32, f32::max);
                 assert!(
-                    max_rel < 5e-4 && sa.iter().all(|v| v.is_finite()),
+                    max_rel < 1e-4 && sa.iter().all(|v| v.is_finite()),
                     "q4k nr2h s64 nt={nt} mr={max_rel}"
                 );
             }

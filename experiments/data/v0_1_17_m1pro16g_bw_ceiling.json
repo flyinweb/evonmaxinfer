@@ -1,0 +1,17 @@
+{
+  "device_name": "Apple M1 Pro",
+  "iters": 25,
+  "max_buffer_length_bytes": 9534832640,
+  "measured_readonly_ceiling_gbs": 180.5822108588237,
+  "measured_readonly_ceiling_pct_nominal": 90.29110542941184,
+  "methodology": "contiguous 128-bit float4 read-only StorageModeShared buffer, non-zero page touch, zero barriers, conditional sink write, median of 25 timed command buffers after 5 warmup",
+  "nominal_gbs": 200.0,
+  "probe_256mib_gbs": 180.5822108588237,
+  "probe_256mib_ms": 1.486499997554347,
+  "probe_256mib_pct_nominal": 90.29110542941184,
+  "probe_512mib_gbs": 178.16266209635208,
+  "probe_512mib_ms": 3.0133750005916227,
+  "probe_512mib_pct_nominal": 89.08133104817604,
+  "recommended_max_working_set_bytes": 12713115648,
+  "warmup": 5
+}

@@ -14,9 +14,11 @@ pub const PAGE_TOKENS: usize = 64;
 /// Across 11 layers (`10 QSA + 1 MTP`): `11 * 640 = 7,040 B/tok`.
 pub const QSA_MTP_KV_BYTES_PER_TOKEN: usize = 7_040;
 
-/// Fixed recurrent state bytes per concurrent sequence slot (`63.125 MiB`).
+/// Fixed recurrent state budget per concurrent sequence slot (`63.125 MiB`).
 ///
-/// Covers 30L DeltaNet SSM (`60 MiB`) + 30L Conv (`2.8125 MiB`) + PLE conv (`0.28125 MiB`).
+/// Covers 30L DeltaNet SSM (`60 MiB`) + 30L Conv (`2.8125 MiB`) + PLE conv (`0.28125 MiB`)
+/// and `32 KiB` slot metadata headroom. For exact full checkpoint payload sizing (including
+/// `idx_k_ring` and `h_prev`), see `crate::snapshot::checkpoint_fixed_state_bytes`.
 pub const RECURRENT_SLOT_BYTES: u64 = 66_191_360;
 
 /// Metadata for a single physical KV page inside [`PagedKvPool`].

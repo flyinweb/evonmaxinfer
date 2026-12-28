@@ -235,6 +235,12 @@ pub struct ChatCompletionRequest {
     /// Presence penalty (enforced to `0.0` in coding mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence_penalty: Option<f32>,
+    /// Top-level reasoning effort (`"off"`, `"none"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// OpenAI alias for `max_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<usize>,
     /// Extra chat template toggles (e.g., `{"enable_thinking": false}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_template_kwargs: Option<Value>,
@@ -244,6 +250,16 @@ pub struct ChatCompletionRequest {
     /// Optional prefix-cache routing key (scoped per tenant key/user before forwarding).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
+    /// Internal flag populated from `X-EvonInfer-Fit-Output: 1` header.
+    #[serde(skip)]
+    pub fit_output_to_context: bool,
+}
+
+/// Prompt prefix-cache breakdown matching OpenAI's `usage.prompt_tokens_details`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptTokensDetails {
+    /// Leading prompt tokens served from prefix cache instead of recomputed.
+    pub cached_tokens: usize,
 }
 
 /// Token usage counts reported by OpenAI-compatible backends.
@@ -255,6 +271,9 @@ pub struct Usage {
     pub completion_tokens: usize,
     /// Sum of prompt and completion tokens.
     pub total_tokens: usize,
+    /// Optional prompt-cache reuse details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
 }
 
 /// Single completion choice returned to clients.
@@ -351,4 +370,51 @@ pub struct ChatCompletionChunk {
     pub model: String,
     /// Chunk choices.
     pub choices: Vec<ChunkChoice>,
+    /// Optional final usage chunk emitted when `stream_options.include_usage == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+/// Declarative request payload for `POST /v1/ttft/warmup`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TtftWarmupRequest {
+    /// Stable cartridge identifier.
+    pub id: String,
+    /// Optional reasoning effort (`"off"`, `"low"`, `"medium"`, `"high"`).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Optional OpenAI tool definitions rendered into `<tools>...</tools>`.
+    #[serde(default)]
+    pub tools: Vec<ToolDefinition>,
+    /// Optional leading system/prefix messages.
+    #[serde(default)]
+    pub messages: Vec<CompletionMessage>,
+    /// Optional pre-rendered raw prompt text (overrides `messages`/`tools` if non-empty).
+    #[serde(default)]
+    pub raw_prompt: Option<String>,
+}
+
+/// Status response returned by `GET /v1/ttft/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TtftStatusResponse {
+    /// Whether the TTFT acceleration framework is enabled.
+    pub enabled: bool,
+    /// Registered adapter identifiers (Phase 1: `pi-agent`, `deepseek-harness`, `evonwork`).
+    pub registered_adapters: Vec<String>,
+    /// Number of configured startup cartridges.
+    pub configured_cartridges: usize,
+    /// Number of indexed `.evonsnap` v2 files on NVMe SSD.
+    pub nvme_entries: usize,
+    /// Number of pinned startup cartridges ready for `< 2 s` Turn-1 TTFT.
+    pub pinned_cartridges: usize,
+    /// Total SSD bytes currently occupied by `.evonsnap` files.
+    pub nvme_bytes: u64,
+    /// Configured SSD pool ceiling in bytes (`20 GiB` default).
+    pub max_ssd_bytes: u64,
+    /// Total cache hits served since process start.
+    pub cache_hits_total: u64,
+    /// Total prompt tokens reused since process start.
+    pub cached_tokens_total: u64,
+    /// Total requests matched by each registered adapter.
+    pub adapter_hits: std::collections::BTreeMap<String, u64>,
 }

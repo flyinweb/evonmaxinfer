@@ -21,6 +21,25 @@ pub trait InferenceBackend: Send + Sync {
     /// Returns the served model alias.
     fn model_alias(&self) -> &str;
 
+    /// Returns the maximum context length supported by this backend.
+    fn max_ctx(&self) -> usize {
+        82_944
+    }
+
+    /// Returns `(nvme_entries, pinned_cartridges, nvme_bytes, max_ssd_bytes)`.
+    async fn prefix_cache_stats(&self) -> (usize, usize, u64, u64) {
+        (0, 0, 0, 0)
+    }
+
+    /// Dynamically compiles or loads one prefix cartridge into the NVMe SSD pool.
+    /// Returns `(cached_tokens, source, elapsed_ms, file_bytes)`.
+    async fn warmup_cartridge(
+        &self,
+        _spec: crate::ttft::CartridgeSpec,
+    ) -> Result<(usize, String, f64, u64), ServerError> {
+        Ok((0, "mock_noop".to_string(), 0.0, 0))
+    }
+
     /// Handles a non-streaming OpenAI chat completion request.
     async fn chat_completion(
         &self,
@@ -205,6 +224,7 @@ impl InferenceBackend for MockBackend {
                 delta,
                 finish_reason: None,
             }],
+            usage: None,
         };
         let chunk2 = ChatCompletionChunk {
             id: resp.id,
@@ -220,6 +240,7 @@ impl InferenceBackend for MockBackend {
                 },
                 finish_reason: Some(choice.finish_reason.clone()),
             }],
+            usage: None,
         };
         sse.push_str(&format!(
             "data: {}\n\n",
