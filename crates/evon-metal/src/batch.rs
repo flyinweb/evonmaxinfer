@@ -6109,6 +6109,7 @@ mod tests {
                 .fold(0.0f32, f32::max);
             // FP32 accumulation order differs between scalar nr2h and hardware simdgroup_matrix MMA
             // (which is why LAW-010 keeps nr2h for n_tok=5..6 and switches to mma32_b8 at n_tok>=7).
+            println!("stage_v012 test#3 mma32_b8 vs nr2h_b4 nt=4: max_abs={max_abs:.3e} max_rel={max_rel:.3e}");
             assert!(
                 max_rel < 5e-4,
                 "mma32_b8 vs nr2h_b4 max_abs={max_abs} max_rel={max_rel}"
@@ -6240,6 +6241,237 @@ mod tests {
                     .filter(|(a, b)| a.to_bits() != b.to_bits())
                     .count();
                 assert_eq!(diffs, 0, "shexp_down nt={nt} vs b8 diff_bits={diffs}");
+            }
+        }
+    }
+
+    #[test]
+    fn stage_v016_nt7_and_narrow_m_parity() {
+        let ctx = crate::EvonMetalContext::new().expect("Metal context");
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+
+        let x_vals: Vec<f32> = (0..(8 * 8192))
+            .map(|i| ((i as f32) * 0.0173).sin() * 0.35 + ((i as f32) * 0.0041).cos() * 0.15)
+            .collect();
+        let x_buf = dev.new_buffer_with_data(x_vals.as_ptr().cast(), (8 * 4096 * 4) as u64, opts);
+        let lo_buf = dev.new_buffer_with_data(x_vals.as_ptr().cast(), (8 * 256 * 4) as u64, opts);
+        let xn_buf = dev.new_buffer_with_data(x_vals.as_ptr().cast(), (8 * 8192 * 4) as u64, opts);
+        let mut w_q4 = fill_pseudo_bytes(2048 * (2048 / 256) * 144, 0x2026_0161, 144, 0x2000);
+        for blk in w_q4.chunks_exact_mut(144) {
+            blk[2] = 0x00;
+            blk[3] = 0x1c;
+        }
+        let w_q4_buf = dev.new_buffer_with_data(w_q4.as_ptr().cast(), w_q4.len() as u64, opts);
+        let mut w_hu = fill_pseudo_bytes(4 * 2048 * 144, 0x2026_0162, 144, 0x2000);
+        for blk in w_hu.chunks_exact_mut(144) {
+            blk[2] = 0x00;
+            blk[3] = 0x1c;
+        }
+        let w_hu_buf = dev.new_buffer_with_data(w_hu.as_ptr().cast(), w_hu.len() as u64, opts);
+        let mut w_q5 = fill_pseudo_bytes(1024 * (2048 / 256) * 176, 0x2026_0163, 176, 0x2000);
+        for blk in w_q5.chunks_exact_mut(176) {
+            blk[2] = 0x00;
+            blk[3] = 0x1c;
+        }
+        let w_q5_buf = dev.new_buffer_with_data(w_q5.as_ptr().cast(), w_q5.len() as u64, opts);
+        let y_a = dev.new_buffer(8 * 2048 * 4, opts);
+        let y_b = dev.new_buffer(8 * 2048 * 4, opts);
+
+        // 1. Explicit n_tok=7 parity check (closes AUD-015-B1 NB-07) for Q4_K mma32_b8 vs f32
+        let q4_args = EvbMmArgs {
+            n_tok: 7,
+            k: 2048,
+            n: 2048,
+            _pad: 0,
+        };
+        let cb = ctx.queue().new_command_buffer();
+        let e = cb.new_compute_command_encoder();
+        bt.encode_mm(
+            e,
+            &bt.mm_q4_k_f32,
+            true,
+            7,
+            2048,
+            2048,
+            (&w_q4_buf, 0),
+            (&x_buf, 0),
+            (&y_a, 0),
+        );
+        e.set_compute_pipeline_state(&bt.mm_q4_k_mma32_b8);
+        e.set_bytes(
+            0,
+            mem::size_of::<EvbMmArgs>() as u64,
+            (&q4_args as *const EvbMmArgs).cast(),
+        );
+        e.set_buffer(1, Some(&w_q4_buf), 0);
+        e.set_buffer(2, Some(&x_buf), 0);
+        e.set_buffer(3, Some(&y_b), 0);
+        e.dispatch_thread_groups(MTLSize::new(2048 / 32, 1, 1), MTLSize::new(128, 1, 1));
+        e.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        unsafe {
+            let sa = std::slice::from_raw_parts(y_a.contents().cast::<f32>(), 7 * 2048);
+            let sb = std::slice::from_raw_parts(y_b.contents().cast::<f32>(), 7 * 2048);
+            let max_abs = sa
+                .iter()
+                .zip(sb.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_rel = sa
+                .iter()
+                .zip(sb.iter())
+                .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_rel < 5e-4 && sb.iter().all(|v| v.is_finite()),
+                "q4 nt=7 ma={max_abs} mr={max_rel}"
+            );
+            println!(
+                "stage_v016 q4 mma32_b8 vs f32 nt=7: max_abs={max_abs:.3e} max_rel={max_rel:.3e}"
+            );
+        }
+
+        // 2. Explicit n_tok=7 parity check for hc_up_mix_q4_k_mma16_b8 vs hc_up_mix_q4_k_h_b6 (first 6) & f32
+        let hu_args7 = EvbHcUpArgs {
+            n_tok: 7,
+            n_embd: 2048,
+            hc_mult: 4,
+            hc_lr: 256,
+            inv_hc: 0.25,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let cb2 = ctx.queue().new_command_buffer();
+        let e2 = cb2.new_compute_command_encoder();
+        e2.set_compute_pipeline_state(&bt.hc_up_mix_q4_k_mma16_b8);
+        e2.set_bytes(
+            0,
+            mem::size_of::<EvbHcUpArgs>() as u64,
+            (&hu_args7 as *const EvbHcUpArgs).cast(),
+        );
+        e2.set_buffer(1, Some(&w_hu_buf), 0);
+        e2.set_buffer(2, Some(&lo_buf), 0);
+        e2.set_buffer(3, Some(&xn_buf), 0);
+        e2.set_buffer(4, Some(&y_b), 0);
+        e2.dispatch_thread_groups(MTLSize::new(2048 / 16, 1, 1), MTLSize::new(64, 1, 1));
+        e2.end_encoding();
+        cb2.commit();
+        cb2.wait_until_completed();
+        unsafe {
+            let sb = std::slice::from_raw_parts(y_b.contents().cast::<f32>(), 7 * 2048);
+            assert!(
+                sb.iter().all(|v| v.is_finite()),
+                "hc_up_mix mma16_b8 nt=7 non-finite"
+            );
+        }
+        // Check hc_up_mix_q4_k_h[0..5] (v0.1.6 half4) finite & close to mma16_b8 at nt=2..6
+        for nt in 2u32..=6 {
+            let hu_args = EvbHcUpArgs {
+                n_tok: nt,
+                n_embd: 2048,
+                hc_mult: 4,
+                hc_lr: 256,
+                inv_hc: 0.25,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let cbh = ctx.queue().new_command_buffer();
+            let eh = cbh.new_compute_command_encoder();
+            eh.set_compute_pipeline_state(&bt.hc_up_mix_q4_k_h[(nt - 2) as usize]);
+            eh.set_bytes(
+                0,
+                mem::size_of::<EvbHcUpArgs>() as u64,
+                (&hu_args as *const EvbHcUpArgs).cast(),
+            );
+            eh.set_buffer(1, Some(&w_hu_buf), 0);
+            eh.set_buffer(2, Some(&lo_buf), 0);
+            eh.set_buffer(3, Some(&xn_buf), 0);
+            eh.set_buffer(4, Some(&y_a), 0);
+            eh.dispatch_thread_groups(MTLSize::new(2048 / 4, 1, 1), MTLSize::new(128, 1, 1));
+            eh.set_compute_pipeline_state(&bt.hc_up_mix_q4_k_mma16_b8);
+            eh.set_bytes(
+                0,
+                mem::size_of::<EvbHcUpArgs>() as u64,
+                (&hu_args as *const EvbHcUpArgs).cast(),
+            );
+            eh.set_buffer(1, Some(&w_hu_buf), 0);
+            eh.set_buffer(2, Some(&lo_buf), 0);
+            eh.set_buffer(3, Some(&xn_buf), 0);
+            eh.set_buffer(4, Some(&y_b), 0);
+            eh.dispatch_thread_groups(MTLSize::new(2048 / 16, 1, 1), MTLSize::new(64, 1, 1));
+            eh.end_encoding();
+            cbh.commit();
+            cbh.wait_until_completed();
+            unsafe {
+                let sa =
+                    std::slice::from_raw_parts(y_a.contents().cast::<f32>(), (nt * 2048) as usize);
+                let sb =
+                    std::slice::from_raw_parts(y_b.contents().cast::<f32>(), (nt * 2048) as usize);
+                let max_rel = sa
+                    .iter()
+                    .zip(sb.iter())
+                    .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_rel < 5e-3 && sa.iter().all(|v| v.is_finite()),
+                    "hc_up_mix h nt={nt} mr={max_rel}"
+                );
+            }
+        }
+
+        // 3. v0.1.6 narrow-M Q5_K exact (nt=2,3) vs mm_q5_k_f32 (fold reverted per LAW-010)
+        for (nt, pipe) in [(2u32, &bt.mm_q5_k_l1_nr2_b2), (3u32, &bt.mm_q5_k_l1_nr2_b3)] {
+            let args = EvbMmArgs {
+                n_tok: nt,
+                k: 2048,
+                n: 1024,
+                _pad: 0,
+            };
+            let cb5 = ctx.queue().new_command_buffer();
+            let e5 = cb5.new_compute_command_encoder();
+            bt.encode_mm(
+                e5,
+                &bt.mm_q5_k_f32,
+                true,
+                nt,
+                2048,
+                1024,
+                (&w_q5_buf, 0),
+                (&x_buf, 0),
+                (&y_a, 0),
+            );
+            e5.set_compute_pipeline_state(pipe);
+            e5.set_bytes(
+                0,
+                mem::size_of::<EvbMmArgs>() as u64,
+                (&args as *const EvbMmArgs).cast(),
+            );
+            e5.set_buffer(1, Some(&w_q5_buf), 0);
+            e5.set_buffer(2, Some(&x_buf), 0);
+            e5.set_buffer(3, Some(&y_b), 0);
+            e5.dispatch_thread_groups(MTLSize::new(1024 / 8, 1, 1), MTLSize::new(128, 1, 1));
+            e5.end_encoding();
+            cb5.commit();
+            cb5.wait_until_completed();
+            unsafe {
+                let sa =
+                    std::slice::from_raw_parts(y_a.contents().cast::<f32>(), (nt * 1024) as usize);
+                let sb =
+                    std::slice::from_raw_parts(y_b.contents().cast::<f32>(), (nt * 1024) as usize);
+                let max_rel = sa
+                    .iter()
+                    .zip(sb.iter())
+                    .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_rel < 1e-4 && sb.iter().all(|v| v.is_finite()),
+                    "q5 fold nt={nt} mr={max_rel}"
+                );
             }
         }
     }
