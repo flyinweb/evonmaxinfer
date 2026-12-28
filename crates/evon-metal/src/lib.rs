@@ -64,8 +64,8 @@ pub use qwen4::{
     MtpEhArgs, MtpLayerOffsets, MtpMetalState, OutputHcArgs, PagedKvGpuPool, PleGateConvArgs,
     PleGateConvBatchArgs, PleLayerOffsets, PleProjArgs, QsaAttnArgs, QsaAttnBatchArgs,
     QsaIdxScoreArgs, QsaIdxScoreBatchArgs, QsaLayerOffsets, QsaOutArgs, QsaPlePipelines,
-    QsaPrepArgs, QsaPrepBatchArgs, QsaProjArgs, QsaRingSnapArgs, QsaSelArgs, QsaSelBatchArgs,
-    Qwen4MetalState, RecurrentPrefixCache, RouterShexpArgs, SsmOutEvdnArgs, TokEmbdArgs,
+    QsaPrepArgs, QsaPrepBatchArgs, QsaProjArgs, QsaRingSnapArgs, QsaSelBatchArgs, Qwen4MetalState,
+    RecurrentPrefixCache, RouterShexpArgs, SsmOutEvdnArgs, TokEmbdArgs,
 };
 
 /// Errors returned by Metal initialization, shader compilation, or kernel dispatch.

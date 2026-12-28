@@ -23,7 +23,7 @@ fn main() {
     use evon_metal::{
         command_buffer_gpu_seconds, moe_scratch_layout, EvonMetalContext, ModelHeadOffsets,
         OutputHcArgs, PersistentMoeLayerDesc, PleGateConvArgs, PleLayerOffsets, PleProjArgs,
-        QsaAttnArgs, QsaLayerOffsets, QsaOutArgs, QsaPrepArgs, QsaProjArgs, QsaSelArgs,
+        QsaAttnArgs, QsaLayerOffsets, QsaOutArgs, QsaPrepArgs, QsaProjArgs, QsaSelBatchArgs,
         Qwen4MetalState, TokEmbdArgs,
     };
     use metal::MTLResourceOptions;
@@ -574,8 +574,6 @@ fn main() {
         let b_qt = ctx.device().new_buffer(40_960 * 4, opts);
         let b_sc = ctx.device().new_buffer(16 * 4, opts);
         let b_sel = ctx.device().new_buffer(32 * 4, opts);
-        let b_sel_state = ctx.device().new_buffer(256 * 4, opts);
-        unsafe { std::ptr::write_bytes(b_sel_state.contents().cast::<u8>(), 0, 256 * 4) };
         let b_x = ctx.device().new_buffer(2048 * 4, opts);
         let b_out = ctx.device().new_buffer(2048 * 4, opts);
 
@@ -679,17 +677,20 @@ fn main() {
                 (&b_pool, 0),
             );
             enc.memory_barrier_with_resources(&[&b_qt, &b_kvk, &b_kvv, &b_pool]);
-            ctx.qsa_ple().encode_qsa_selvec(
+            ctx.qsa_ple().encode_qsa_selvec_1tg(
                 enc,
-                &QsaSelArgs {
-                    seq_pos: step as u32,
+                &QsaSelBatchArgs {
+                    seq_pos0: step as u32,
                     kpool: 4,
                     n_top_pool: 512,
-                    n_sel_padded: 32,
+                    n_tok: 1,
+                    score_stride: 16,
+                    sel_stride: 32,
+                    _pad0: 0,
+                    _pad1: 0,
                 },
                 (&b_sc, 0),
                 (&b_sel, 0),
-                (&b_sel_state, 0),
             );
             enc.memory_barrier_with_resources(&[&b_sel]);
             ctx.qsa_ple().encode_qsa_gqa(
@@ -1426,19 +1427,22 @@ fn main() {
                 );
             }
         });
-        let t_sel_64k = time_cb("10L QSA selvec_top512 (64K)", &mut |enc| {
+        let t_sel_64k = time_cb("10L QSA selvec_top512_1tg (64K)", &mut |enc| {
             for _ in &qsa_layers {
-                ctx.qsa_ple().encode_qsa_selvec(
+                ctx.qsa_ple().encode_qsa_selvec_1tg(
                     enc,
-                    &QsaSelArgs {
-                        seq_pos: 65_535,
+                    &QsaSelBatchArgs {
+                        seq_pos0: 65_535,
                         kpool: 4,
                         n_top_pool: 512,
-                        n_sel_padded: 2080,
+                        n_tok: 1,
+                        score_stride: 16_384,
+                        sel_stride: 2080,
+                        _pad0: 0,
+                        _pad1: 0,
                     },
                     (&st.idx_scores, 0),
                     (&st.sel_idxs, 0),
-                    (&st.sel_state, 0),
                 );
             }
         });

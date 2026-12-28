@@ -263,20 +263,6 @@ pub struct QsaIdxScoreBatchArgs {
     pub scale: f32,
 }
 
-/// Argument struct matching `EvonQsaSelArgs`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct QsaSelArgs {
-    /// Current sequence position.
-    pub seq_pos: u32,
-    /// Pool block size (`4`).
-    pub kpool: u32,
-    /// Maximum selected pools (`512` for `top_k = 2048`).
-    pub n_top_pool: u32,
-    /// Padded output `SelectionVector` length (multiple of 32).
-    pub n_sel_padded: u32,
-}
-
 /// Argument struct matching `EvonQsaAttnArgs`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -662,9 +648,7 @@ pub struct QsaPlePipelines {
     pub qsa_idx_score_k128_5r: ComputePipelineState,
     /// Stage 2C-5R single-K-load exact-FP32 `simdgroup_matrix` paged-KV QSA indexer pool scoring (`16×128`, `10.25 KiB`).
     pub qsa_idx_score_k128_paged_5r: ComputePipelineState,
-    /// Exact deterministic top-512 `SelectionVector` builder (radix select).
-    pub qsa_selvec_top512: ComputePipelineState,
-    /// Stage 2C-5F: 256-bucket (8-bit) radix `SelectionVector` (`tpg=1024`, `float4`, `0` mismatches).
+    /// v0.1.14 (FRN-008): 1-TG 3-regime hybrid Self-Sampling GVR `SelectionVector` (`tpg=1024`, `13.27 KiB` SRAM, `0` mismatches).
     pub qsa_selvec_top512_1tg_r256_t1024: ComputePipelineState,
     /// Split-KV Flash-Decoding GQA (`F16` or `HyperHadamard-256 + Q4_0`).
     pub qsa_gqa_decode: ComputePipelineState,
@@ -765,7 +749,6 @@ impl QsaPlePipelines {
             qsa_idx_score_batch: make("kernel_evon_qsa_idx_score_batch")?,
             qsa_idx_score_k128_5r: make("kernel_evon_qsa_idx_score_k128_5r")?,
             qsa_idx_score_k128_paged_5r: make("kernel_evon_qsa_idx_score_k128_paged_5r")?,
-            qsa_selvec_top512: make("kernel_evon_qsa_selvec_top512")?,
             qsa_selvec_top512_1tg_r256_t1024: make("kernel_evon_qsa_selvec_top512_1tg_r256_t1024")?,
             qsa_gqa_decode: make("kernel_evon_qsa_gqa_decode")?,
             qsa_gqa_grouped: make("kernel_evon_qsa_gqa_grouped")?,
@@ -1672,27 +1655,6 @@ impl QsaPlePipelines {
         enc.dispatch_thread_groups(MTLSize::new(n_tgs_x, 1, 1), MTLSize::new(128, 1, 1));
     }
 
-    /// Encodes 32-TG parallel deterministic exact top-K `SelectionVector` builder.
-    pub fn encode_qsa_selvec(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        args: &QsaSelArgs,
-        scores: (&BufferRef, u64),
-        out_sel: (&BufferRef, u64),
-        sel_state: (&BufferRef, u64),
-    ) {
-        enc.set_compute_pipeline_state(&self.qsa_selvec_top512);
-        enc.set_bytes(
-            0,
-            mem::size_of::<QsaSelArgs>() as u64,
-            (args as *const QsaSelArgs).cast(),
-        );
-        enc.set_buffer(1, Some(scores.0), scores.1);
-        enc.set_buffer(2, Some(out_sel.0), out_sel.1);
-        enc.set_buffer(3, Some(sel_state.0), sel_state.1);
-        enc.dispatch_thread_groups(MTLSize::new(32, 1, 1), MTLSize::new(256, 1, 1));
-    }
-
     /// Encodes 1-TG zero-spin-wait deterministic top-K `SelectionVector` builder across `n_tok`.
     pub fn encode_qsa_selvec_1tg(
         &self,
@@ -2525,8 +2487,6 @@ pub struct Qwen4MetalState {
     pub idx_scores: Buffer,
     /// QSA `SelectionVector` output buffer (`n_sel_padded` i32s).
     pub sel_idxs: Buffer,
-    /// Multi-TG `selvec_top512` barrier & histogram state (`256` u32s).
-    pub sel_state: Buffer,
     /// Output logits buffer (`248_320` floats).
     pub logits: Buffer,
     /// Per-head partial `sum(y^2)` slots (`128` floats = `32 heads × 4 sub-TGs`, deterministic EVDN).
@@ -2595,7 +2555,6 @@ impl Qwen4MetalState {
             qsa_tmp: zero_buf(88_576 * 4),
             idx_scores: zero_buf((n_pools_max * 4) as u64),
             sel_idxs: zero_buf(2080 * 4),
-            sel_state: zero_buf(256 * 4),
             logits: zero_buf((n_vocab * 4) as u64),
             gdn_y_sq: zero_buf(128 * 4),
             max_ctx,
@@ -2656,7 +2615,6 @@ impl Qwen4MetalState {
             qsa_tmp: zero_buf(16),
             idx_scores: zero_buf(16),
             sel_idxs: zero_buf(16),
-            sel_state: zero_buf(16),
             logits: zero_buf((n_vocab.min(1) * 4).max(16) as u64),
             gdn_y_sq: zero_buf(16),
             max_ctx,
@@ -2693,7 +2651,6 @@ impl Qwen4MetalState {
         clear(&self.ple_conv_state);
         clear(&self.idx_k_ring);
         clear(&self.idx_k_pooled);
-        clear(&self.sel_state);
         self.conv_flip = false;
     }
 
@@ -3060,36 +3017,21 @@ impl Qwen4MetalState {
                         (&self.idx_scores, 0),
                     );
                 }
-                if n_pool > 2048 {
-                    qsa_ple.encode_qsa_selvec(
-                        enc,
-                        &QsaSelArgs {
-                            seq_pos,
-                            kpool,
-                            n_top_pool,
-                            n_sel_padded,
-                        },
-                        (&self.idx_scores, 0),
-                        (&self.sel_idxs, 0),
-                        (&self.sel_state, 0),
-                    );
-                } else {
-                    qsa_ple.encode_qsa_selvec_1tg(
-                        enc,
-                        &QsaSelBatchArgs {
-                            seq_pos0: seq_pos,
-                            kpool,
-                            n_top_pool,
-                            n_tok: 1,
-                            score_stride: (self.max_ctx / 4).max(1) as u32,
-                            sel_stride: 2080,
-                            _pad0: 0,
-                            _pad1: 0,
-                        },
-                        (&self.idx_scores, 0),
-                        (&self.sel_idxs, 0),
-                    );
-                }
+                qsa_ple.encode_qsa_selvec_1tg(
+                    enc,
+                    &QsaSelBatchArgs {
+                        seq_pos0: seq_pos,
+                        kpool,
+                        n_top_pool,
+                        n_tok: 1,
+                        score_stride: (self.max_ctx / 4).max(1) as u32,
+                        sel_stride: 2080,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&self.idx_scores, 0),
+                    (&self.sel_idxs, 0),
+                );
 
                 // (e) Use 16-head Flash-Decoding for short ctx (<=256 -> 16-64 TGs) and Shared-KV Grouped GQA for >256
                 if n_sel_padded <= 256 {
@@ -3672,38 +3614,22 @@ impl Qwen4MetalState {
                     );
                     bar(enc, &[&self.idx_scores]);
                 }
-                if n_pool > 2048 {
-                    qsa_ple.encode_qsa_selvec(
-                        enc,
-                        &QsaSelArgs {
-                            seq_pos,
-                            kpool,
-                            n_top_pool,
-                            n_sel_padded,
-                        },
-                        (&self.idx_scores, 0),
-                        (&self.sel_idxs, 0),
-                        (&self.sel_state, 0),
-                    );
-                    bar(enc, &[&self.sel_idxs, &self.sel_state]);
-                } else {
-                    qsa_ple.encode_qsa_selvec_1tg(
-                        enc,
-                        &QsaSelBatchArgs {
-                            seq_pos0: seq_pos,
-                            kpool,
-                            n_top_pool,
-                            n_tok: 1,
-                            score_stride: (self.max_ctx / 4).max(1) as u32,
-                            sel_stride: 2080,
-                            _pad0: 0,
-                            _pad1: 0,
-                        },
-                        (&self.idx_scores, 0),
-                        (&self.sel_idxs, 0),
-                    );
-                    bar(enc, &[&self.sel_idxs]);
-                }
+                qsa_ple.encode_qsa_selvec_1tg(
+                    enc,
+                    &QsaSelBatchArgs {
+                        seq_pos0: seq_pos,
+                        kpool,
+                        n_top_pool,
+                        n_tok: 1,
+                        score_stride: (self.max_ctx / 4).max(1) as u32,
+                        sel_stride: 2080,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&self.idx_scores, 0),
+                    (&self.sel_idxs, 0),
+                );
+                bar(enc, &[&self.sel_idxs]);
                 if n_sel_padded <= 256 {
                     qsa_ple.encode_qsa_gqa(
                         enc,
@@ -3987,8 +3913,6 @@ pub struct MtpMetalState {
     pub idx_scores: Buffer,
     /// QSA `SelectionVector` output buffer.
     pub sel_idxs: Buffer,
-    /// Multi-TG `selvec_top512` barrier & histogram state.
-    pub sel_state: Buffer,
     /// Draft logits buffer (`248_320` floats).
     pub logits: Buffer,
     /// Allocated maximum context length.
@@ -4028,7 +3952,6 @@ impl MtpMetalState {
             qsa_tmp: zero_buf(88_576 * 4),
             idx_scores: zero_buf((n_pools_max * 4) as u64),
             sel_idxs: zero_buf(2080 * 4),
-            sel_state: zero_buf(256 * 4),
             logits: zero_buf((n_vocab * 4) as u64),
             max_ctx,
             kv_mode,
@@ -4043,7 +3966,6 @@ impl MtpMetalState {
         };
         clear(&self.idx_k_ring);
         clear(&self.idx_k_pooled);
-        clear(&self.sel_state);
         clear(&self.h_in);
         clear(&self.h_out);
     }
@@ -4281,36 +4203,21 @@ impl MtpMetalState {
                 (&self.idx_scores, 0),
             );
         }
-        if n_pool > 2048 {
-            qsa_ple.encode_qsa_selvec(
-                enc,
-                &QsaSelArgs {
-                    seq_pos,
-                    kpool,
-                    n_top_pool,
-                    n_sel_padded,
-                },
-                (&self.idx_scores, 0),
-                (&self.sel_idxs, 0),
-                (&self.sel_state, 0),
-            );
-        } else {
-            qsa_ple.encode_qsa_selvec_1tg(
-                enc,
-                &QsaSelBatchArgs {
-                    seq_pos0: seq_pos,
-                    kpool,
-                    n_top_pool,
-                    n_tok: 1,
-                    score_stride: (self.max_ctx / 4).max(1) as u32,
-                    sel_stride: 2080,
-                    _pad0: 0,
-                    _pad1: 0,
-                },
-                (&self.idx_scores, 0),
-                (&self.sel_idxs, 0),
-            );
-        }
+        qsa_ple.encode_qsa_selvec_1tg(
+            enc,
+            &QsaSelBatchArgs {
+                seq_pos0: seq_pos,
+                kpool,
+                n_top_pool,
+                n_tok: 1,
+                score_stride: (self.max_ctx / 4).max(1) as u32,
+                sel_stride: 2080,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            (&self.idx_scores, 0),
+            (&self.sel_idxs, 0),
+        );
         if n_sel_padded <= 256 {
             qsa_ple.encode_qsa_gqa(
                 enc,
@@ -4594,68 +4501,205 @@ mod tests {
             Err(MetalError::NoDevice) => return,
             Err(e) => panic!("Metal init failed: {e}"),
         };
+        let qp = ctx.qsa_ple();
+        assert_eq!(
+            qp.qsa_selvec_top512_1tg_r256_t1024
+                .max_total_threads_per_threadgroup(),
+            1024,
+            "v0.1.14 GVR selvec requires max_tg == 1024"
+        );
         let opts = MTLResourceOptions::StorageModeShared;
-        let b_state = ctx.device().new_buffer(256 * 4, opts);
-        unsafe { std::ptr::write_bytes(b_state.contents().cast::<u8>(), 0, 256 * 4) };
-
-        for case in 0..3 {
-            let (_n_pool, seq_pos, s): (usize, usize, Vec<f32>) = match case {
-                0 => {
-                    let np = 600usize;
-                    let mut v: Vec<f32> = (0..np)
-                        .map(|i| ((i as f32 * 0.173).sin() * 2.0 + 2.0).max(0.0))
-                        .collect();
-                    v[10] = 3.5;
-                    v[11] = 3.5;
-                    v[250] = 3.5;
-                    (np, np * 4 + 2, v)
-                }
-                1 => (16_384, 65_535, vec![0.0f32; 16_384]),
-                _ => {
-                    let np = 16_384usize;
-                    let v: Vec<f32> = (0..np)
-                        .map(|i| ((i as f32 * 0.031).cos() * 5.0 + 5.0).max(0.0))
-                        .collect();
-                    (np, np * 4 + 1, v)
-                }
+        let dists = [
+            "gauss",
+            "zipf",
+            "needle",
+            "bimodal",
+            "zeros",
+            "tie1000",
+            "mono_asc",
+            "mono_desc",
+        ];
+        // Covers all 3 regimes (<=1536, 1537..10239, >=10240) plus n_pool%4 == 1, 2, 3 and odd score_stride.
+        let cases: &[(usize, bool)] = &[
+            (4096, true),
+            (8192, true),
+            (16_384, true),
+            (42_000, true),
+            (72_853, true),
+            (72_858, true),
+            (72_859, false),
+        ];
+        for &(seq_pos, align4) in cases {
+            let n_tok = if align4 { 4usize } else { 2usize };
+            let n_pool = (seq_pos + n_tok) / 4;
+            let score_stride = if align4 {
+                (n_pool + 3) & !3
+            } else {
+                n_pool | 1
             };
-            let cpu = qsa_build_sel_indices_ref(&s, seq_pos, 4, 2048);
-            let bs =
-                ctx.device()
-                    .new_buffer_with_data(s.as_ptr().cast(), (s.len() * 4) as u64, opts);
-            let bo = ctx.device().new_buffer((cpu.len() * 4) as u64, opts);
-            let cb = ctx.queue().new_command_buffer();
-            let enc = cb.new_compute_command_encoder();
-            ctx.qsa_ple().encode_qsa_selvec(
-                enc,
-                &QsaSelArgs {
-                    seq_pos: seq_pos as u32,
-                    kpool: 4,
-                    n_top_pool: 512,
-                    n_sel_padded: cpu.len() as u32,
-                },
-                (&bs, 0),
-                (&bo, 0),
-                (&b_state, 0),
-            );
-            enc.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
-            let gpu = unsafe { std::slice::from_raw_parts(bo.contents().cast::<i32>(), cpu.len()) };
-
-            let mut c_set = cpu[..2048].to_vec();
-            let mut g_set = gpu[..2048].to_vec();
-            c_set.sort_unstable();
-            g_set.sort_unstable();
-            assert_eq!(
-                c_set, g_set,
-                "case {case}: top-512 selected token sets must match"
-            );
-            assert_eq!(
-                &cpu[2048..],
-                &gpu[2048..],
-                "case {case}: tail and -1 padding must match"
-            );
+            let sel_stride = 2080usize;
+            for (di, &dist) in dists.iter().enumerate() {
+                let mut seed = 0x1400_0001u64 ^ (seq_pos as u64).wrapping_mul(31) ^ (di as u64);
+                let mut next_u = || -> f32 {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((seed >> 40) as f32) / ((1u32 << 24) as f32)
+                };
+                let mut scores = vec![0.0f32; n_tok * score_stride];
+                for b in 0..n_tok {
+                    let row =
+                        &mut scores[b * score_stride..b * score_stride + ((seq_pos + b + 1) / 4)];
+                    match dist {
+                        "gauss" => {
+                            for x in row.iter_mut() {
+                                let u = next_u() + next_u() + next_u() - 1.5;
+                                *x = (u * 2.0).max(0.0);
+                            }
+                        }
+                        "zipf" => {
+                            for x in row.iter_mut() {
+                                let u = next_u().max(1e-6);
+                                *x = (1.0 / (u * 16.0)).min(100.0);
+                            }
+                        }
+                        "needle" => {
+                            for x in row.iter_mut() {
+                                *x = next_u() * 0.1;
+                            }
+                            let len = row.len();
+                            for _ in 0..50 {
+                                let idx = ((next_u() * len as f32) as usize).min(len - 1);
+                                row[idx] = 5.0 + next_u() * 10.0;
+                            }
+                        }
+                        "bimodal" => {
+                            for x in row.iter_mut() {
+                                *x = if next_u() < 0.08 {
+                                    4.0 + next_u() * 0.05
+                                } else {
+                                    0.5 + next_u() * 0.05
+                                };
+                            }
+                        }
+                        "zeros" => {}
+                        "tie1000" => {
+                            let len = row.len();
+                            for x in row.iter_mut() {
+                                *x = next_u() * 0.5;
+                            }
+                            for i in 0..200.min(len) {
+                                row[(i * 37 + b * 13) % len] = 5.0 + (i as f32) * 0.01;
+                            }
+                            let mut placed = 0;
+                            let mut k = 0;
+                            while placed < 1000.min(len) && k < len * 2 {
+                                let idx = (k * 17 + b * 7 + 5) % len;
+                                if row[idx] < 1.0 {
+                                    row[idx] = 2.0;
+                                    placed += 1;
+                                }
+                                k += 1;
+                            }
+                        }
+                        "mono_asc" => {
+                            for (i, x) in row.iter_mut().enumerate() {
+                                *x = (i as f32) * 0.001 + 0.001;
+                            }
+                        }
+                        "mono_desc" => {
+                            let len = row.len();
+                            for (i, x) in row.iter_mut().enumerate() {
+                                *x = ((len - i) as f32) * 0.001;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                let bs = ctx.device().new_buffer_with_data(
+                    scores.as_ptr().cast(),
+                    (scores.len() * 4) as u64,
+                    opts,
+                );
+                let bo = ctx
+                    .device()
+                    .new_buffer((n_tok * sel_stride * 4) as u64, opts);
+                unsafe {
+                    std::ptr::write_bytes(bo.contents().cast::<u8>(), 0xCD, bo.length() as usize);
+                }
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                qp.encode_qsa_selvec_1tg(
+                    enc,
+                    &QsaSelBatchArgs {
+                        seq_pos0: seq_pos as u32,
+                        kpool: 4,
+                        n_top_pool: 512,
+                        n_tok: n_tok as u32,
+                        score_stride: score_stride as u32,
+                        sel_stride: sel_stride as u32,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
+                    (&bs, 0),
+                    (&bo, 0),
+                );
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                let gpu = unsafe {
+                    std::slice::from_raw_parts(bo.contents().cast::<i32>(), n_tok * sel_stride)
+                };
+                for b in 0..n_tok {
+                    let sp = seq_pos + b;
+                    let np = (sp + 1) / 4;
+                    let row_sc = &scores[b * score_stride..b * score_stride + np];
+                    let cpu = qsa_build_sel_indices_ref(row_sc, sp, 4, 2048);
+                    let got = &gpu[b * sel_stride..b * sel_stride + cpu.len()];
+                    // Build exact ascending-p tie-break reference matching GPU r256/GVR contract:
+                    // all p with key > thresh in ascending p order, then key == thresh in ascending p order.
+                    let key_of = |s: f32| -> u32 {
+                        if s > 0.0 && s.is_finite() {
+                            s.to_bits()
+                        } else {
+                            0
+                        }
+                    };
+                    let mut keys_sorted: Vec<u32> = row_sc.iter().map(|&s| key_of(s)).collect();
+                    keys_sorted.sort_unstable_by(|a, b| b.cmp(a));
+                    let thresh = keys_sorted[511.min(np - 1)];
+                    let mut cpu_asc = Vec::with_capacity(cpu.len());
+                    for (p, &s) in row_sc.iter().enumerate() {
+                        if key_of(s) > thresh {
+                            let bt = (p * 4) as i32;
+                            cpu_asc.extend_from_slice(&[bt, bt + 1, bt + 2, bt + 3]);
+                        }
+                    }
+                    for (p, &s) in row_sc.iter().enumerate() {
+                        if cpu_asc.len() >= 2048 {
+                            break;
+                        }
+                        if key_of(s) == thresh {
+                            let bt = (p * 4) as i32;
+                            cpu_asc.extend_from_slice(&[bt, bt + 1, bt + 2, bt + 3]);
+                        }
+                    }
+                    cpu_asc.extend_from_slice(&cpu[2048..]);
+                    assert_eq!(
+                        got,
+                        cpu_asc.as_slice(),
+                        "p={seq_pos} align4={align4} dist={dist} b={b}: diff_bits!=0 vs ascending-p CPU ref"
+                    );
+                    let mut c_set = cpu[..2048].to_vec();
+                    let mut g_set = got[..2048].to_vec();
+                    c_set.sort_unstable();
+                    g_set.sort_unstable();
+                    assert_eq!(
+                        g_set, c_set,
+                        "p={seq_pos} align4={align4} dist={dist} b={b}: top-512 set mismatch vs qsa_build_sel_indices_ref"
+                    );
+                }
+            }
         }
     }
 

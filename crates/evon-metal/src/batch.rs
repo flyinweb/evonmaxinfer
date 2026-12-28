@@ -58,7 +58,7 @@ mod macos {
         EvonMetalContext, MetalError, ModelHeadOffsets, MoeDownMergeArgs, MoeGateUpArgs,
         MoeGateUpRoutedArgs, MtpLayerOffsets, MtpMetalState, PagedKvGpuPool,
         PersistentMoeLayerDesc, PleLayerOffsets, QsaAttnArgs, QsaAttnBatchArgs, QsaLayerOffsets,
-        QsaPrepArgs, QsaSelArgs, QsaSelBatchArgs, Qwen4MetalState,
+        QsaPrepArgs, QsaSelBatchArgs, Qwen4MetalState,
     };
 
     use super::{BatchLogitsMode, BatchSlotRun, BATCH_MAX, MAX_LOGITS_SLOTS, SNAP_MAX};
@@ -1295,7 +1295,6 @@ mod macos {
         pub part_ml: Buffer,
         pub idx_scores: Buffer,
         pub sel_idxs: Buffer,
-        pub sel_state: Buffer,
         // Output ring: slots 0..BATCH_MAX = current batch h_out, slot BATCH_MAX = saved h_prev
         pub h_out_ring: Buffer,
         pub xn_logits: Buffer,
@@ -1361,7 +1360,6 @@ mod macos {
                 part_ml: zero_shared(device, b * 512 * 4),
                 idx_scores: zero_shared(device, b * (n_pools_max as u64) * 4),
                 sel_idxs: zero_shared(device, b * 2080 * 4),
-                sel_state: zero_shared(device, b * 256 * 4),
                 h_out_ring: zero_shared(device, ((BATCH_MAX + 1) as u64) * 8192 * 4),
                 xn_logits: zero_shared(device, (MAX_LOGITS_SLOTS as u64) * 8192 * 4),
                 logits_batch: zero_shared(device, (MAX_LOGITS_SLOTS as u64) * (n_vocab as u64) * 4),
@@ -1417,7 +1415,6 @@ mod macos {
                 + self.part_ml.length()
                 + self.idx_scores.length()
                 + self.sel_idxs.length()
-                + self.sel_state.length()
                 + self.h_out_ring.length()
                 + self.xn_logits.length()
                 + self.logits_batch.length()
@@ -1547,7 +1544,6 @@ mod macos {
         pub part_ml: Buffer,
         pub idx_scores: Buffer,
         pub sel_idxs: Buffer,
-        pub sel_state: Buffer,
         pub h_in_batch: Buffer,
         pub h_out_batch: Buffer,
         pub argmax_part: Buffer,
@@ -1594,7 +1590,6 @@ mod macos {
                 part_ml: zero_shared(device, b * 512 * 4),
                 idx_scores: zero_shared(device, b * (n_pools_max as u64) * 4),
                 sel_idxs: zero_shared(device, b * 2080 * 4),
-                sel_state: zero_shared(device, b * 256 * 4),
                 h_in_batch: zero_shared(device, b * 8192 * 4),
                 h_out_batch: zero_shared(device, b * 8192 * 4),
                 argmax_part: zero_shared(device, (MAX_LOGITS_SLOTS as u64) * 64 * 8),
@@ -1638,7 +1633,6 @@ mod macos {
                 + self.part_ml.length()
                 + self.idx_scores.length()
                 + self.sel_idxs.length()
-                + self.sel_state.length()
                 + self.h_in_batch.length()
                 + self.h_out_batch.length()
                 + self.argmax_part.length()
@@ -2644,26 +2638,7 @@ mod macos {
                     let use_qsa_gqa_b1 = n_tok == 1 && max_n_sel <= 256;
                     let dense_sel_grouped = !use_qsa_gqa_b1 && max_n_pool_idx <= n_top_pool;
 
-                    let n_kv_0 = seq_pos + 1;
-                    let n_pool_0 = n_kv_0 / kpool;
-                    if n_tok == 1 && n_pool_0 > 2048 {
-                        let tail_0 = n_kv_0 - n_pool_0 * kpool;
-                        let n_sel_padded =
-                            (n_top_pool.min(n_pool_0) * kpool + tail_0).div_ceil(32) * 32;
-                        qsa_ple.encode_qsa_selvec(
-                            enc,
-                            &QsaSelArgs {
-                                seq_pos,
-                                kpool,
-                                n_top_pool,
-                                n_sel_padded,
-                            },
-                            (&batch.idx_scores, 0),
-                            (&batch.sel_idxs, 0),
-                            (&batch.sel_state, 0),
-                        );
-                        b2(enc, &batch.sel_idxs, &batch.sel_state);
-                    } else if !dense_sel_grouped {
+                    if !dense_sel_grouped {
                         qsa_ple.encode_qsa_selvec_1tg(
                             enc,
                             &QsaSelBatchArgs {
@@ -3948,23 +3923,7 @@ mod macos {
             let use_qsa_gqa_b1 = max_n_sel <= 256;
             let dense_sel_grouped = !use_qsa_gqa_b1 && max_n_pool_idx <= n_top_pool;
 
-            let n_pool_0 = max_n_pool;
-            if n_pool_0 > 2048 {
-                let n_sel_padded = (n_top_pool.min(n_pool_0) * kpool + max_tail).div_ceil(32) * 32;
-                qsa_ple.encode_qsa_selvec(
-                    enc,
-                    &QsaSelArgs {
-                        seq_pos: last_pos,
-                        kpool,
-                        n_top_pool,
-                        n_sel_padded,
-                    },
-                    (&mb.idx_scores, 0),
-                    (&mb.sel_idxs, 0),
-                    (&mb.sel_state, 0),
-                );
-                b2(enc, &mb.sel_idxs, &mb.sel_state);
-            } else if !dense_sel_grouped {
+            if !dense_sel_grouped {
                 qsa_ple.encode_qsa_selvec_1tg(
                     enc,
                     &QsaSelBatchArgs {

@@ -15,8 +15,8 @@ fn main() {
     use evon_metal::{
         command_buffer_gpu_seconds, BatchLogitsMode, EvonMetalContext, ModelHeadOffsets,
         MoeDownMergeArgs, MoeGateUpArgs, MoeGateUpRoutedArgs, PersistentMoeLayerDesc,
-        PleLayerOffsets, QsaAttnBatchArgs, QsaLayerOffsets, QsaSelArgs, QsaSelBatchArgs,
-        Qwen4BatchScratch, Qwen4MetalState,
+        PleLayerOffsets, QsaAttnBatchArgs, QsaLayerOffsets, QsaSelBatchArgs, Qwen4BatchScratch,
+        Qwen4MetalState,
     };
     use metal::MTLDispatchType;
     use serde_json::json;
@@ -797,25 +797,7 @@ fn main() {
                         );
                     }
                 }
-                let n_kv_0 = seq_pos + 1;
-                let n_pool_0 = n_kv_0 / kpool;
-                if n_tok == 1 && n_pool_0 > 2048 {
-                    let tail_0 = n_kv_0 - n_pool_0 * kpool;
-                    let n_sel_padded =
-                        (n_top_pool.min(n_pool_0) * kpool + tail_0).div_ceil(32) * 32;
-                    qsa_ple.encode_qsa_selvec(
-                        enc,
-                        &QsaSelArgs {
-                            seq_pos,
-                            kpool,
-                            n_top_pool,
-                            n_sel_padded,
-                        },
-                        (&batch.idx_scores, 0),
-                        (&batch.sel_idxs, 0),
-                        (&batch.sel_state, 0),
-                    );
-                } else if max_n_pool_idx > n_top_pool {
+                if max_n_pool_idx > n_top_pool {
                     qsa_ple.encode_qsa_selvec_1tg(
                         enc,
                         &QsaSelBatchArgs {
