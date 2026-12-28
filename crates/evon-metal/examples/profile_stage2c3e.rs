@@ -779,16 +779,8 @@ fn main() {
                         score_stride: batch.n_pools_max as u32,
                         scale: 1.0 / 128.0f32.sqrt(),
                     };
-                    if nt >= 16 && max_n_pool_idx >= 3072 {
-                        qsa_ple.encode_qsa_idx_score_mma32(
-                            enc,
-                            &score_args,
-                            (&batch.idx_q, 0),
-                            (&state.idx_k_pooled, qs * pooled_layer_bytes),
-                            (&batch.idx_scores, 0),
-                        );
-                    } else if nt >= 16 {
-                        qsa_ple.encode_qsa_idx_score_mma(
+                    if nt >= 16 {
+                        qsa_ple.encode_qsa_idx_score_k128_5r(
                             enc,
                             &score_args,
                             (&batch.idx_q, 0),
@@ -823,7 +815,7 @@ fn main() {
                         (&batch.sel_idxs, 0),
                         (&batch.sel_state, 0),
                     );
-                } else {
+                } else if max_n_pool_idx > n_top_pool {
                     qsa_ple.encode_qsa_selvec_1tg(
                         enc,
                         &QsaSelBatchArgs {

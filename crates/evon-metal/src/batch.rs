@@ -2589,26 +2589,8 @@ mod macos {
                             scale: 1.0 / 128.0f32.sqrt(),
                         };
                         if let Some(pt) = pt_buf {
-                            if nt >= 16 && nt.is_multiple_of(8) {
+                            if nt >= 16 {
                                 qsa_ple.encode_qsa_idx_score_k128_paged_5r(
-                                    enc,
-                                    &score_args,
-                                    (&batch.idx_q, 0),
-                                    (pooled_buf, qs * pooled_layer_bytes),
-                                    (&batch.idx_scores, 0),
-                                    (pt, 0),
-                                );
-                            } else if nt >= 16 && max_n_pool_idx >= 3072 {
-                                qsa_ple.encode_qsa_idx_score_mma32_paged(
-                                    enc,
-                                    &score_args,
-                                    (&batch.idx_q, 0),
-                                    (pooled_buf, qs * pooled_layer_bytes),
-                                    (&batch.idx_scores, 0),
-                                    (pt, 0),
-                                );
-                            } else if nt >= 16 {
-                                qsa_ple.encode_qsa_idx_score_mma_paged(
                                     enc,
                                     &score_args,
                                     (&batch.idx_q, 0),
@@ -2626,24 +2608,8 @@ mod macos {
                                     (pt, 0),
                                 );
                             }
-                        } else if nt >= 16 && nt.is_multiple_of(8) {
-                            qsa_ple.encode_qsa_idx_score_k128_5r(
-                                enc,
-                                &score_args,
-                                (&batch.idx_q, 0),
-                                (pooled_buf, qs * pooled_layer_bytes),
-                                (&batch.idx_scores, 0),
-                            );
-                        } else if nt >= 16 && max_n_pool_idx >= 3072 {
-                            qsa_ple.encode_qsa_idx_score_mma32(
-                                enc,
-                                &score_args,
-                                (&batch.idx_q, 0),
-                                (pooled_buf, qs * pooled_layer_bytes),
-                                (&batch.idx_scores, 0),
-                            );
                         } else if nt >= 16 {
-                            qsa_ple.encode_qsa_idx_score_mma(
+                            qsa_ple.encode_qsa_idx_score_k128_5r(
                                 enc,
                                 &score_args,
                                 (&batch.idx_q, 0),
@@ -5028,26 +4994,8 @@ mod macos {
                             scale: 1.0 / 128.0f32.sqrt(),
                         };
                         if paged_kv.is_some() {
-                            if run.len >= 16 && run.len.is_multiple_of(8) {
+                            if run.len >= 16 {
                                 qsa_ple.encode_qsa_idx_score_k128_paged_5r(
-                                    enc,
-                                    &score_args,
-                                    (&batch.idx_q, off * 512 * 4),
-                                    (pooled_buf, qs * pooled_layer_bytes),
-                                    (&batch.idx_scores, off * (batch.n_pools_max as u64) * 4),
-                                    (&slot.page_table, 0),
-                                );
-                            } else if run.len >= 16 && run_n_pool >= 3072 {
-                                qsa_ple.encode_qsa_idx_score_mma32_paged(
-                                    enc,
-                                    &score_args,
-                                    (&batch.idx_q, off * 512 * 4),
-                                    (pooled_buf, qs * pooled_layer_bytes),
-                                    (&batch.idx_scores, off * (batch.n_pools_max as u64) * 4),
-                                    (&slot.page_table, 0),
-                                );
-                            } else if run.len >= 16 {
-                                qsa_ple.encode_qsa_idx_score_mma_paged(
                                     enc,
                                     &score_args,
                                     (&batch.idx_q, off * 512 * 4),
@@ -5065,24 +5013,8 @@ mod macos {
                                     (&slot.page_table, 0),
                                 );
                             }
-                        } else if run.len >= 16 && run.len.is_multiple_of(8) {
-                            qsa_ple.encode_qsa_idx_score_k128_5r(
-                                enc,
-                                &score_args,
-                                (&batch.idx_q, off * 512 * 4),
-                                (pooled_buf, qs * pooled_layer_bytes),
-                                (&batch.idx_scores, off * (batch.n_pools_max as u64) * 4),
-                            );
-                        } else if run.len >= 16 && run_n_pool >= 3072 {
-                            qsa_ple.encode_qsa_idx_score_mma32(
-                                enc,
-                                &score_args,
-                                (&batch.idx_q, off * 512 * 4),
-                                (pooled_buf, qs * pooled_layer_bytes),
-                                (&batch.idx_scores, off * (batch.n_pools_max as u64) * 4),
-                            );
                         } else if run.len >= 16 {
-                            qsa_ple.encode_qsa_idx_score_mma(
+                            qsa_ple.encode_qsa_idx_score_k128_5r(
                                 enc,
                                 &score_args,
                                 (&batch.idx_q, off * 512 * 4),

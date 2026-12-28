@@ -657,22 +657,12 @@ pub struct QsaPlePipelines {
     pub qsa_idx_score: ComputePipelineState,
     /// 2D parallel batched QSA indexer pool scoring across `n_tok`.
     pub qsa_idx_score_batch: ComputePipelineState,
-    /// Stage 2C-4W exact-FP32 `simdgroup_matrix` QSA indexer pool scoring (`32×16` tile).
-    pub qsa_idx_score_mma: ComputePipelineState,
-    /// Stage 2C-4W exact-FP32 `simdgroup_matrix` paged-KV QSA indexer pool scoring (`32×16` tile).
-    pub qsa_idx_score_mma_paged: ComputePipelineState,
-    /// Stage 2C-4X exact-FP32 `simdgroup_matrix` QSA indexer pool scoring (`32×32` tile, `13.0 KiB`).
-    pub qsa_idx_score_mma32: ComputePipelineState,
-    /// Stage 2C-4X exact-FP32 `simdgroup_matrix` paged-KV QSA indexer pool scoring (`32×32` tile).
-    pub qsa_idx_score_mma32_paged: ComputePipelineState,
     /// Stage 2C-5R single-K-load exact-FP32 `simdgroup_matrix` QSA indexer pool scoring (`16×128`, `10.25 KiB`, 3 TGs/core).
     pub qsa_idx_score_k128_5r: ComputePipelineState,
     /// Stage 2C-5R single-K-load exact-FP32 `simdgroup_matrix` paged-KV QSA indexer pool scoring (`16×128`, `10.25 KiB`).
     pub qsa_idx_score_k128_paged_5r: ComputePipelineState,
     /// Exact deterministic top-512 `SelectionVector` builder (radix select).
     pub qsa_selvec_top512: ComputePipelineState,
-    /// 1-TG zero-spin-wait deterministic top-512 `SelectionVector` builder (batched or single).
-    pub qsa_selvec_top512_1tg: ComputePipelineState,
     /// Stage 2C-5F: 256-bucket (8-bit) radix `SelectionVector` (`tpg=1024`, `float4`, `0` mismatches).
     pub qsa_selvec_top512_1tg_r256_t1024: ComputePipelineState,
     /// Split-KV Flash-Decoding GQA (`F16` or `HyperHadamard-256 + Q4_0`).
@@ -772,14 +762,9 @@ impl QsaPlePipelines {
             qsa_ring_update_snap_batch: make("kernel_evon_qsa_ring_update_snap_batch")?,
             qsa_idx_score: make("kernel_evon_qsa_idx_score")?,
             qsa_idx_score_batch: make("kernel_evon_qsa_idx_score_batch")?,
-            qsa_idx_score_mma: make("kernel_evon_qsa_idx_score_mma")?,
-            qsa_idx_score_mma_paged: make("kernel_evon_qsa_idx_score_mma_paged")?,
-            qsa_idx_score_mma32: make("kernel_evon_qsa_idx_score_mma32")?,
-            qsa_idx_score_mma32_paged: make("kernel_evon_qsa_idx_score_mma32_paged")?,
             qsa_idx_score_k128_5r: make("kernel_evon_qsa_idx_score_k128_5r")?,
             qsa_idx_score_k128_paged_5r: make("kernel_evon_qsa_idx_score_k128_paged_5r")?,
             qsa_selvec_top512: make("kernel_evon_qsa_selvec_top512")?,
-            qsa_selvec_top512_1tg: make("kernel_evon_qsa_selvec_top512_1tg")?,
             qsa_selvec_top512_1tg_r256_t1024: make("kernel_evon_qsa_selvec_top512_1tg_r256_t1024")?,
             qsa_gqa_decode: make("kernel_evon_qsa_gqa_decode")?,
             qsa_gqa_grouped: make("kernel_evon_qsa_gqa_grouped")?,
@@ -1637,104 +1622,7 @@ impl QsaPlePipelines {
         );
     }
 
-    /// Encodes Stage 2C-4W exact-FP32 `simdgroup_matrix` QSA indexer pool scoring (`32×16` tile).
-    pub fn encode_qsa_idx_score_mma(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        args: &QsaIdxScoreBatchArgs,
-        idx_q_all: (&BufferRef, u64),
-        idx_k_pooled: (&BufferRef, u64),
-        pool_scores_all: (&BufferRef, u64),
-    ) {
-        let max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
-        let n_tgs_x = u64::from(max_n_pool.div_ceil(16).max(1));
-        enc.set_compute_pipeline_state(&self.qsa_idx_score_mma);
-        enc.set_bytes(
-            0,
-            mem::size_of::<QsaIdxScoreBatchArgs>() as u64,
-            (args as *const QsaIdxScoreBatchArgs).cast(),
-        );
-        enc.set_buffer(1, Some(idx_q_all.0), idx_q_all.1);
-        enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
-        enc.set_buffer(3, Some(pool_scores_all.0), pool_scores_all.1);
-        enc.dispatch_thread_groups(MTLSize::new(n_tgs_x, 1, 1), MTLSize::new(128, 1, 1));
-    }
-
-    /// Encodes Stage 2C-4W exact-FP32 `simdgroup_matrix` paged-KV QSA indexer pool scoring (`32×16` tile).
-    pub fn encode_qsa_idx_score_mma_paged(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        args: &QsaIdxScoreBatchArgs,
-        idx_q_all: (&BufferRef, u64),
-        idx_k_pooled: (&BufferRef, u64),
-        pool_scores_all: (&BufferRef, u64),
-        page_table: (&BufferRef, u64),
-    ) {
-        let max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
-        let n_tgs_x = u64::from(max_n_pool.div_ceil(16).max(1));
-        enc.set_compute_pipeline_state(&self.qsa_idx_score_mma_paged);
-        enc.set_bytes(
-            0,
-            mem::size_of::<QsaIdxScoreBatchArgs>() as u64,
-            (args as *const QsaIdxScoreBatchArgs).cast(),
-        );
-        enc.set_buffer(1, Some(idx_q_all.0), idx_q_all.1);
-        enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
-        enc.set_buffer(3, Some(pool_scores_all.0), pool_scores_all.1);
-        enc.set_buffer(4, Some(page_table.0), page_table.1);
-        enc.dispatch_thread_groups(MTLSize::new(n_tgs_x, 1, 1), MTLSize::new(128, 1, 1));
-    }
-
-    /// Encodes Stage 2C-4X exact-FP32 `simdgroup_matrix` QSA indexer pool scoring (`32×32` tile).
-    pub fn encode_qsa_idx_score_mma32(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        args: &QsaIdxScoreBatchArgs,
-        idx_q_all: (&BufferRef, u64),
-        idx_k_pooled: (&BufferRef, u64),
-        pool_scores_all: (&BufferRef, u64),
-    ) {
-        let max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
-        let n_tgs_x = u64::from(max_n_pool.div_ceil(32).max(1));
-        enc.set_compute_pipeline_state(&self.qsa_idx_score_mma32);
-        enc.set_bytes(
-            0,
-            mem::size_of::<QsaIdxScoreBatchArgs>() as u64,
-            (args as *const QsaIdxScoreBatchArgs).cast(),
-        );
-        enc.set_buffer(1, Some(idx_q_all.0), idx_q_all.1);
-        enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
-        enc.set_buffer(3, Some(pool_scores_all.0), pool_scores_all.1);
-        enc.dispatch_thread_groups(MTLSize::new(n_tgs_x, 1, 1), MTLSize::new(128, 1, 1));
-    }
-
-    /// Encodes Stage 2C-4X exact-FP32 `simdgroup_matrix` paged-KV QSA indexer pool scoring (`32×32` tile).
-    pub fn encode_qsa_idx_score_mma32_paged(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        args: &QsaIdxScoreBatchArgs,
-        idx_q_all: (&BufferRef, u64),
-        idx_k_pooled: (&BufferRef, u64),
-        pool_scores_all: (&BufferRef, u64),
-        page_table: (&BufferRef, u64),
-    ) {
-        let max_n_pool = (args.seq_pos0 + args.n_tok) / args.kpool;
-        let n_tgs_x = u64::from(max_n_pool.div_ceil(32).max(1));
-        enc.set_compute_pipeline_state(&self.qsa_idx_score_mma32_paged);
-        enc.set_bytes(
-            0,
-            mem::size_of::<QsaIdxScoreBatchArgs>() as u64,
-            (args as *const QsaIdxScoreBatchArgs).cast(),
-        );
-        enc.set_buffer(1, Some(idx_q_all.0), idx_q_all.1);
-        enc.set_buffer(2, Some(idx_k_pooled.0), idx_k_pooled.1);
-        enc.set_buffer(3, Some(pool_scores_all.0), pool_scores_all.1);
-        enc.set_buffer(4, Some(page_table.0), page_table.1);
-        enc.dispatch_thread_groups(MTLSize::new(n_tgs_x, 1, 1), MTLSize::new(128, 1, 1));
-    }
-
-    /// Encodes Stage 2C-5R single-K-load exact-FP32 QSA indexer pool scoring (`16×128`, `0.000e0`).
-    /// Caller must ensure `args.n_tok >= 16 && args.n_tok.is_multiple_of(8)`.
+    /// Encodes Stage 2C-5R single-K-load exact-FP32 QSA indexer pool scoring (`16×128`, `0.000e0`, arbitrary `n_tok`).
     pub fn encode_qsa_idx_score_k128_5r(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -1758,8 +1646,7 @@ impl QsaPlePipelines {
         enc.dispatch_thread_groups(MTLSize::new(n_tgs_x, 1, 1), MTLSize::new(128, 1, 1));
     }
 
-    /// Encodes Stage 2C-5R single-K-load exact-FP32 paged-KV QSA indexer pool scoring (`16×128`, `0.000e0`).
-    /// Caller must ensure `args.n_tok >= 16 && args.n_tok.is_multiple_of(8)`.
+    /// Encodes Stage 2C-5R single-K-load exact-FP32 paged-KV QSA indexer pool scoring (`16×128`, `0.000e0`, arbitrary `n_tok`).
     pub fn encode_qsa_idx_score_k128_paged_5r(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -1813,13 +1700,7 @@ impl QsaPlePipelines {
         scores_all: (&BufferRef, u64),
         out_sel_all: (&BufferRef, u64),
     ) {
-        let use_r256 = args.n_tok == 1 || (args.seq_pos0 + args.n_tok) / args.kpool >= 512;
-        let (pso, tpg) = if use_r256 {
-            (&self.qsa_selvec_top512_1tg_r256_t1024, 1024u64)
-        } else {
-            (&self.qsa_selvec_top512_1tg, 256u64)
-        };
-        enc.set_compute_pipeline_state(pso);
+        enc.set_compute_pipeline_state(&self.qsa_selvec_top512_1tg_r256_t1024);
         enc.set_bytes(
             0,
             mem::size_of::<QsaSelBatchArgs>() as u64,
@@ -1829,7 +1710,7 @@ impl QsaPlePipelines {
         enc.set_buffer(2, Some(out_sel_all.0), out_sel_all.1);
         enc.dispatch_thread_groups(
             MTLSize::new(u64::from(args.n_tok), 1, 1),
-            MTLSize::new(tpg, 1, 1),
+            MTLSize::new(1024, 1, 1),
         );
     }
 
@@ -5586,7 +5467,7 @@ mod tests {
         );
 
         for seq_pos0 in [4096u32, 36_000u32] {
-            for n_tok in [8u32, 16, 32] {
+            for n_tok in [8u32, 16, 17, 23, 25, 31, 32] {
                 let args = QsaIdxScoreBatchArgs {
                     seq_pos0,
                     n_tok,
@@ -5603,8 +5484,8 @@ mod tests {
                 let cb = ctx.queue().new_command_buffer();
                 let enc = cb.new_compute_command_encoder();
                 qp.encode_qsa_idx_score_batch(enc, &args, (&b_iq, 0), (&b_kl, 0), (&sc_ref, 0));
-                qp.encode_qsa_idx_score_mma(enc, &args, (&b_iq, 0), (&b_kl, 0), (&sc_lin, 0));
-                qp.encode_qsa_idx_score_mma_paged(
+                qp.encode_qsa_idx_score_k128_5r(enc, &args, (&b_iq, 0), (&b_kl, 0), (&sc_lin, 0));
+                qp.encode_qsa_idx_score_k128_paged_5r(
                     enc,
                     &args,
                     (&b_iq, 0),
@@ -6022,7 +5903,7 @@ mod tests {
                 *pt.add(i) = ((n_pages - 1 - i) as u32).min(n_pages as u32 - 1);
             }
         }
-        for nt in [16u32, 24u32, 32u32] {
+        for nt in [16u32, 17u32, 23u32, 24u32, 25u32, 31u32, 32u32] {
             for paged in [false, true] {
                 unsafe {
                     std::ptr::write_bytes(
@@ -6036,6 +5917,16 @@ mod tests {
                         sc_tst.length() as usize,
                     );
                 }
+                let args_ref = QsaIdxScoreBatchArgs {
+                    seq_pos0,
+                    n_tok: 32,
+                    kpool: 4,
+                    n_top_pool: 512,
+                    n_idx_head: 4,
+                    idx_dim: 128,
+                    score_stride: max_pools,
+                    scale: 1.0 / 128.0f32.sqrt(),
+                };
                 let args = QsaIdxScoreBatchArgs {
                     seq_pos0,
                     n_tok: nt,
@@ -6050,9 +5941,9 @@ mod tests {
                 let enc = cb
                     .compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
                 if paged {
-                    qp.encode_qsa_idx_score_mma32_paged(
+                    qp.encode_qsa_idx_score_k128_paged_5r(
                         enc,
-                        &args,
+                        &args_ref,
                         (&b_iq, 0),
                         (&b_kp, 0),
                         (&sc_ref, 0),
@@ -6067,7 +5958,13 @@ mod tests {
                         (&b_pt, 0),
                     );
                 } else {
-                    qp.encode_qsa_idx_score_mma(enc, &args, (&b_iq, 0), (&b_kp, 0), (&sc_ref, 0));
+                    qp.encode_qsa_idx_score_k128_5r(
+                        enc,
+                        &args_ref,
+                        (&b_iq, 0),
+                        (&b_kp, 0),
+                        (&sc_ref, 0),
+                    );
                     qp.encode_qsa_idx_score_k128_5r(
                         enc,
                         &args,
@@ -6083,7 +5980,21 @@ mod tests {
                     let n = nt as usize * max_pools as usize;
                     let a = std::slice::from_raw_parts(sc_ref.contents().cast::<u32>(), n);
                     let b = std::slice::from_raw_parts(sc_tst.contents().cast::<u32>(), n);
-                    assert_eq!(a, b, "5R k128 nt={nt} paged={paged} must be bit-exact");
+                    let full_rows = (nt & !7) as usize;
+                    let full_n = full_rows * max_pools as usize;
+                    assert_eq!(
+                        &a[..full_n],
+                        &b[..full_n],
+                        "5R k128 nt={nt} paged={paged} full-8 rows must be bit-exact (diff_bits==0)"
+                    );
+                    let mut max_abs = 0.0f32;
+                    for i in full_n..n {
+                        max_abs = max_abs.max((f32::from_bits(a[i]) - f32::from_bits(b[i])).abs());
+                    }
+                    assert!(
+                        max_abs < 1e-6,
+                        "5R k128 nt={nt} paged={paged} tail rows max_abs={max_abs:.3e} >= 1e-6"
+                    );
                 }
             }
         }
