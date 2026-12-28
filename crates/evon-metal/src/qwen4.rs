@@ -230,7 +230,8 @@ pub struct QsaPrepBatchArgs {
     pub rope_freq_base: f32,
     /// RMSNorm epsilon (`1e-6`).
     pub rms_eps: f32,
-    /// Explicit padding aligning `sections` (`int4`) to 16 bytes.
+    /// Mode selector: `0` = full, `1` = KV-only (skip `q`/`gate`/`idx_q` for all tokens),
+    /// `2` = last-token-only `q`/`gate`/`idx_q` (skip for `b + 1 < n_tok`).
     pub _pad0: u32,
     /// Explicit padding aligning `sections` (`int4`) to 16 bytes.
     pub _pad1: u32,
@@ -5220,6 +5221,137 @@ mod tests {
         let rp = unsafe { std::slice::from_raw_parts(r_pool.contents().cast::<u8>(), id * 2) };
         let pp = unsafe { std::slice::from_raw_parts(p_pool.contents().cast::<u8>(), id * 2) };
         assert_eq!(rp, pp, "idx_k_pooled[0] mismatch");
+
+        // v0.1.10: verify `_pad0 = 1` (KV-only) and `_pad0 = 2` (last-token-only q/gate/idx_q)
+        // produce bit-exact KV + idx_k_pooled (and bit-exact last-token q/gate/idx_q for mode 2).
+        for mode in [1u32, 2u32] {
+            let m_ring = dev.new_buffer_with_data(
+                ring_init.as_ptr().cast(),
+                (ring_init.len() * 4) as u64,
+                opts,
+            );
+            let m_q = dev.new_buffer((n_tok * n_head * hd * 4) as u64, opts);
+            let m_g = dev.new_buffer((n_tok * n_head * hd * 4) as u64, opts);
+            let m_iq = dev.new_buffer((n_tok * n_ih * id * 4) as u64, opts);
+            let m_kk = dev.new_buffer((n_head_kv * max_ctx * kv_elem_bytes) as u64, opts);
+            let m_kv = dev.new_buffer((n_head_kv * max_ctx * kv_elem_bytes) as u64, opts);
+            let m_pool = dev.new_buffer(((max_ctx / 4) * id * 2) as u64, opts);
+            unsafe {
+                std::ptr::write_bytes(m_q.contents().cast::<u8>(), 0x7f, n_tok * n_head * hd * 4);
+                std::ptr::write_bytes(m_g.contents().cast::<u8>(), 0x7f, n_tok * n_head * hd * 4);
+                std::ptr::write_bytes(m_iq.contents().cast::<u8>(), 0x7f, n_tok * n_ih * id * 4);
+            }
+            let cb_m = ctx.queue().new_command_buffer();
+            let enc_m = cb_m.new_compute_command_encoder();
+            qp.encode_qsa_prep_batch(
+                enc_m,
+                &QsaPrepBatchArgs {
+                    seq_pos0,
+                    n_tok: n_tok as u32,
+                    max_ctx: max_ctx as u32,
+                    n_head: n_head as u32,
+                    n_head_kv: n_head_kv as u32,
+                    head_dim: hd as u32,
+                    n_idx_head: n_ih as u32,
+                    idx_dim: id as u32,
+                    kpool,
+                    n_rot: 64,
+                    kv_mode: 1,
+                    rope_freq_base,
+                    rms_eps,
+                    _pad0: mode,
+                    _pad1: 0,
+                    _pad2: 0,
+                    sections,
+                },
+                (&b_qf, 0),
+                (&b_k, 0),
+                (&b_v, 0),
+                (&b_iqr, 0),
+                (&b_ikr, 0),
+                (&m_ring, 0),
+                (&b_qn, 0),
+                (&b_kn, 0),
+                (&b_iqn, 0),
+                (&b_ikn, 0),
+                (&m_q, 0),
+                (&m_g, 0),
+                (&m_iq, 0),
+                (&m_kk, 0),
+                (&m_kv, 0),
+                (&m_pool, 0),
+            );
+            enc_m.end_encoding();
+            cb_m.commit();
+            cb_m.wait_until_completed();
+
+            eq_bytes(
+                &p_kk,
+                &m_kk,
+                n_head_kv * max_ctx * kv_elem_bytes,
+                &format!("pad0={mode} kv_k"),
+            );
+            eq_bytes(
+                &p_kv,
+                &m_kv,
+                n_head_kv * max_ctx * kv_elem_bytes,
+                &format!("pad0={mode} kv_v"),
+            );
+            eq_bytes(
+                &p_pool,
+                &m_pool,
+                (max_ctx / 4) * id * 2,
+                &format!("pad0={mode} idx_k_pooled"),
+            );
+            if mode == 2 {
+                let last = n_tok - 1;
+                let pq_last = unsafe {
+                    std::slice::from_raw_parts(
+                        p_q.contents().cast::<u8>().add(last * n_head * hd * 4),
+                        n_head * hd * 4,
+                    )
+                };
+                let mq_last = unsafe {
+                    std::slice::from_raw_parts(
+                        m_q.contents().cast::<u8>().add(last * n_head * hd * 4),
+                        n_head * hd * 4,
+                    )
+                };
+                assert_eq!(pq_last, mq_last, "pad0=2 last q mismatch");
+                let pg_last = unsafe {
+                    std::slice::from_raw_parts(
+                        p_g.contents().cast::<u8>().add(last * n_head * hd * 4),
+                        n_head * hd * 4,
+                    )
+                };
+                let mg_last = unsafe {
+                    std::slice::from_raw_parts(
+                        m_g.contents().cast::<u8>().add(last * n_head * hd * 4),
+                        n_head * hd * 4,
+                    )
+                };
+                assert_eq!(pg_last, mg_last, "pad0=2 last gate mismatch");
+                let piq_last = unsafe {
+                    std::slice::from_raw_parts(
+                        p_iq.contents().cast::<u8>().add(last * n_ih * id * 4),
+                        n_ih * id * 4,
+                    )
+                };
+                let miq_last = unsafe {
+                    std::slice::from_raw_parts(
+                        m_iq.contents().cast::<u8>().add(last * n_ih * id * 4),
+                        n_ih * id * 4,
+                    )
+                };
+                assert_eq!(piq_last, miq_last, "pad0=2 last idx_q mismatch");
+                // Confirm b=0 was truly skipped (still 0x7f sentinel).
+                let mq_0 = unsafe { std::slice::from_raw_parts(m_q.contents().cast::<u8>(), 16) };
+                assert!(mq_0.iter().all(|&x| x == 0x7f), "pad0=2 wrote b=0 q");
+            } else {
+                let mq_0 = unsafe { std::slice::from_raw_parts(m_q.contents().cast::<u8>(), 16) };
+                assert!(mq_0.iter().all(|&x| x == 0x7f), "pad0=1 wrote q");
+            }
+        }
     }
 
     #[test]

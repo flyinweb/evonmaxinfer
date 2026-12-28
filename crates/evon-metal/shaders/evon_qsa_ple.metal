@@ -3198,7 +3198,7 @@ struct EvonQsaPrepBatchArgs {
     uint kv_mode;      // 0 = F16, 1 = HyperHadamard-256 + Q4_0
     float rope_freq_base;
     float rms_eps;
-    uint _pad0;
+    uint _pad0;        // 0 = full, 1 = KV-only (skip q/gate/idx_q), 2 = last-token-only q/gate/idx_q
     uint _pad1;
     uint _pad2;
     int4 sections;
@@ -3240,6 +3240,10 @@ kernel void kernel_evon_qsa_prep_batch(
     const uint n_h = args.n_head;
     const uint n_kv = args.n_head_kv;
     const uint n_ih = args.n_idx_head;
+    if ((args._pad0 == 1u || (args._pad0 == 2u && b + 1u < args.n_tok))
+        && (ht < n_h || (ht >= n_h + 2u * n_kv && ht < n_h + 2u * n_kv + n_ih))) {
+        return;
+    }
     const uint id = args.idx_dim;
     const ulong kv_elem_bytes = (args.kv_mode == 1u) ? 144ul : ulong(hd) * 2ul;
 

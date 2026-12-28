@@ -3744,18 +3744,31 @@ mod macos {
             );
             b1(enc, &mb.mixed);
 
-            // 3. QSA projections (Q4_K Q/K/V, BF16 idx_q/idx_k)
-            bt.encode_mm(
-                enc,
-                &bt.mm_q4_k_f32,
-                false,
-                nt,
-                2048,
-                8192,
-                (weights, mtp.attn_q_off),
-                (&mb.mixed, 0),
-                (&mb.q_full, 0),
-            );
+            // 3. QSA projections (Q4_K Q/K/V, BF16 idx_q/idx_k).
+            // KV-sync-only prefill (!compute_last_logits) skips dead attn_q & idx_q (11.53 MB/chk).
+            // When compute_last_logits && n_tok > 1, only b = n_tok - 1 feeds Steps 3b-6.
+            let last_b = n_tok - 1;
+            let last_pos = mtp_pos + last_b as u32;
+            let last_mixed_off = (last_b * 2048 * 4) as u64;
+            let last_qfull_off = (last_b * 8192 * 4) as u64;
+            let last_idxq_off = (last_b * 512 * 4) as u64;
+            let last_q_off = (last_b * 4096 * 4) as u64;
+            let last_hc_off = (last_b * 8192 * 4) as u64;
+            let last_inj_off = (last_b * 4 * 4) as u64;
+
+            if compute_last_logits {
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_q4_k_f32,
+                    false,
+                    1,
+                    2048,
+                    8192,
+                    (weights, mtp.attn_q_off),
+                    (&mb.mixed, last_mixed_off),
+                    (&mb.q_full, last_qfull_off),
+                );
+            }
             bt.encode_mm(
                 enc,
                 &bt.mm_q4_k_f32,
@@ -3778,17 +3791,19 @@ mod macos {
                 (&mb.mixed, 0),
                 (&mb.v, 0),
             );
-            bt.encode_mm(
-                enc,
-                &bt.mm_bf16_f32,
-                false,
-                nt,
-                2048,
-                512,
-                (weights, mtp.idx_q_off),
-                (&mb.mixed, 0),
-                (&mb.idx_q_raw, 0),
-            );
+            if compute_last_logits {
+                bt.encode_mm(
+                    enc,
+                    &bt.mm_bf16_f32,
+                    false,
+                    1,
+                    2048,
+                    512,
+                    (weights, mtp.idx_q_off),
+                    (&mb.mixed, last_mixed_off),
+                    (&mb.idx_q_raw, last_idxq_off),
+                );
+            }
             bt.encode_mm(
                 enc,
                 &bt.mm_bf16_f32,
@@ -3800,10 +3815,14 @@ mod macos {
                 (&mb.mixed, 0),
                 (&mb.idx_k_raw, 0),
             );
-            bm(
-                enc,
-                &[&mb.q_full, &mb.k, &mb.v, &mb.idx_q_raw, &mb.idx_k_raw],
-            );
+            if compute_last_logits {
+                bm(
+                    enc,
+                    &[&mb.q_full, &mb.k, &mb.v, &mb.idx_q_raw, &mb.idx_k_raw],
+                );
+            } else {
+                bm(enc, &[&mb.k, &mb.v, &mb.idx_k_raw]);
+            }
 
             // 2D parallel prep_batch + ring_update_batch when n_snaps == 0
             let ring_bytes = (4 * 128 * 4) as u64;
@@ -3823,7 +3842,13 @@ mod macos {
                     kv_mode: self.kv_mode as u32,
                     rope_freq_base,
                     rms_eps,
-                    _pad0: 0,
+                    _pad0: if !compute_last_logits {
+                        1
+                    } else if n_tok > 1 {
+                        2
+                    } else {
+                        0
+                    },
                     _pad1: 0,
                     _pad2: 0,
                     sections: rope_sections,
@@ -3848,17 +3873,21 @@ mod macos {
                     (&self.kv_v, 0),
                     (&self.idx_k_pooled, 0),
                 );
-                bm(
-                    enc,
-                    &[
-                        &self.kv_k,
-                        &self.kv_v,
-                        &self.idx_k_pooled,
-                        &mb.q,
-                        &mb.gate,
-                        &mb.idx_q,
-                    ],
-                );
+                if compute_last_logits {
+                    bm(
+                        enc,
+                        &[
+                            &self.kv_k,
+                            &self.kv_v,
+                            &self.idx_k_pooled,
+                            &mb.q,
+                            &mb.gate,
+                            &mb.idx_q,
+                        ],
+                    );
+                } else {
+                    bm(enc, &[&self.kv_k, &self.kv_v, &self.idx_k_pooled]);
+                }
                 if n_snaps > 0 {
                     qsa_ple.encode_qsa_ring_update_snap_batch(
                         enc,
@@ -3894,13 +3923,13 @@ mod macos {
             }
 
             let n_top_pool = top_k_budget / kpool;
-            let max_n_pool_idx = (mtp_pos + nt) / kpool;
+            let max_n_pool_idx = (last_pos + 1) / kpool;
             if max_n_pool_idx > n_top_pool {
                 qsa_ple.encode_qsa_idx_score_batch(
                     enc,
                     &crate::QsaIdxScoreBatchArgs {
-                        seq_pos0: mtp_pos,
-                        n_tok: nt,
+                        seq_pos0: last_pos,
+                        n_tok: 1,
                         kpool,
                         n_top_pool,
                         n_idx_head: 4,
@@ -3908,7 +3937,7 @@ mod macos {
                         score_stride: mb.n_pools_max as u32,
                         scale: 1.0 / 128.0f32.sqrt(),
                     },
-                    (&mb.idx_q, 0),
+                    (&mb.idx_q, last_idxq_off),
                     (&self.idx_k_pooled, 0),
                     (&mb.idx_scores, 0),
                 );
@@ -3918,22 +3947,20 @@ mod macos {
             // Hybrid SelectionVector: 32-TG parallel for single-token long ctx (>8K),
             // skip selvec_1tg on dense_sel grouped path (`max_n_pool_idx <= n_top_pool`),
             // 1-TG zero-spin-wait otherwise.
-            let max_n_kv = mtp_pos + nt;
+            let max_n_kv = last_pos + 1;
             let max_n_pool = max_n_kv / kpool;
             let max_tail = max_n_kv - max_n_pool * kpool;
             let max_n_sel = (n_top_pool.min(max_n_pool) * kpool + max_tail).div_ceil(32) * 32;
-            let use_qsa_gqa_b1 = n_tok == 1 && max_n_sel <= 256;
+            let use_qsa_gqa_b1 = max_n_sel <= 256;
             let dense_sel_grouped = !use_qsa_gqa_b1 && max_n_pool_idx <= n_top_pool;
 
-            let n_kv_0 = mtp_pos + 1;
-            let n_pool_0 = n_kv_0 / kpool;
-            if n_tok == 1 && n_pool_0 > 2048 {
-                let tail_0 = n_kv_0 - n_pool_0 * kpool;
-                let n_sel_padded = (n_top_pool.min(n_pool_0) * kpool + tail_0).div_ceil(32) * 32;
+            let n_pool_0 = max_n_pool;
+            if n_pool_0 > 2048 {
+                let n_sel_padded = (n_top_pool.min(n_pool_0) * kpool + max_tail).div_ceil(32) * 32;
                 qsa_ple.encode_qsa_selvec(
                     enc,
                     &QsaSelArgs {
-                        seq_pos: mtp_pos,
+                        seq_pos: last_pos,
                         kpool,
                         n_top_pool,
                         n_sel_padded,
@@ -3947,10 +3974,10 @@ mod macos {
                 qsa_ple.encode_qsa_selvec_1tg(
                     enc,
                     &QsaSelBatchArgs {
-                        seq_pos0: mtp_pos,
+                        seq_pos0: last_pos,
                         kpool,
                         n_top_pool,
-                        n_tok: nt,
+                        n_tok: 1,
                         score_stride: mb.n_pools_max as u32,
                         sel_stride: 2080,
                         _pad0: 0,
@@ -3976,8 +4003,8 @@ mod macos {
                         kv_mode: self.kv_mode as u32,
                         kq_scale: 1.0 / 16.0,
                     },
-                    (&mb.q, 0),
-                    (&mb.gate, 0),
+                    (&mb.q, last_q_off),
+                    (&mb.gate, last_q_off),
                     (&self.kv_k, 0),
                     (&self.kv_v, 0),
                     (&mb.sel_idxs, 0),
@@ -3986,16 +4013,16 @@ mod macos {
                     (&mb.attn_gated, 0),
                 );
             } else {
-                let n_splits = qsa_grouped_n_splits(n_tok, max_n_sel);
+                let n_splits = qsa_grouped_n_splits(1, max_n_sel);
                 let attn_args = QsaAttnBatchArgs {
                     max_ctx: self.max_ctx as u32,
                     n_head: 16,
                     n_head_kv: 2,
                     head_dim: 256,
-                    seq_pos0: mtp_pos,
+                    seq_pos0: last_pos,
                     kpool,
                     n_top_pool,
-                    n_tok: nt,
+                    n_tok: 1,
                     n_splits,
                     kv_mode: self.kv_mode as u32,
                     kq_scale: 1.0 / 16.0,
@@ -4009,8 +4036,8 @@ mod macos {
                     qsa_ple.encode_qsa_gqa_grouped_mma(
                         enc,
                         &attn_args,
-                        (&mb.q, 0),
-                        (&mb.gate, 0),
+                        (&mb.q, last_q_off),
+                        (&mb.gate, last_q_off),
                         (&self.kv_k, 0),
                         (&self.kv_v, 0),
                         (&mb.sel_idxs, 0),
@@ -4022,8 +4049,8 @@ mod macos {
                     qsa_ple.encode_qsa_gqa_grouped_v2(
                         enc,
                         &attn_args,
-                        (&mb.q, 0),
-                        (&mb.gate, 0),
+                        (&mb.q, last_q_off),
+                        (&mb.gate, last_q_off),
                         (&self.kv_k, 0),
                         (&self.kv_v, 0),
                         (&mb.sel_idxs, 0),
@@ -4039,7 +4066,7 @@ mod macos {
                 enc,
                 &bt.mm_q4_k_f32,
                 false,
-                nt,
+                1,
                 4096,
                 2048,
                 (weights, mtp.attn_out_off),
@@ -4048,11 +4075,11 @@ mod macos {
             );
             b1(enc, &mb.blk_out);
 
-            // 4. Attn HC_POST + hc_ffn_norm -> hc_ffn_mix (Q4_K)
+            // 4. Attn HC_POST + hc_ffn_norm -> hc_ffn_mix (Q4_K), last token only
             bt.encode_hc_post_norm_batch(
                 enc,
                 &EvbHcNormArgs {
-                    n_tok: nt,
+                    n_tok: 1,
                     n_embd: 2048,
                     hc_mult: 4,
                     save_h_out: 0,
@@ -4061,19 +4088,19 @@ mod macos {
                     _pad0: 0,
                     _pad1: 0,
                 },
-                (&mb.res_hc, 0),
+                (&mb.res_hc, last_hc_off),
                 (&mb.blk_out, 0),
-                (&mb.inj, 0),
+                (&mb.inj, last_inj_off),
                 (weights, mtp.hc_ffn_norm_off),
                 (&mb.xn, 0),
-                (&mb.res_hc, 0),
+                (&mb.res_hc, last_hc_off),
             );
             b2(enc, &mb.res_hc, &mb.xn);
             bt.encode_hc_down_batch(
                 enc,
                 true,
                 &EvbHcDownArgs {
-                    n_tok: nt,
+                    n_tok: 1,
                     hc_dim: 8192,
                     n_lo: 256,
                     hc_mult: 4,
@@ -4092,7 +4119,7 @@ mod macos {
                 enc,
                 false,
                 &EvbHcUpArgs {
-                    n_tok: nt,
+                    n_tok: 1,
                     n_embd: 2048,
                     hc_mult: 4,
                     hc_lr: 256,
@@ -4108,9 +4135,9 @@ mod macos {
             );
             b1(enc, &mb.mixed);
 
-            // 5. Router + Q4_K shared expert + Q4_K sparse MoE
+            // 5. Router + Q4_K shared expert + Q4_K sparse MoE, last token only
             let rs_args = EvbRouterShexpArgs {
-                n_tok: nt,
+                n_tok: 1,
                 n_embd: 2048,
                 n_expert,
                 n_ff_shexp: n_ff_exp,
@@ -4132,7 +4159,7 @@ mod macos {
             bt.encode_moe_route_top8_batch(
                 enc,
                 &EvbRouteTop8Args {
-                    n_tok: nt,
+                    n_tok: 1,
                     n_expert,
                     top_k: top_k_exp,
                     _pad: 0,
@@ -4152,76 +4179,71 @@ mod macos {
             );
             bm(enc, &[&mb.exp_ids, &mb.exp_w, &mb.blk_out]);
 
-            // Only the final token b = n_tok - 1 feeds Step 6 last_xn / h_out_batch[n_tok - 1] / lm_head.
-            for b in (n_tok - 1)..n_tok {
-                moe.encode_gate_up_silu(
-                    enc,
-                    &MoeGateUpArgs {
-                        k: 2048,
-                        n_ff: n_ff_exp,
-                        top_k: top_k_exp,
-                        dtype: 12,
-                        expert_bytes: mtp.moe_gu_exp_bytes,
-                    },
-                    (weights, mtp.ffn_gate_exps_off),
-                    (weights, mtp.ffn_up_exps_off),
-                    (&mb.mixed, (b * 2048 * 4) as u64),
-                    (&mb.exp_ids, (b * 16 * 4) as u64),
-                    (&mb.moe_mid, (b * 8 * 512 * 4) as u64),
-                    32,
-                    512,
-                );
-            }
+            // Only the final token (staged at slot 0 in Steps 4-5) feeds Step 6 & lm_head.
+            moe.encode_gate_up_silu(
+                enc,
+                &MoeGateUpArgs {
+                    k: 2048,
+                    n_ff: n_ff_exp,
+                    top_k: top_k_exp,
+                    dtype: 12,
+                    expert_bytes: mtp.moe_gu_exp_bytes,
+                },
+                (weights, mtp.ffn_gate_exps_off),
+                (weights, mtp.ffn_up_exps_off),
+                (&mb.mixed, 0),
+                (&mb.exp_ids, 0),
+                (&mb.moe_mid, 0),
+                32,
+                512,
+            );
             b1(enc, &mb.moe_mid);
-            for b in (n_tok - 1)..n_tok {
-                let bo_off = (b * 2048 * 4) as u64;
-                moe.encode_down_merge(
-                    enc,
-                    &MoeDownMergeArgs {
-                        k: n_ff_exp,
-                        n: 2048,
-                        top_k: top_k_exp,
-                        dtype: 12,
-                        has_shexp: 1,
-                        _pad: 0,
-                        expert_bytes: mtp.moe_dn_exp_bytes,
-                    },
-                    (weights, mtp.ffn_down_exps_off),
-                    (&mb.moe_mid, (b * 8 * 512 * 4) as u64),
-                    (&mb.exp_ids, (b * 16 * 4) as u64),
-                    (&mb.exp_w, (b * 16 * 4) as u64),
-                    (&mb.blk_out, bo_off),
-                    (&mb.blk_out, bo_off),
-                    76,
-                    128,
-                );
-            }
+            moe.encode_down_merge(
+                enc,
+                &MoeDownMergeArgs {
+                    k: n_ff_exp,
+                    n: 2048,
+                    top_k: top_k_exp,
+                    dtype: 12,
+                    has_shexp: 1,
+                    _pad: 0,
+                    expert_bytes: mtp.moe_dn_exp_bytes,
+                },
+                (weights, mtp.ffn_down_exps_off),
+                (&mb.moe_mid, 0),
+                (&mb.exp_ids, 0),
+                (&mb.exp_w, 0),
+                (&mb.blk_out, 0),
+                (&mb.blk_out, 0),
+                76,
+                128,
+            );
             b1(enc, &mb.blk_out);
 
-            // 6. Final FFN HC_POST + save h_out + optional hc_head + lm_head on last token
+            // 6. Final FFN HC_POST + save h_out[last_b] + hc_head + lm_head on last token.
+            // Preserve `h_out_batch` offset = last_b * 8192 * 4 (engine.rs reads `m * 8192 * 4`).
             bt.encode_hc_post_norm_batch(
                 enc,
                 &EvbHcNormArgs {
-                    n_tok: nt,
+                    n_tok: 1,
                     n_embd: 2048,
                     hc_mult: 4,
                     save_h_out: 1,
-                    skip_norm: u32::from(!compute_last_logits),
+                    skip_norm: 0,
                     rms_eps,
                     _pad0: 0,
                     _pad1: 0,
                 },
-                (&mb.res_hc, 0),
+                (&mb.res_hc, last_hc_off),
                 (&mb.blk_out, 0),
                 (&mb.inj, 0),
                 (weights, mtp.hc_head_norm_off),
                 (&mb.xn, 0),
-                (&mb.h_out_batch, 0),
+                (&mb.h_out_batch, last_hc_off),
             );
             b2(enc, &mb.xn, &mb.h_out_batch);
 
             if compute_last_logits {
-                let last_xn = ((n_tok - 1) * 8192 * 4) as u64;
                 bt.encode_hc_down_batch(
                     enc,
                     true,
@@ -4236,7 +4258,7 @@ mod macos {
                         _pad1: 0,
                     },
                     (weights, mtp.hc_head_down_off),
-                    (&mb.xn, last_xn),
+                    (&mb.xn, 0),
                     (&mb.lo, 0),
                     (&mb.inj, 0),
                 );
@@ -4256,7 +4278,7 @@ mod macos {
                     },
                     (weights, mtp.hc_head_up_off),
                     (&mb.lo, 0),
-                    (&mb.xn, last_xn),
+                    (&mb.xn, 0),
                     (&mb.mixed, 0),
                 );
                 b1(enc, &mb.mixed);
