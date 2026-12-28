@@ -487,138 +487,6 @@ constant uint EVON_IQ1S_GRID_GPU[2048] = {
 };
 
 // Stage 2C-4T: 4 KiB 2-bit {0,1,2} packed IQ1S grid (bits 0..7 = ==1, bits 8..15 = ==2).
-constant ushort EVON_IQ1S_GRID_B01[2048] = {
-    0x0000u, 0x0100u, 0x0003u, 0x0200u, 0x0300u, 0x0005u, 0x0007u, 0x0400u, 0x0500u, 0x0600u, 0x0700u, 0x000bu, 0x000du, 0x000eu, 0x010eu, 0x040bu,
-    0x0800u, 0x0900u, 0x0a00u, 0x0b00u, 0x0807u, 0x0c00u, 0x0d00u, 0x0e00u, 0x0f00u, 0x0012u, 0x0013u, 0x0015u, 0x0016u, 0x0116u, 0x0215u, 0x0314u,
-    0x0413u, 0x0019u, 0x011au, 0x0219u, 0x011cu, 0x001fu, 0x031cu, 0x0419u, 0x041au, 0x051au, 0x0618u, 0x0813u, 0x0815u, 0x0816u, 0x0916u, 0x0c13u,
-    0x1000u, 0x1100u, 0x1200u, 0x1300u, 0x1007u, 0x1400u, 0x1500u, 0x1600u, 0x1700u, 0x100bu, 0x100du, 0x120du, 0x140au, 0x1609u, 0x1800u, 0x1900u,
-    0x1a00u, 0x1b00u, 0x1805u, 0x1807u, 0x1a05u, 0x1c00u, 0x1d00u, 0x1e00u, 0x1f00u, 0x0025u, 0x0026u, 0x0126u, 0x0423u, 0x0029u, 0x0229u, 0x002fu,
-    0x032cu, 0x042au, 0x042bu, 0x0825u, 0x0a25u, 0x0c23u, 0x0031u, 0x0032u, 0x0033u, 0x0132u, 0x0037u, 0x0234u, 0x0334u, 0x0631u, 0x0038u, 0x003bu,
-    0x0338u, 0x003cu, 0x003du, 0x003eu, 0x003fu, 0x013eu, 0x023du, 0x0438u, 0x0538u, 0x043bu, 0x0638u, 0x0738u, 0x0831u, 0x0835u, 0x0837u, 0x0a34u,
-    0x0b34u, 0x0c31u, 0x0c32u, 0x0c33u, 0x0d32u, 0x0e31u, 0x1026u, 0x1225u, 0x1029u, 0x102au, 0x102cu, 0x112cu, 0x102fu, 0x122cu, 0x1428u, 0x1429u,
-    0x152au, 0x1629u, 0x1823u, 0x1825u, 0x1826u, 0x1a25u, 0x2000u, 0x2100u, 0x2200u, 0x2300u, 0x2007u, 0x2400u, 0x2500u, 0x2600u, 0x2700u, 0x200bu,
-    0x200du, 0x210eu, 0x240bu, 0x2800u, 0x2900u, 0x2a00u, 0x2b00u, 0x2807u, 0x2c00u, 0x2d00u, 0x2e00u, 0x2f00u, 0x2013u, 0x2015u, 0x2016u, 0x2215u,
-    0x2412u, 0x2413u, 0x2019u, 0x201cu, 0x201du, 0x201fu, 0x2419u, 0x241au, 0x2619u, 0x2815u, 0x2816u, 0x2916u, 0x2a15u, 0x2c13u, 0x3000u, 0x3100u,
-    0x3200u, 0x3300u, 0x3007u, 0x3400u, 0x3500u, 0x3600u, 0x3700u, 0x300bu, 0x300du, 0x320du, 0x3409u, 0x340bu, 0x3800u, 0x3900u, 0x3803u, 0x3a00u,
-    0x3b00u, 0x3807u, 0x3c00u, 0x3d00u, 0x3e00u, 0x3f00u, 0x0044u, 0x0045u, 0x0046u, 0x0245u, 0x0442u, 0x0443u, 0x0049u, 0x004au, 0x004cu, 0x004fu,
-    0x024cu, 0x0449u, 0x044au, 0x044bu, 0x0649u, 0x0845u, 0x0846u, 0x0946u, 0x0c41u, 0x0c43u, 0x0051u, 0x0052u, 0x0152u, 0x0251u, 0x0054u, 0x0154u,
-    0x0057u, 0x0254u, 0x0451u, 0x0452u, 0x0651u, 0x005bu, 0x0358u, 0x005cu, 0x005du, 0x015cu, 0x005eu, 0x005fu, 0x015eu, 0x025du, 0x0458u, 0x045bu,
-    0x0852u, 0x0954u, 0x0857u, 0x0c51u, 0x0c52u, 0x1045u, 0x1046u, 0x1146u, 0x1443u, 0x1048u, 0x114au, 0x1249u, 0x114cu, 0x104fu, 0x124cu, 0x134cu,
-    0x144au, 0x154au, 0x1843u, 0x1845u, 0x1846u, 0x1946u, 0x1c43u, 0x0061u, 0x0162u, 0x0261u, 0x0066u, 0x0067u, 0x0264u, 0x0265u, 0x0461u, 0x0562u,
-    0x0069u, 0x006bu, 0x016au, 0x0268u, 0x0368u, 0x006du, 0x006eu, 0x006fu, 0x016eu, 0x026du, 0x0568u, 0x046bu, 0x0668u, 0x0862u, 0x0a61u, 0x0864u,
-    0x0866u, 0x0867u, 0x0a64u, 0x0a65u, 0x0b64u, 0x0c61u, 0x0c62u, 0x0c63u, 0x0e61u, 0x0170u, 0x0073u, 0x0370u, 0x0075u, 0x0076u, 0x0077u, 0x0176u,
-    0x0275u, 0x0470u, 0x0570u, 0x0473u, 0x0670u, 0x0770u, 0x0079u, 0x007au, 0x007bu, 0x017au, 0x007du, 0x017cu, 0x007eu, 0x007fu, 0x017eu, 0x027du,
-    0x037cu, 0x0479u, 0x047au, 0x047bu, 0x057au, 0x0679u, 0x0870u, 0x0970u, 0x0872u, 0x0873u, 0x0a70u, 0x0b70u, 0x0874u, 0x0875u, 0x0876u, 0x0877u,
-    0x0976u, 0x0a75u, 0x0b74u, 0x0c70u, 0x0d70u, 0x0c73u, 0x1061u, 0x1062u, 0x1063u, 0x1162u, 0x1067u, 0x1166u, 0x1264u, 0x1364u, 0x1461u, 0x1562u,
-    0x1068u, 0x1168u, 0x106au, 0x106bu, 0x1268u, 0x1368u, 0x106du, 0x106fu, 0x116eu, 0x126cu, 0x126du, 0x1469u, 0x146au, 0x146bu, 0x1668u, 0x1669u,
-    0x1768u, 0x1962u, 0x1b60u, 0x1964u, 0x1867u, 0x1c62u, 0x1e61u, 0x2045u, 0x2146u, 0x2443u, 0x2049u, 0x204au, 0x214au, 0x2249u, 0x204cu, 0x204fu,
-    0x224cu, 0x234cu, 0x2448u, 0x2449u, 0x244au, 0x254au, 0x2649u, 0x2843u, 0x2845u, 0x2846u, 0x2c43u, 0x2054u, 0x2154u, 0x2057u, 0x2354u, 0x2451u,
-    0x2453u, 0x2158u, 0x205au, 0x205bu, 0x2258u, 0x205du, 0x205eu, 0x205fu, 0x215eu, 0x225du, 0x235cu, 0x2458u, 0x245bu, 0x2758u, 0x2a51u, 0x2855u,
-    0x2954u, 0x2857u, 0x2a54u, 0x2c51u, 0x2d52u, 0x2e51u, 0x3241u, 0x3146u, 0x3442u, 0x3542u, 0x304au, 0x314au, 0x3249u, 0x304cu, 0x314cu, 0x304fu,
-    0x324cu, 0x3449u, 0x354au, 0x3649u, 0x3843u, 0x3845u, 0x3946u, 0x3b44u, 0x4000u, 0x4100u, 0x4200u, 0x4300u, 0x4007u, 0x4400u, 0x4500u, 0x4403u,
-    0x4600u, 0x4700u, 0x400bu, 0x400du, 0x420du, 0x4409u, 0x440bu, 0x4800u, 0x4900u, 0x4a00u, 0x4b00u, 0x4807u, 0x4c00u, 0x4d00u, 0x4c03u, 0x4e00u,
-    0x4f00u, 0x4013u, 0x4015u, 0x4016u, 0x4215u, 0x4413u, 0x4118u, 0x401au, 0x4219u, 0x401fu, 0x421cu, 0x431cu, 0x4419u, 0x441au, 0x441bu, 0x451au,
-    0x4813u, 0x4814u, 0x4916u, 0x4a15u, 0x4c13u, 0x5001u, 0x5200u, 0x5300u, 0x5005u, 0x5007u, 0x5400u, 0x5500u, 0x5600u, 0x5700u, 0x500bu, 0x500du,
-    0x510eu, 0x520du, 0x540bu, 0x5801u, 0x5a00u, 0x5b00u, 0x5805u, 0x5807u, 0x5c00u, 0x5d00u, 0x5e00u, 0x5f00u, 0x4023u, 0x4026u, 0x4126u, 0x4225u,
-    0x4423u, 0x402au, 0x402bu, 0x412au, 0x4229u, 0x412cu, 0x402fu, 0x422cu, 0x432cu, 0x452au, 0x4823u, 0x4825u, 0x4826u, 0x4a25u, 0x4c21u, 0x4c23u,
-    0x4231u, 0x4037u, 0x4431u, 0x4631u, 0x4038u, 0x403bu, 0x4238u, 0x403du, 0x403eu, 0x403fu, 0x423du, 0x4538u, 0x443bu, 0x4638u, 0x4a31u, 0x4834u,
-    0x4836u, 0x4837u, 0x4a34u, 0x4b34u, 0x4c31u, 0x4c32u, 0x4d32u, 0x4e31u, 0x5023u, 0x5024u, 0x5124u, 0x5225u, 0x5423u, 0x5029u, 0x5229u, 0x502fu,
-    0x5428u, 0x5429u, 0x5629u, 0x5822u, 0x5922u, 0x5824u, 0x5b24u, 0x6000u, 0x6100u, 0x6200u, 0x6300u, 0x6007u, 0x6400u, 0x6500u, 0x6600u, 0x6700u,
-    0x600bu, 0x600du, 0x600eu, 0x640bu, 0x6800u, 0x6900u, 0x6a00u, 0x6b00u, 0x6c00u, 0x6d00u, 0x6e00u, 0x6f00u, 0x6211u, 0x6015u, 0x6016u, 0x6215u,
-    0x6413u, 0x611au, 0x6219u, 0x611cu, 0x601fu, 0x6419u, 0x641au, 0x651au, 0x6619u, 0x6813u, 0x6814u, 0x6916u, 0x6a15u, 0x6c12u, 0x6c13u, 0x7000u,
-    0x7100u, 0x7200u, 0x7300u, 0x7400u, 0x7500u, 0x7600u, 0x7700u, 0x700bu, 0x700du, 0x710eu, 0x720du, 0x740bu, 0x7800u, 0x7900u, 0x7a00u, 0x7b00u,
-    0x7807u, 0x7c00u, 0x7d00u, 0x7e00u, 0x7f00u, 0x0083u, 0x0085u, 0x0186u, 0x0483u, 0x0289u, 0x018cu, 0x008fu, 0x028cu, 0x038cu, 0x0489u, 0x048au,
-    0x058au, 0x0886u, 0x0a85u, 0x0c81u, 0x0d82u, 0x0090u, 0x0091u, 0x0092u, 0x0192u, 0x0291u, 0x0194u, 0x0097u, 0x0196u, 0x0294u, 0x0394u, 0x0491u,
-    0x0592u, 0x0691u, 0x009bu, 0x0298u, 0x0398u, 0x009du, 0x009eu, 0x009fu, 0x019eu, 0x029du, 0x039cu, 0x049bu, 0x0698u, 0x0798u, 0x0891u, 0x0892u,
-    0x0992u, 0x0894u, 0x0994u, 0x0897u, 0x0c90u, 0x0c91u, 0x0d90u, 0x1083u, 0x1085u, 0x1086u, 0x1186u, 0x1483u, 0x1089u, 0x118cu, 0x108fu, 0x138cu,
-    0x148au, 0x1689u, 0x1a81u, 0x1886u, 0x1c83u, 0x00a1u, 0x00a7u, 0x02a5u, 0x06a1u, 0x00abu, 0x02a8u, 0x03a8u, 0x00adu, 0x00aeu, 0x00afu, 0x01aeu,
-    0x04a9u, 0x05a8u, 0x04abu, 0x06a8u, 0x07a8u, 0x08a1u, 0x09a2u, 0x0aa1u, 0x08a4u, 0x09a4u, 0x08a7u, 0x0ca0u, 0x0ca1u, 0x0ea1u, 0x00b1u, 0x01b0u,
-    0x00b3u, 0x03b0u, 0x00b5u, 0x00b6u, 0x00b7u, 0x01b6u, 0x02b5u, 0x04b0u, 0x04b3u, 0x07b0u, 0x00b9u, 0x00bau, 0x00bbu, 0x01bau, 0x02b9u, 0x00bcu,
-    0x00bdu, 0x00beu, 0x00bfu, 0x01beu, 0x02bcu, 0x02bdu, 0x04b9u, 0x04bau, 0x04bbu, 0x05bau, 0x06b9u, 0x09b0u, 0x08b2u, 0x08b3u, 0x0ab0u, 0x08b5u,
-    0x08b6u, 0x08b7u, 0x09b6u, 0x0ab5u, 0x0bb4u, 0x0cb3u, 0x0eb0u, 0x0fb0u, 0x10a1u, 0x10a3u, 0x12a1u, 0x10a6u, 0x10a7u, 0x12a4u, 0x13a4u, 0x14a1u,
-    0x14a2u, 0x16a1u, 0x10a8u, 0x11a8u, 0x10abu, 0x12a8u, 0x10acu, 0x10adu, 0x11acu, 0x10afu, 0x11aeu, 0x12adu, 0x15a8u, 0x14abu, 0x16a8u, 0x18a1u,
-    0x18a3u, 0x1ba0u, 0x18a6u, 0x18a7u, 0x1ca1u, 0x1ca2u, 0x1da2u, 0x2083u, 0x2085u, 0x2087u, 0x2384u, 0x2483u, 0x2188u, 0x2289u, 0x208cu, 0x208fu,
-    0x228cu, 0x2489u, 0x248au, 0x258au, 0x2689u, 0x2883u, 0x2885u, 0x2886u, 0x2986u, 0x2a85u, 0x2c83u, 0x2091u, 0x2093u, 0x2192u, 0x2390u, 0x2094u,
-    0x2096u, 0x2097u, 0x2294u, 0x2491u, 0x2492u, 0x2592u, 0x2098u, 0x209bu, 0x2398u, 0x209du, 0x219cu, 0x209eu, 0x209fu, 0x219eu, 0x229du, 0x2498u,
-    0x2598u, 0x249bu, 0x259au, 0x2798u, 0x2992u, 0x2a91u, 0x2994u, 0x2897u, 0x2996u, 0x2a94u, 0x2c91u, 0x2c92u, 0x2d92u, 0x2e91u, 0x3186u, 0x308au,
-    0x318au, 0x3289u, 0x308fu, 0x328cu, 0x338cu, 0x348au, 0x3689u, 0x3886u, 0x3c83u, 0x00c1u, 0x00c2u, 0x00c3u, 0x01c2u, 0x02c1u, 0x01c4u, 0x00c7u,
-    0x03c4u, 0x04c1u, 0x04c2u, 0x06c1u, 0x00c8u, 0x00cbu, 0x02c8u, 0x00cdu, 0x00ceu, 0x00cfu, 0x01ceu, 0x02cdu, 0x04cbu, 0x06c8u, 0x09c2u, 0x0ac1u,
-    0x08c7u, 0x0ac4u, 0x0cc0u, 0x0cc1u, 0x0dc2u, 0x0ec1u, 0x00d3u, 0x02d0u, 0x02d1u, 0x03d0u, 0x00d5u, 0x00d6u, 0x00d7u, 0x01d6u, 0x02d4u, 0x02d5u,
-    0x04d0u, 0x04d3u, 0x05d2u, 0x06d0u, 0x07d0u, 0x00d9u, 0x00dau, 0x00dbu, 0x01dau, 0x02d9u, 0x00dcu, 0x00ddu, 0x01dcu, 0x00deu, 0x00dfu, 0x01deu,
-    0x02dcu, 0x02ddu, 0x03dcu, 0x04d9u, 0x04dau, 0x04dbu, 0x05dau, 0x06d9u, 0x09d0u, 0x08d3u, 0x08d5u, 0x08d6u, 0x08d7u, 0x09d6u, 0x0ad5u, 0x0cd0u,
-    0x0cd3u, 0x0fd0u, 0x10c1u, 0x11c2u, 0x11c4u, 0x10c7u, 0x13c4u, 0x14c1u, 0x14c2u, 0x11c8u, 0x10cbu, 0x13c8u, 0x10cdu, 0x10ceu, 0x10cfu, 0x11ceu,
-    0x12cdu, 0x15c8u, 0x14cbu, 0x18c3u, 0x18c4u, 0x19c4u, 0x18c7u, 0x1ac5u, 0x1bc4u, 0x1cc2u, 0x00e2u, 0x00e3u, 0x00e5u, 0x00e6u, 0x00e7u, 0x01e6u,
-    0x02e4u, 0x02e5u, 0x04e1u, 0x04e3u, 0x06e0u, 0x07e0u, 0x00e9u, 0x00eau, 0x00ebu, 0x01eau, 0x02e9u, 0x03e8u, 0x00ecu, 0x00edu, 0x00eeu, 0x00efu,
-    0x01eeu, 0x02ecu, 0x02edu, 0x03ecu, 0x04e9u, 0x05e8u, 0x04eau, 0x04ebu, 0x05eau, 0x06e9u, 0x08e0u, 0x0ae0u, 0x0be0u, 0x08e5u, 0x08e6u, 0x08e7u,
-    0x09e6u, 0x0ae5u, 0x0ce1u, 0x0ce2u, 0x0ce3u, 0x0fe0u, 0x00f1u, 0x01f0u, 0x00f2u, 0x00f3u, 0x01f2u, 0x02f1u, 0x00f4u, 0x00f5u, 0x01f4u, 0x00f6u,
-    0x00f7u, 0x01f6u, 0x02f5u, 0x03f4u, 0x04f1u, 0x04f2u, 0x04f3u, 0x05f2u, 0x06f1u, 0x00f8u, 0x00f9u, 0x01f8u, 0x00fau, 0x00fbu, 0x01fau, 0x02f8u,
-    0x02f9u, 0x00fcu, 0x00fdu, 0x01fcu, 0x00feu, 0x00ffu, 0x01feu, 0x02fcu, 0x02fdu, 0x03fcu, 0x04f8u, 0x04f9u, 0x04fau, 0x04fbu, 0x05fau, 0x06f8u,
-    0x06f9u, 0x07f8u, 0x08f1u, 0x08f2u, 0x08f3u, 0x0af1u, 0x0bf0u, 0x08f4u, 0x08f5u, 0x08f6u, 0x08f7u, 0x09f6u, 0x0af4u, 0x0af5u, 0x0cf1u, 0x0cf2u,
-    0x0cf3u, 0x0df2u, 0x0ef1u, 0x10e0u, 0x10e1u, 0x11e0u, 0x10e2u, 0x11e2u, 0x12e0u, 0x12e1u, 0x10e5u, 0x10e6u, 0x10e7u, 0x12e4u, 0x12e5u, 0x14e0u,
-    0x14e1u, 0x15e0u, 0x14e2u, 0x14e3u, 0x15e2u, 0x16e0u, 0x16e1u, 0x10e9u, 0x10ebu, 0x11eau, 0x12e8u, 0x12e9u, 0x13e8u, 0x10ecu, 0x10edu, 0x11ecu,
-    0x10eeu, 0x10efu, 0x11eeu, 0x12ecu, 0x12edu, 0x13ecu, 0x14e9u, 0x14eau, 0x14ebu, 0x16e9u, 0x19e0u, 0x18e3u, 0x19e2u, 0x1ae0u, 0x1ae1u, 0x1be0u,
-    0x18e5u, 0x18e7u, 0x1be4u, 0x1de0u, 0x1ce3u, 0x1de2u, 0x1ee0u, 0x1ee1u, 0x20c2u, 0x20c3u, 0x21c2u, 0x22c1u, 0x20c4u, 0x20c7u, 0x22c4u, 0x24c1u,
-    0x27c0u, 0x20cbu, 0x22c8u, 0x23c8u, 0x20cdu, 0x20ceu, 0x20cfu, 0x21ceu, 0x22ccu, 0x22cdu, 0x24c8u, 0x25c8u, 0x24cau, 0x24cbu, 0x29c0u, 0x2ac1u,
-    0x28c4u, 0x29c4u, 0x28c7u, 0x2ac4u, 0x2cc1u, 0x2ec1u, 0x20d1u, 0x21d0u, 0x20d3u, 0x23d0u, 0x20d5u, 0x20d6u, 0x20d7u, 0x21d6u, 0x22d5u, 0x24d3u,
-    0x20d9u, 0x20dau, 0x20dbu, 0x21dau, 0x22d9u, 0x20dcu, 0x20ddu, 0x21dcu, 0x20deu, 0x20dfu, 0x21deu, 0x22dcu, 0x22ddu, 0x23dcu, 0x24d9u, 0x24dau,
-    0x24dbu, 0x25dau, 0x26d9u, 0x28d1u, 0x28d3u, 0x2ad1u, 0x28d5u, 0x28d6u, 0x28d7u, 0x29d6u, 0x2ad4u, 0x2ad5u, 0x2cd3u, 0x30c2u, 0x32c0u, 0x30c7u,
-    0x33c4u, 0x34c0u, 0x34c3u, 0x35c2u, 0x36c1u, 0x30cbu, 0x32c8u, 0x32c9u, 0x30cdu, 0x30cfu, 0x31ceu, 0x32ccu, 0x32cdu, 0x35c8u, 0x34cbu, 0x36c8u,
-    0x37c8u, 0x38c1u, 0x3bc0u, 0x39c4u, 0x38c7u, 0x39c6u, 0x3ac4u, 0x3bc4u, 0x3cc1u, 0x4083u, 0x4086u, 0x4186u, 0x4285u, 0x4483u, 0x408au, 0x408cu,
-    0x408fu, 0x418eu, 0x428cu, 0x438cu, 0x4489u, 0x448au, 0x458au, 0x4689u, 0x4881u, 0x4986u, 0x4c83u, 0x4091u, 0x4092u, 0x4192u, 0x4291u, 0x4194u,
-    0x4097u, 0x4491u, 0x4590u, 0x4592u, 0x4691u, 0x409bu, 0x4299u, 0x409du, 0x409fu, 0x419eu, 0x429du, 0x449bu, 0x459au, 0x4798u, 0x4892u, 0x4b90u,
-    0x4994u, 0x4897u, 0x4c91u, 0x4d92u, 0x4e91u, 0x5085u, 0x5186u, 0x5285u, 0x5088u, 0x5089u, 0x518au, 0x508fu, 0x518eu, 0x528cu, 0x5488u, 0x5883u,
-    0x5885u, 0x5986u, 0x5c83u, 0x40a5u, 0x41a4u, 0x40a7u, 0x41a6u, 0x43a4u, 0x44a1u, 0x45a2u, 0x46a1u, 0x40a8u, 0x41a8u, 0x40abu, 0x42a8u, 0x43a8u,
-    0x40adu, 0x40aeu, 0x40afu, 0x41aeu, 0x42adu, 0x43acu, 0x44a8u, 0x45a8u, 0x44abu, 0x48a2u, 0x48a3u, 0x4aa1u, 0x48a4u, 0x49a4u, 0x48a6u, 0x48a7u,
-    0x49a6u, 0x4aa4u, 0x4ba4u, 0x4ca1u, 0x4ca2u, 0x4ea1u, 0x40b3u, 0x42b0u, 0x43b0u, 0x40b5u, 0x40b7u, 0x41b6u, 0x42b5u, 0x40bau, 0x40bbu, 0x41bau,
-    0x42b9u, 0x40bcu, 0x40bdu, 0x40beu, 0x40bfu, 0x41beu, 0x42bdu, 0x44b9u, 0x44bau, 0x44bbu, 0x45bau, 0x46b9u, 0x49b2u, 0x4ab1u, 0x4bb0u, 0x48b5u,
-    0x48b7u, 0x49b6u, 0x4ab5u, 0x4bb4u, 0x4db0u, 0x4cb3u, 0x4db2u, 0x4eb0u, 0x51a0u, 0x52a1u, 0x50a7u, 0x54a0u, 0x55a2u, 0x56a0u, 0x56a1u, 0x50a8u,
-    0x50abu, 0x52a8u, 0x53a8u, 0x50adu, 0x50aeu, 0x50afu, 0x51aeu, 0x52acu, 0x53acu, 0x54a8u, 0x54abu, 0x56a8u, 0x58a0u, 0x59a0u, 0x58a3u, 0x5ba0u,
-    0x58a6u, 0x59a6u, 0x5aa4u, 0x5aa5u, 0x5ca0u, 0x5ca2u, 0x5da2u, 0x5fa0u, 0x6186u, 0x6285u, 0x6483u, 0x6089u, 0x618cu, 0x608fu, 0x638cu, 0x6489u,
-    0x6689u, 0x6883u, 0x6885u, 0x6a84u, 0x6d82u, 0x6091u, 0x6092u, 0x6094u, 0x6097u, 0x6491u, 0x6492u, 0x6592u, 0x6691u, 0x6098u, 0x6099u, 0x609bu,
-    0x619au, 0x6298u, 0x609du, 0x609eu, 0x609fu, 0x619eu, 0x629du, 0x6498u, 0x649bu, 0x6798u, 0x6990u, 0x6892u, 0x6b90u, 0x6897u, 0x6c91u, 0x6c92u,
-    0x6c93u, 0x6e91u, 0x7085u, 0x7186u, 0x7284u, 0x7089u, 0x708au, 0x7289u, 0x708cu, 0x708fu, 0x728cu, 0x738cu, 0x748au, 0x748bu, 0x7689u, 0x7982u,
-    0x7886u, 0x7a84u, 0x7b84u, 0x7d82u, 0x8000u, 0x8100u, 0x8200u, 0x8300u, 0x8400u, 0x8500u, 0x8600u, 0x8700u, 0x800bu, 0x800cu, 0x800du, 0x800eu,
-    0x810eu, 0x820du, 0x840bu, 0x8800u, 0x8900u, 0x8a00u, 0x8b00u, 0x8807u, 0x8c00u, 0x8d00u, 0x8e00u, 0x8f00u, 0x8013u, 0x8015u, 0x8016u, 0x8116u,
-    0x8215u, 0x8413u, 0x8019u, 0x801au, 0x8219u, 0x801cu, 0x811cu, 0x801fu, 0x811eu, 0x821cu, 0x821du, 0x841au, 0x851au, 0x8619u, 0x8813u, 0x8a11u,
-    0x8816u, 0x8916u, 0x8a15u, 0x8c13u, 0x9000u, 0x9100u, 0x9200u, 0x9300u, 0x9007u, 0x9400u, 0x9500u, 0x9600u, 0x9700u, 0x900du, 0x900eu, 0x920du,
-    0x940bu, 0x9800u, 0x9900u, 0x9a00u, 0x9b00u, 0x9807u, 0x9c00u, 0x9d00u, 0x9e00u, 0x9f00u, 0x8026u, 0x8225u, 0x8029u, 0x802au, 0x802du, 0x802fu,
-    0x832cu, 0x8429u, 0x842au, 0x8629u, 0x8826u, 0x8a25u, 0x8031u, 0x8231u, 0x8134u, 0x8037u, 0x8334u, 0x8532u, 0x8631u, 0x8038u, 0x8039u, 0x803bu,
-    0x8238u, 0x803du, 0x803eu, 0x803fu, 0x813eu, 0x823du, 0x833cu, 0x843bu, 0x853au, 0x8638u, 0x8738u, 0x8831u, 0x8832u, 0x8932u, 0x8a31u, 0x8834u,
-    0x8934u, 0x8837u, 0x8a34u, 0x8d32u, 0x9025u, 0x9126u, 0x9225u, 0x9423u, 0x9029u, 0x902au, 0x9229u, 0x9328u, 0x902cu, 0x902fu, 0x922du, 0x932cu,
-    0x9429u, 0x952au, 0x9728u, 0x9823u, 0x9825u, 0x9b24u, 0x9c22u, 0xa000u, 0xa100u, 0xa200u, 0xa300u, 0xa007u, 0xa400u, 0xa500u, 0xa600u, 0xa700u,
-    0xa009u, 0xa00bu, 0xa00du, 0xa00eu, 0xa20du, 0xa40bu, 0xa609u, 0xa800u, 0xa900u, 0xaa00u, 0xab00u, 0xa807u, 0xac00u, 0xad00u, 0xae00u, 0xaf00u,
-    0xa013u, 0xa112u, 0xa015u, 0xa016u, 0xa116u, 0xa413u, 0xa019u, 0xa01au, 0xa11au, 0xa219u, 0xa01cu, 0xa11cu, 0xa01fu, 0xa31cu, 0xa419u, 0xa41au,
-    0xa813u, 0xa916u, 0xaa15u, 0xac13u, 0xb000u, 0xb100u, 0xb200u, 0xb300u, 0xb007u, 0xb400u, 0xb500u, 0xb600u, 0xb700u, 0xb00bu, 0xb00du, 0xb00eu,
-    0xb10eu, 0xb800u, 0xb900u, 0xba00u, 0xbb00u, 0xb807u, 0xbc00u, 0xbd00u, 0xbe00u, 0xbf00u, 0x8043u, 0x8045u, 0x8146u, 0x8244u, 0x8245u, 0x8443u,
-    0x8049u, 0x814au, 0x8249u, 0x804fu, 0x824cu, 0x834cu, 0x8649u, 0x8748u, 0x8843u, 0x8845u, 0x8846u, 0x8946u, 0x8a45u, 0x8c43u, 0x8051u, 0x8052u,
-    0x8152u, 0x8251u, 0x8054u, 0x8057u, 0x8254u, 0x8354u, 0x8451u, 0x8452u, 0x8552u, 0x8651u, 0x8058u, 0x805bu, 0x805cu, 0x805du, 0x805eu, 0x805fu,
-    0x815eu, 0x825du, 0x8558u, 0x845bu, 0x8852u, 0x8952u, 0x8954u, 0x8857u, 0x8a54u, 0x8c51u, 0x8c52u, 0x8d52u, 0x8e51u, 0x9043u, 0x9045u, 0x9046u,
-    0x9245u, 0x9443u, 0x904au, 0x914au, 0x9249u, 0x904cu, 0x914cu, 0x904fu, 0x924cu, 0x954au, 0x9649u, 0x9843u, 0x9846u, 0x9946u, 0x9e41u, 0x8061u,
-    0x8062u, 0x8162u, 0x8064u, 0x8067u, 0x8264u, 0x8562u, 0x8068u, 0x8368u, 0x806du, 0x806eu, 0x806fu, 0x816eu, 0x826cu, 0x826du, 0x8468u, 0x8469u,
-    0x8568u, 0x846bu, 0x8862u, 0x8962u, 0x8964u, 0x8866u, 0x8867u, 0x8a64u, 0x8c61u, 0x8e61u, 0x8070u, 0x8073u, 0x8270u, 0x8370u, 0x8074u, 0x8075u,
-    0x8076u, 0x8077u, 0x8176u, 0x8275u, 0x8471u, 0x8473u, 0x8671u, 0x8770u, 0x8079u, 0x807au, 0x807bu, 0x817au, 0x8279u, 0x807cu, 0x807du, 0x817cu,
-    0x807eu, 0x807fu, 0x817eu, 0x827cu, 0x827du, 0x837cu, 0x8479u, 0x847au, 0x847bu, 0x857au, 0x8679u, 0x8871u, 0x8873u, 0x8a70u, 0x8875u, 0x8974u,
-    0x8876u, 0x8877u, 0x8976u, 0x8a75u, 0x8b74u, 0x8c70u, 0x8d70u, 0x8c73u, 0x8e70u, 0x8f70u, 0x9061u, 0x9062u, 0x9064u, 0x9067u, 0x9265u, 0x9460u,
-    0x9562u, 0x9661u, 0x906bu, 0x9268u, 0x9269u, 0x906du, 0x916cu, 0x906fu, 0x916eu, 0x926du, 0x946bu, 0x9668u, 0x9960u, 0x9862u, 0x9a61u, 0x9b60u,
-    0x9964u, 0x9866u, 0x9867u, 0x9c62u, 0x9d62u, 0x9e61u, 0xa043u, 0xa146u, 0xa245u, 0xa443u, 0xa049u, 0xa14au, 0xa04cu, 0xa14cu, 0xa04fu, 0xa14eu,
-    0xa34cu, 0xa44au, 0xa44bu, 0xa843u, 0xa845u, 0xa946u, 0xaa45u, 0xac43u, 0xa052u, 0xa152u, 0xa251u, 0xa054u, 0xa154u, 0xa057u, 0xa254u, 0xa354u,
-    0xa450u, 0xa451u, 0xa452u, 0xa552u, 0xa058u, 0xa158u, 0xa05bu, 0xa258u, 0xa358u, 0xa05du, 0xa05eu, 0xa05fu, 0xa15eu, 0xa25du, 0xa558u, 0xa45bu,
-    0xa55au, 0xa758u, 0xa851u, 0xa852u, 0xa854u, 0xa954u, 0xa857u, 0xab54u, 0xac51u, 0xad52u, 0xb043u, 0xb047u, 0xb443u, 0xb04au, 0xb14au, 0xb249u,
-    0xb04cu, 0xb04fu, 0xb24cu, 0xb449u, 0xb843u, 0xb845u, 0xb846u, 0xb847u, 0xb946u, 0xc000u, 0xc100u, 0xc200u, 0xc300u, 0xc007u, 0xc400u, 0xc500u,
-    0xc600u, 0xc700u, 0xc00bu, 0xc00du, 0xc00eu, 0xc10eu, 0xc20du, 0xc800u, 0xc900u, 0xca00u, 0xcb00u, 0xc807u, 0xcc00u, 0xcd00u, 0xce00u, 0xcf00u,
-    0xc013u, 0xc211u, 0xc015u, 0xc016u, 0xc116u, 0xc215u, 0xc314u, 0xc11au, 0xc219u, 0xc01du, 0xc01fu, 0xc21cu, 0xc31cu, 0xc419u, 0xc41au, 0xc813u,
-    0xc814u, 0xc914u, 0xc916u, 0xca15u, 0xd100u, 0xd200u, 0xd300u, 0xd004u, 0xd205u, 0xd500u, 0xd600u, 0xd700u, 0xd00bu, 0xd00du, 0xd10eu, 0xd20du,
-    0xd40bu, 0xd800u, 0xd900u, 0xda00u, 0xdb00u, 0xd807u, 0xdc00u, 0xdd00u, 0xde00u, 0xdf00u, 0xc225u, 0xc423u, 0xc029u, 0xc02au, 0xc02cu, 0xc02eu,
-    0xc02fu, 0xc22cu, 0xc32cu, 0xc429u, 0xc42bu, 0xc52au, 0xc628u, 0xc629u, 0xc823u, 0xc132u, 0xc231u, 0xc034u, 0xc134u, 0xc037u, 0xc234u, 0xc532u,
-    0xc631u, 0xc138u, 0xc03bu, 0xc03du, 0xc03eu, 0xc03fu, 0xc13eu, 0xc23du, 0xc43bu, 0xc738u, 0xc831u, 0xc832u, 0xc833u, 0xc932u, 0xca31u, 0xc934u,
-    0xc837u, 0xca34u, 0xd023u, 0xd025u, 0xd126u, 0xd324u, 0xd421u, 0xd423u, 0xd02au, 0xd12au, 0xd328u, 0xd12cu, 0xd02fu, 0xd12eu, 0xd22cu, 0xd428u,
-    0xd528u, 0xd922u, 0xd824u, 0xd827u, 0xd926u, 0xda25u, 0xdc21u, 0xdc22u, 0xdd22u, 0xe000u, 0xe100u, 0xe200u, 0xe300u, 0xe400u, 0xe500u, 0xe600u,
-    0xe700u, 0xe00du, 0xe00eu, 0xe10eu, 0xe20du, 0xe800u, 0xe900u, 0xea00u, 0xeb00u, 0xe807u, 0xec00u, 0xed00u, 0xee00u, 0xef00u, 0xe013u, 0xe016u,
-    0xe215u, 0xe411u, 0xe413u, 0xe019u, 0xe01cu, 0xe01fu, 0xe31cu, 0xe419u, 0xe51au, 0xe619u, 0xe814u, 0xe916u, 0xf000u, 0xf100u, 0xf200u, 0xf300u,
-    0xf400u, 0xf500u, 0xf600u, 0xf700u, 0xf00du, 0xf00eu, 0xf10eu, 0xf800u, 0xf900u, 0xfa00u, 0xfb00u, 0xf807u, 0xfc00u, 0xfd00u, 0xfe00u, 0xff00u,
-};
-
-
 struct EvonIqMvArgs {
     uint k;
     uint n;
@@ -4521,29 +4389,6 @@ inline void eviq_gu_iq1_t64_body(
 }
 
 // Direct t64 kernels (Grid: (gu_ng, n_tok, 1) x (128, 1, 1))
-kernel void kernel_evon_moe_gu_iq2_xxs_t64(
-        constant EvonMoeGateUpArgs &args [[buffer(0)]],
-        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
-        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
-        device float *moe_mid_out [[buffer(5)]],
-        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
-        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup ushort4 tg_grid_h[512];
-    threadgroup ushort4 tg_sgn_h[256];
-    threadgroup float tg_part[128];
-    eviq_init_iq2_h4_lut<256u>(EVON_IQ2XXS_GRID, tg_grid_h, tg_sgn_h, tid, tpg2.x);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint b = tg_id.y;
-    eviq_gu_iq2_xxs_t64_body(
-        args.k, args.n_ff, args.top_k, args.expert_bytes,
-        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
-        exp_ids + ulong(b) * 16ul, nullptr, false,
-        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
-        tg_grid_h, tg_sgn_h, tg_part, tg_id, n_tgs, tid, sg, n_sg, lane);
-}
-
 template <uint DTYPE, uint BLOCK_BYTES>
 kernel void kernel_evon_moe_gu_iq1_t64_t(
         constant EvonMoeGateUpArgs &args [[buffer(0)]],
@@ -4566,45 +4411,8 @@ kernel void kernel_evon_moe_gu_iq1_t64_t(
         moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
         tg_iq1, tg_part, tg_id, n_tgs, tid, sg, n_sg, lane);
 }
-template [[host_name("kernel_evon_moe_gu_iq1_s_t64")]] kernel void kernel_evon_moe_gu_iq1_t64_t<19u, 50u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_t64")]] kernel void kernel_evon_moe_gu_iq1_t64_t<29u, 56u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint, uint);
 
 // Inline-routed t64 kernels (Grid: (gu_ng, n_tok, 1) x (128, 1, 1))
-kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64(
-        constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
-        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
-        device const float *mixed_in [[buffer(3)]], device const float *router_logits [[buffer(4)]],
-        device uint *exp_ids_out [[buffer(5)]], device float *exp_w_out [[buffer(6)]],
-        device float *moe_mid_out [[buffer(7)]],
-        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
-        uint sg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
-    const uint b = tg_id.y;
-    threadgroup ushort4 tg_grid_h[512];
-    threadgroup ushort4 tg_sgn_h[256];
-    threadgroup uint tg_ids[16];
-    threadgroup float tg_w[16];
-    threadgroup float tg_part[128];
-    eviq_init_iq2_h4_lut<256u>(EVON_IQ2XXS_GRID, tg_grid_h, tg_sgn_h, tid, tpg2.x);
-    if (sg == 0u) {
-        eviq_route_top8_sg0(
-            router_logits + ulong(b) * ulong(args.n_expert),
-            args.n_expert, args.top_k, tg_ids, tg_w, lane);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tg_id.x == 0u && sg == 0u && lane < args.top_k) {
-        exp_ids_out[ulong(b) * 16ul + lane] = tg_ids[lane];
-        exp_w_out[ulong(b) * 16ul + lane] = tg_w[lane];
-    }
-    eviq_gu_iq2_xxs_t64_body(
-        args.k, args.n_ff, args.top_k, args.expert_bytes,
-        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
-        nullptr, tg_ids, true,
-        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
-        tg_grid_h, tg_sgn_h, tg_part, tg_id, n_tgs, tid, sg, n_sg, lane);
-}
-
 template <uint DTYPE, uint BLOCK_BYTES>
 kernel void kernel_evon_moe_gu_iq1_routed_t64_t(
         constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
@@ -4639,8 +4447,6 @@ kernel void kernel_evon_moe_gu_iq1_routed_t64_t(
         moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
         tg_iq1, tg_part, tg_id, n_tgs, tid, sg, n_sg, lane);
 }
-template [[host_name("kernel_evon_moe_gu_iq1_s_routed_t64")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_t<19u, 50u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_routed_t64")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_t<29u, 56u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint, uint);
 
 // 32-row/TG moe_dn (halves internal threadgroup barriers vs 16-row/TG, same 1 KiB tg_part!)
 template <uint DTYPE, uint BLOCK_BYTES, uint GRID_N>
@@ -5324,10 +5130,6 @@ kernel void kernel_evon_moe_gu_iq2_xxs_t64_algsgn_t(
         moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
         tg_grid_h, tg_part, tg_id, n_tgs, tid, sg, lane);
 }
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_h4_algsgn_r16")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_algsgn_t<16u, 2u, true>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_h4_algsgn_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_algsgn_t<32u, 2u, true>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_h4_algsgn_t256")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_algsgn_t<16u, 4u, true>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_h4_algsgn_t64")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_algsgn_t<32u, 1u, true>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
 
 template <uint ROWS_CHUNK, uint N_G64, bool USE_H4>
 kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_algsgn_t(
@@ -5362,10 +5164,6 @@ kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_algsgn_t(
         moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
         tg_grid_h, tg_part, tg_id, n_tgs, tid, sg, lane);
 }
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_h4_algsgn_r16")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_algsgn_t<16u, 2u, true>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_h4_algsgn_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_algsgn_t<32u, 2u, true>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_h4_algsgn_t256")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_algsgn_t<16u, 4u, true>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_h4_algsgn_t64")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_algsgn_t<32u, 1u, true>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
 
 template <uint DTYPE, uint BLOCK_BYTES, uint GRID_N, uint ROWS_PER_TG, bool USE_H4>
 kernel void kernel_evon_moe_dn_algsgn_t(
@@ -5438,11 +5236,7 @@ kernel void kernel_evon_moe_dn_algsgn_t(
     }
 }
 template [[host_name("kernel_evon_moe_dn_iq2_xxs_h4_algsgn_r16")]] kernel void kernel_evon_moe_dn_algsgn_t<16u, 66u, 256u, 16u, true>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_dn_iq2_xxs_h4_algsgn_r32")]] kernel void kernel_evon_moe_dn_algsgn_t<16u, 66u, 256u, 32u, true>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_dn_iq2_xxs_h4_algsgn_r64")]] kernel void kernel_evon_moe_dn_algsgn_t<16u, 66u, 256u, 64u, true>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, uint2, uint2, uint, uint2, uint, uint);
 template [[host_name("kernel_evon_moe_dn_iq2_xs_h4_algsgn_r16")]] kernel void kernel_evon_moe_dn_algsgn_t<17u, 74u, 512u, 16u, true>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_dn_iq2_xs_h4_algsgn_r32")]] kernel void kernel_evon_moe_dn_algsgn_t<17u, 74u, 512u, 32u, true>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_dn_iq2_xs_h4_algsgn_r64")]] kernel void kernel_evon_moe_dn_algsgn_t<17u, 74u, 512u, 64u, true>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, uint2, uint2, uint, uint2, uint, uint);
 
 
 // ===========================================================================
@@ -5462,7 +5256,7 @@ inline float eviq_iq1_b01_dot8_exact(float4 ye, float4 yo, ushort w) {
 
 template <uint MODE>
 inline ushort eviq_iq1_b01_load(uint idx, threadgroup const ushort *tg_b01) {
-    return (MODE == 1u) ? EVON_IQ1S_GRID_B01[idx] : tg_b01[idx];
+    return tg_b01[idx];
 }
 
 template <uint MODE>
@@ -5613,87 +5407,6 @@ inline void eviq_gu_iq1_t64_b01_body(
     }
 }
 
-template <uint DTYPE, uint BLOCK_BYTES, uint ROWS_CHUNK, uint N_G64, uint MODE>
-kernel void kernel_evon_moe_gu_iq1_t64_b01_t(
-        constant EvonMoeGateUpArgs &args [[buffer(0)]],
-        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
-        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
-        device float *moe_mid_out [[buffer(5)]],
-        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
-        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup ushort tg_b01[MODE == 1u ? 2u : 2048u];
-    threadgroup float tg_part[N_G64 * ROWS_CHUNK * 4u];
-    if (MODE != 1u) {
-        threadgroup uint *tg_u = (threadgroup uint *)tg_b01;
-        constant uint *src_u = (constant uint *)EVON_IQ1S_GRID_B01;
-        for (uint i = tid; i < 1024u; i += tpg2.x) tg_u[i] = src_u[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const uint b = tg_id.y;
-    eviq_gu_iq1_t64_b01_body<DTYPE, BLOCK_BYTES, ROWS_CHUNK, N_G64, MODE>(
-        args.k, args.n_ff, args.top_k, args.expert_bytes,
-        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
-        exp_ids + ulong(b) * 16ul, nullptr, false,
-        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
-        tg_b01, tg_part, tg_id, n_tgs, tid, sg, lane);
-}
-
-template <uint DTYPE, uint BLOCK_BYTES, uint ROWS_CHUNK, uint N_G64, uint MODE>
-kernel void kernel_evon_moe_gu_iq1_routed_t64_b01_t(
-        constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
-        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
-        device const float *mixed_in [[buffer(3)]], device const float *router_logits [[buffer(4)]],
-        device uint *exp_ids_out [[buffer(5)]], device float *exp_w_out [[buffer(6)]],
-        device float *moe_mid_out [[buffer(7)]],
-        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
-        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint b = tg_id.y;
-    threadgroup uint tg_ids[16];
-    threadgroup float tg_w[16];
-    threadgroup ushort tg_b01[MODE == 1u ? 2u : 2048u];
-    threadgroup float tg_part[N_G64 * ROWS_CHUNK * 4u];
-    if (sg == 0u) {
-        eviq_route_top8_sg0(
-            router_logits + ulong(b) * ulong(args.n_expert),
-            args.n_expert, args.top_k, tg_ids, tg_w, lane);
-    }
-    if (MODE != 1u) {
-        threadgroup uint *tg_u = (threadgroup uint *)tg_b01;
-        constant uint *src_u = (constant uint *)EVON_IQ1S_GRID_B01;
-        for (uint i = tid; i < 1024u; i += tpg2.x) tg_u[i] = src_u[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tg_id.x == 0u && sg == 0u && lane < args.top_k) {
-        exp_ids_out[ulong(b) * 16ul + lane] = tg_ids[lane];
-        exp_w_out[ulong(b) * 16ul + lane] = tg_w[lane];
-    }
-    eviq_gu_iq1_t64_b01_body<DTYPE, BLOCK_BYTES, ROWS_CHUNK, N_G64, MODE>(
-        args.k, args.n_ff, args.top_k, args.expert_bytes,
-        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
-        nullptr, tg_ids, true,
-        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
-        tg_b01, tg_part, tg_id, n_tgs, tid, sg, lane);
-}
-
-template [[host_name("kernel_evon_moe_gu_iq1_s_tg_b01_exact_r16")]] kernel void kernel_evon_moe_gu_iq1_t64_b01_t<19u, 50u, 16u, 2u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_routed_tg_b01_exact_r16")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_b01_t<19u, 50u, 16u, 2u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_tg_b01_exact_r32")]] kernel void kernel_evon_moe_gu_iq1_t64_b01_t<19u, 50u, 32u, 2u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_routed_tg_b01_exact_r32")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_b01_t<19u, 50u, 32u, 2u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_tg_b01_exact_t256")]] kernel void kernel_evon_moe_gu_iq1_t64_b01_t<19u, 50u, 16u, 4u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_routed_tg_b01_exact_t256")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_b01_t<19u, 50u, 16u, 4u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_tg_b01_exact_t64")]] kernel void kernel_evon_moe_gu_iq1_t64_b01_t<19u, 50u, 32u, 1u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_routed_tg_b01_exact_t64")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_b01_t<19u, 50u, 32u, 1u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_tg_b01_exact_r16")]] kernel void kernel_evon_moe_gu_iq1_t64_b01_t<29u, 56u, 16u, 2u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_routed_tg_b01_exact_r16")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_b01_t<29u, 56u, 16u, 2u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_tg_b01_exact_r32")]] kernel void kernel_evon_moe_gu_iq1_t64_b01_t<29u, 56u, 32u, 2u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_routed_tg_b01_exact_r32")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_b01_t<29u, 56u, 32u, 2u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_tg_b01_exact_t256")]] kernel void kernel_evon_moe_gu_iq1_t64_b01_t<29u, 56u, 16u, 4u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_routed_tg_b01_exact_t256")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_b01_t<29u, 56u, 16u, 4u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_tg_b01_exact_t64")]] kernel void kernel_evon_moe_gu_iq1_t64_b01_t<29u, 56u, 32u, 1u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_routed_tg_b01_exact_t64")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_b01_t<29u, 56u, 32u, 1u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-
 // ===========================================================================
 // Stage 2C-5B: Exact 2-bank half4 P81 LUT (0.000e0 bit-exact, zero ALU decode)
 // ===========================================================================
@@ -5779,89 +5492,6 @@ constant ushort4 EVON_IQ1_P81_H[81] = {
     ushort4(0x0000u, 0x4000u, 0x4000u, 0x4000u),
     ushort4(0x3c00u, 0x4000u, 0x4000u, 0x4000u),
     ushort4(0x4000u, 0x4000u, 0x4000u, 0x4000u),
-};
-constant ushort4 EVON_IQ2_P81_H[81] = {
-    ushort4(0x4800u, 0x4800u, 0x4800u, 0x4800u),
-    ushort4(0x4e40u, 0x4800u, 0x4800u, 0x4800u),
-    ushort4(0x5160u, 0x4800u, 0x4800u, 0x4800u),
-    ushort4(0x4800u, 0x4e40u, 0x4800u, 0x4800u),
-    ushort4(0x4e40u, 0x4e40u, 0x4800u, 0x4800u),
-    ushort4(0x5160u, 0x4e40u, 0x4800u, 0x4800u),
-    ushort4(0x4800u, 0x5160u, 0x4800u, 0x4800u),
-    ushort4(0x4e40u, 0x5160u, 0x4800u, 0x4800u),
-    ushort4(0x5160u, 0x5160u, 0x4800u, 0x4800u),
-    ushort4(0x4800u, 0x4800u, 0x4e40u, 0x4800u),
-    ushort4(0x4e40u, 0x4800u, 0x4e40u, 0x4800u),
-    ushort4(0x5160u, 0x4800u, 0x4e40u, 0x4800u),
-    ushort4(0x4800u, 0x4e40u, 0x4e40u, 0x4800u),
-    ushort4(0x4e40u, 0x4e40u, 0x4e40u, 0x4800u),
-    ushort4(0x5160u, 0x4e40u, 0x4e40u, 0x4800u),
-    ushort4(0x4800u, 0x5160u, 0x4e40u, 0x4800u),
-    ushort4(0x4e40u, 0x5160u, 0x4e40u, 0x4800u),
-    ushort4(0x5160u, 0x5160u, 0x4e40u, 0x4800u),
-    ushort4(0x4800u, 0x4800u, 0x5160u, 0x4800u),
-    ushort4(0x4e40u, 0x4800u, 0x5160u, 0x4800u),
-    ushort4(0x5160u, 0x4800u, 0x5160u, 0x4800u),
-    ushort4(0x4800u, 0x4e40u, 0x5160u, 0x4800u),
-    ushort4(0x4e40u, 0x4e40u, 0x5160u, 0x4800u),
-    ushort4(0x5160u, 0x4e40u, 0x5160u, 0x4800u),
-    ushort4(0x4800u, 0x5160u, 0x5160u, 0x4800u),
-    ushort4(0x4e40u, 0x5160u, 0x5160u, 0x4800u),
-    ushort4(0x5160u, 0x5160u, 0x5160u, 0x4800u),
-    ushort4(0x4800u, 0x4800u, 0x4800u, 0x4e40u),
-    ushort4(0x4e40u, 0x4800u, 0x4800u, 0x4e40u),
-    ushort4(0x5160u, 0x4800u, 0x4800u, 0x4e40u),
-    ushort4(0x4800u, 0x4e40u, 0x4800u, 0x4e40u),
-    ushort4(0x4e40u, 0x4e40u, 0x4800u, 0x4e40u),
-    ushort4(0x5160u, 0x4e40u, 0x4800u, 0x4e40u),
-    ushort4(0x4800u, 0x5160u, 0x4800u, 0x4e40u),
-    ushort4(0x4e40u, 0x5160u, 0x4800u, 0x4e40u),
-    ushort4(0x5160u, 0x5160u, 0x4800u, 0x4e40u),
-    ushort4(0x4800u, 0x4800u, 0x4e40u, 0x4e40u),
-    ushort4(0x4e40u, 0x4800u, 0x4e40u, 0x4e40u),
-    ushort4(0x5160u, 0x4800u, 0x4e40u, 0x4e40u),
-    ushort4(0x4800u, 0x4e40u, 0x4e40u, 0x4e40u),
-    ushort4(0x4e40u, 0x4e40u, 0x4e40u, 0x4e40u),
-    ushort4(0x5160u, 0x4e40u, 0x4e40u, 0x4e40u),
-    ushort4(0x4800u, 0x5160u, 0x4e40u, 0x4e40u),
-    ushort4(0x4e40u, 0x5160u, 0x4e40u, 0x4e40u),
-    ushort4(0x5160u, 0x5160u, 0x4e40u, 0x4e40u),
-    ushort4(0x4800u, 0x4800u, 0x5160u, 0x4e40u),
-    ushort4(0x4e40u, 0x4800u, 0x5160u, 0x4e40u),
-    ushort4(0x5160u, 0x4800u, 0x5160u, 0x4e40u),
-    ushort4(0x4800u, 0x4e40u, 0x5160u, 0x4e40u),
-    ushort4(0x4e40u, 0x4e40u, 0x5160u, 0x4e40u),
-    ushort4(0x5160u, 0x4e40u, 0x5160u, 0x4e40u),
-    ushort4(0x4800u, 0x5160u, 0x5160u, 0x4e40u),
-    ushort4(0x4e40u, 0x5160u, 0x5160u, 0x4e40u),
-    ushort4(0x5160u, 0x5160u, 0x5160u, 0x4e40u),
-    ushort4(0x4800u, 0x4800u, 0x4800u, 0x5160u),
-    ushort4(0x4e40u, 0x4800u, 0x4800u, 0x5160u),
-    ushort4(0x5160u, 0x4800u, 0x4800u, 0x5160u),
-    ushort4(0x4800u, 0x4e40u, 0x4800u, 0x5160u),
-    ushort4(0x4e40u, 0x4e40u, 0x4800u, 0x5160u),
-    ushort4(0x5160u, 0x4e40u, 0x4800u, 0x5160u),
-    ushort4(0x4800u, 0x5160u, 0x4800u, 0x5160u),
-    ushort4(0x4e40u, 0x5160u, 0x4800u, 0x5160u),
-    ushort4(0x5160u, 0x5160u, 0x4800u, 0x5160u),
-    ushort4(0x4800u, 0x4800u, 0x4e40u, 0x5160u),
-    ushort4(0x4e40u, 0x4800u, 0x4e40u, 0x5160u),
-    ushort4(0x5160u, 0x4800u, 0x4e40u, 0x5160u),
-    ushort4(0x4800u, 0x4e40u, 0x4e40u, 0x5160u),
-    ushort4(0x4e40u, 0x4e40u, 0x4e40u, 0x5160u),
-    ushort4(0x5160u, 0x4e40u, 0x4e40u, 0x5160u),
-    ushort4(0x4800u, 0x5160u, 0x4e40u, 0x5160u),
-    ushort4(0x4e40u, 0x5160u, 0x4e40u, 0x5160u),
-    ushort4(0x5160u, 0x5160u, 0x4e40u, 0x5160u),
-    ushort4(0x4800u, 0x4800u, 0x5160u, 0x5160u),
-    ushort4(0x4e40u, 0x4800u, 0x5160u, 0x5160u),
-    ushort4(0x5160u, 0x4800u, 0x5160u, 0x5160u),
-    ushort4(0x4800u, 0x4e40u, 0x5160u, 0x5160u),
-    ushort4(0x4e40u, 0x4e40u, 0x5160u, 0x5160u),
-    ushort4(0x5160u, 0x4e40u, 0x5160u, 0x5160u),
-    ushort4(0x4800u, 0x5160u, 0x5160u, 0x5160u),
-    ushort4(0x4e40u, 0x5160u, 0x5160u, 0x5160u),
-    ushort4(0x5160u, 0x5160u, 0x5160u, 0x5160u),
 };
 constant ushort EVON_IQ1_P81_IDX[2048] = {
     0x0000u, 0x0002u, 0x0004u, 0x0006u, 0x0008u, 0x000au, 0x000du, 0x0012u, 0x0014u, 0x0018u, 0x001au, 0x001fu, 0x0025u, 0x0027u, 0x0029u, 0x0031u,
@@ -5993,25 +5623,6 @@ constant ushort EVON_IQ1_P81_IDX[2048] = {
     0x4f10u, 0x4f13u, 0x4f16u, 0x4f1cu, 0x4f24u, 0x4f28u, 0x4f2cu, 0x4f2eu, 0x4f32u, 0x4f34u, 0x4f3fu, 0x4f44u, 0x5000u, 0x5002u, 0x5006u, 0x5008u,
     0x5012u, 0x5014u, 0x5018u, 0x501au, 0x5025u, 0x5027u, 0x5029u, 0x5036u, 0x5038u, 0x503cu, 0x503eu, 0x5043u, 0x5048u, 0x504au, 0x504eu, 0x5050u,
 };
-constant ushort EVON_IQ2_P81_IDX[256] = {
-    0x0000u, 0x0002u, 0x0004u, 0x0006u, 0x0008u, 0x000au, 0x000cu, 0x0012u, 0x0014u, 0x0018u, 0x001au, 0x001cu, 0x001eu, 0x0024u, 0x002au, 0x002eu,
-    0x0030u, 0x0036u, 0x0038u, 0x003eu, 0x004au, 0x0101u, 0x0103u, 0x0109u, 0x010du, 0x011bu, 0x0139u, 0x0145u, 0x0200u, 0x0202u, 0x0214u, 0x0238u,
-    0x0301u, 0x0303u, 0x0309u, 0x0313u, 0x0315u, 0x031bu, 0x031du, 0x0321u, 0x032du, 0x0337u, 0x0339u, 0x033fu, 0x034bu, 0x0400u, 0x0402u, 0x0406u,
-    0x0412u, 0x0420u, 0x0434u, 0x0436u, 0x0440u, 0x0507u, 0x0509u, 0x051bu, 0x0539u, 0x054bu, 0x0600u, 0x0604u, 0x0606u, 0x060cu, 0x0618u, 0x061cu,
-    0x061eu, 0x0624u, 0x0626u, 0x063cu, 0x0703u, 0x071bu, 0x0802u, 0x080cu, 0x0901u, 0x0903u, 0x0909u, 0x0913u, 0x091bu, 0x092du, 0x0939u, 0x093fu,
-    0x0943u, 0x0a00u, 0x0a06u, 0x0a12u, 0x0a24u, 0x0a2cu, 0x0a36u, 0x0b15u, 0x0b1fu, 0x0c00u, 0x0c06u, 0x0c12u, 0x0c16u, 0x0c22u, 0x0c36u, 0x0d0fu,
-    0x0d2fu, 0x0e00u, 0x0e0eu, 0x0f01u, 0x0f03u, 0x0f09u, 0x0f1bu, 0x0f37u, 0x1000u, 0x1004u, 0x1048u, 0x1125u, 0x1200u, 0x1202u, 0x1208u, 0x121eu,
-    0x122eu, 0x1236u, 0x1238u, 0x1319u, 0x1321u, 0x1400u, 0x1402u, 0x1501u, 0x1503u, 0x1509u, 0x151bu, 0x1529u, 0x1600u, 0x161cu, 0x1630u, 0x173fu,
-    0x1806u, 0x1812u, 0x1842u, 0x1a1eu, 0x1b01u, 0x1b03u, 0x1b09u, 0x1b0fu, 0x1b13u, 0x1b15u, 0x1b1bu, 0x1b21u, 0x1b29u, 0x1b2du, 0x1b37u, 0x1b39u,
-    0x1b3fu, 0x1c00u, 0x1c12u, 0x1c2eu, 0x1c36u, 0x1c3au, 0x1d01u, 0x1d09u, 0x1d21u, 0x1d29u, 0x1d33u, 0x1e00u, 0x1e06u, 0x1e12u, 0x1e36u, 0x1e46u,
-    0x1f0bu, 0x1f15u, 0x2000u, 0x2101u, 0x2103u, 0x2109u, 0x211bu, 0x211fu, 0x2200u, 0x222au, 0x222eu, 0x2238u, 0x231fu, 0x233fu, 0x2400u, 0x2406u,
-    0x240au, 0x2410u, 0x2412u, 0x2436u, 0x243cu, 0x2503u, 0x251du, 0x254bu, 0x2640u, 0x273fu, 0x2741u, 0x2808u, 0x2901u, 0x2927u, 0x2a00u, 0x2a0au,
-    0x2a10u, 0x2a30u, 0x2b1bu, 0x2c06u, 0x2d03u, 0x2d09u, 0x2d1bu, 0x2d33u, 0x2e00u, 0x2e28u, 0x2f0fu, 0x2f2du, 0x3000u, 0x3004u, 0x3109u, 0x310bu,
-    0x3139u, 0x331du, 0x3600u, 0x3602u, 0x3608u, 0x361cu, 0x3638u, 0x3703u, 0x370fu, 0x371bu, 0x380au, 0x3901u, 0x3903u, 0x3909u, 0x390du, 0x391bu,
-    0x392du, 0x3a00u, 0x3a20u, 0x3a42u, 0x3b07u, 0x3b1bu, 0x3b2du, 0x3c02u, 0x3d03u, 0x3e0au, 0x3f03u, 0x3f09u, 0x3f15u, 0x3f1bu, 0x3f49u, 0x400eu,
-    0x4036u, 0x411fu, 0x4200u, 0x4214u, 0x421eu, 0x4325u, 0x4537u, 0x4612u, 0x4802u, 0x4824u, 0x483au, 0x4907u, 0x4a00u, 0x4b0fu, 0x4e24u, 0x4f03u,
-};
-
 inline float eviq_iq1_s_sub32_p81h(
         device const uchar *blk, uint ib32, thread const float4 *y4, float sumy,
         threadgroup const ushort *tg_idx, threadgroup const ushort4 *tg_ph) {
@@ -6322,91 +5933,6 @@ inline void eviq_gu_iq2_xxs_t64_p81h_body(
         }
     }
 }
-
-template <uint ROWS_CHUNK, uint N_G64>
-kernel void kernel_evon_moe_gu_iq2_xxs_t64_p81h_t(
-        constant EvonMoeGateUpArgs &args [[buffer(0)]],
-        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
-        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
-        device float *moe_mid_out [[buffer(5)]],
-        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
-        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup ushort tg_idx[256];
-    threadgroup ushort4 tg_ph[81];
-    threadgroup float tg_part[N_G64 * ROWS_CHUNK * 4u];
-    threadgroup uint *tg_u = (threadgroup uint *)tg_idx;
-    constant uint *src_u = (constant uint *)EVON_IQ2_P81_IDX;
-    for (uint i = tid; i < 128u; i += tpg2.x) tg_u[i] = src_u[i];
-    for (uint i = tid; i < 81u; i += tpg2.x) tg_ph[i] = EVON_IQ2_P81_H[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint b = tg_id.y;
-    eviq_gu_iq2_xxs_t64_p81h_body<ROWS_CHUNK, N_G64>(
-        args.k, args.n_ff, args.top_k, args.expert_bytes,
-        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
-        exp_ids + ulong(b) * 16ul, nullptr, false,
-        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
-        tg_idx, tg_ph, tg_part, tg_id, n_tgs, tid, sg, lane);
-}
-
-template <uint ROWS_CHUNK, uint N_G64>
-kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_p81h_t(
-        constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
-        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
-        device const float *mixed_in [[buffer(3)]], device const float *router_logits [[buffer(4)]],
-        device uint *exp_ids_out [[buffer(5)]], device float *exp_w_out [[buffer(6)]],
-        device float *moe_mid_out [[buffer(7)]],
-        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
-        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint b = tg_id.y;
-    threadgroup uint tg_ids[16];
-    threadgroup float tg_w[16];
-    threadgroup ushort tg_idx[256];
-    threadgroup ushort4 tg_ph[81];
-    threadgroup float tg_part[N_G64 * ROWS_CHUNK * 4u];
-    if (sg == 0u) {
-        eviq_route_top8_sg0(
-            router_logits + ulong(b) * ulong(args.n_expert),
-            args.n_expert, args.top_k, tg_ids, tg_w, lane);
-    }
-    threadgroup uint *tg_u = (threadgroup uint *)tg_idx;
-    constant uint *src_u = (constant uint *)EVON_IQ2_P81_IDX;
-    for (uint i = tid; i < 128u; i += tpg2.x) tg_u[i] = src_u[i];
-    for (uint i = tid; i < 81u; i += tpg2.x) tg_ph[i] = EVON_IQ2_P81_H[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tg_id.x == 0u && sg == 0u && lane < args.top_k) {
-        exp_ids_out[ulong(b) * 16ul + lane] = tg_ids[lane];
-        exp_w_out[ulong(b) * 16ul + lane] = tg_w[lane];
-    }
-    eviq_gu_iq2_xxs_t64_p81h_body<ROWS_CHUNK, N_G64>(
-        args.k, args.n_ff, args.top_k, args.expert_bytes,
-        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
-        nullptr, tg_ids, true,
-        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
-        tg_idx, tg_ph, tg_part, tg_id, n_tgs, tid, sg, lane);
-}
-
-template [[host_name("kernel_evon_moe_gu_iq1_s_p81h_r16")]] kernel void kernel_evon_moe_gu_iq1_t64_p81h_t<19u, 50u, 16u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_routed_p81h_r16")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_p81h_t<19u, 50u, 16u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_p81h_r32")]] kernel void kernel_evon_moe_gu_iq1_t64_p81h_t<19u, 50u, 32u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_routed_p81h_r32")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_p81h_t<19u, 50u, 32u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_p81h_t256")]] kernel void kernel_evon_moe_gu_iq1_t64_p81h_t<19u, 50u, 16u, 4u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_s_routed_p81h_t256")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_p81h_t<19u, 50u, 16u, 4u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-
-template [[host_name("kernel_evon_moe_gu_iq1_m_p81h_r16")]] kernel void kernel_evon_moe_gu_iq1_t64_p81h_t<29u, 56u, 16u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_routed_p81h_r16")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_p81h_t<29u, 56u, 16u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_p81h_r32")]] kernel void kernel_evon_moe_gu_iq1_t64_p81h_t<29u, 56u, 32u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_routed_p81h_r32")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_p81h_t<29u, 56u, 32u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_p81h_t256")]] kernel void kernel_evon_moe_gu_iq1_t64_p81h_t<29u, 56u, 16u, 4u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq1_m_routed_p81h_t256")]] kernel void kernel_evon_moe_gu_iq1_routed_t64_p81h_t<29u, 56u, 16u, 4u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_p81h_r16")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_p81h_t<16u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_p81h_r16")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_p81h_t<16u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_p81h_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_p81h_t<32u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_p81h_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_p81h_t<32u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_t64_p81h_t256")]] kernel void kernel_evon_moe_gu_iq2_xxs_t64_p81h_t<16u, 4u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_t64_p81h_t256")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_t64_p81h_t<16u, 4u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
 
 // ===========================================================================
 // Stage 2C-5E: Exact-FP32 (0.000e0) 64-row/TG IQ2_XXS MoE DN.
@@ -6741,65 +6267,6 @@ inline void eviq_gu_iq2_spipe_5k_body(
     }
 }
 
-template <uint ROWS_CHUNK, uint N_G64>
-kernel void kernel_evon_moe_gu_iq2_xxs_spipe_5k_t(
-        constant EvonMoeGateUpArgs &args [[buffer(0)]],
-        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
-        device const float *mixed_in [[buffer(3)]], device const uint *exp_ids [[buffer(4)]],
-        device float *moe_mid_out [[buffer(5)]],
-        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
-        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup ushort tg_idx[256]; threadgroup ushort4 tg_ph[81]; threadgroup ushort4 tg_sgn_h[256];
-    threadgroup float tg_part[N_G64 * ROWS_CHUNK * 4u];
-    threadgroup uint *tg_u = (threadgroup uint *)tg_idx; constant uint *src_u = (constant uint *)EVON_IQ2_P81_IDX;
-    for (uint i = tid; i < 128u; i += tpg2.x) tg_u[i] = src_u[i];
-    for (uint i = tid; i < 81u; i += tpg2.x) tg_ph[i] = EVON_IQ2_P81_H[i];
-    for (uint si = tid; si < 128u; si += tpg2.x) { ushort4 sm0, sm1; eviq_iq2_algsgn_masks(si, sm0, sm1); tg_sgn_h[si * 2u] = sm0; tg_sgn_h[si * 2u + 1u] = sm1; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint b = tg_id.y;
-    eviq_gu_iq2_spipe_5k_body<ROWS_CHUNK, N_G64>(
-        args.k, args.n_ff, args.top_k, args.expert_bytes,
-        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
-        exp_ids + ulong(b) * 16ul, nullptr, false,
-        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
-        tg_idx, tg_ph, tg_sgn_h, tg_part, tg_id, n_tgs, tid, sg, lane);
-}
-
-template <uint ROWS_CHUNK, uint N_G64>
-kernel void kernel_evon_moe_gu_iq2_xxs_routed_spipe_5k_t(
-        constant EvonMoeGateUpRoutedArgs &args [[buffer(0)]],
-        device const uchar *w_gate [[buffer(1)]], device const uchar *w_up [[buffer(2)]],
-        device const float *mixed_in [[buffer(3)]], device const float *router_logits [[buffer(4)]],
-        device uint *exp_ids_out [[buffer(5)]], device float *exp_w_out [[buffer(6)]],
-        device float *moe_mid_out [[buffer(7)]],
-        uint2 tg_id [[threadgroup_position_in_grid]], uint2 n_tgs [[threadgroups_per_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint2 tpg2 [[threads_per_threadgroup]],
-        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint b = tg_id.y;
-    threadgroup uint tg_ids[16]; threadgroup float tg_w[16];
-    threadgroup ushort tg_idx[256]; threadgroup ushort4 tg_ph[81]; threadgroup ushort4 tg_sgn_h[256];
-    threadgroup float tg_part[N_G64 * ROWS_CHUNK * 4u];
-    if (sg == 0u) {
-        eviq_route_top8_sg0(router_logits + ulong(b) * ulong(args.n_expert), args.n_expert, args.top_k, tg_ids, tg_w, lane);
-    }
-    threadgroup uint *tg_u = (threadgroup uint *)tg_idx; constant uint *src_u = (constant uint *)EVON_IQ2_P81_IDX;
-    for (uint i = tid; i < 128u; i += tpg2.x) tg_u[i] = src_u[i];
-    for (uint i = tid; i < 81u; i += tpg2.x) tg_ph[i] = EVON_IQ2_P81_H[i];
-    for (uint si = tid; si < 128u; si += tpg2.x) { ushort4 sm0, sm1; eviq_iq2_algsgn_masks(si, sm0, sm1); tg_sgn_h[si * 2u] = sm0; tg_sgn_h[si * 2u + 1u] = sm1; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tg_id.x == 0u && sg == 0u && lane < args.top_k) {
-        exp_ids_out[ulong(b) * 16ul + lane] = tg_ids[lane];
-        exp_w_out[ulong(b) * 16ul + lane] = tg_w[lane];
-    }
-    eviq_gu_iq2_spipe_5k_body<ROWS_CHUNK, N_G64>(
-        args.k, args.n_ff, args.top_k, args.expert_bytes,
-        w_gate, w_up, mixed_in + ulong(b) * ulong(args.k),
-        nullptr, tg_ids, true,
-        moe_mid_out + ulong(b) * ulong(args.top_k * args.n_ff),
-        tg_idx, tg_ph, tg_sgn_h, tg_part, tg_id, n_tgs, tid, sg, lane);
-}
-
 inline float eviq_iq2_xs_dn_pk_5k(
         device const uchar *blk, uint ib32, thread const float4 *y4,
         threadgroup const ushort4 *tg_grid_h, threadgroup const ushort4 *tg_sgn_h) {
@@ -6832,10 +6299,6 @@ template [[host_name("kernel_evon_moe_gu_iq1_m_p81h_i2_t256")]] kernel void kern
 template [[host_name("kernel_evon_moe_gu_iq1_m_routed_p81h_i2_t256")]] kernel void kernel_evon_moe_gu_iq1_routed_5k_t<29u, 56u, 16u, 4u, false>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
 template [[host_name("kernel_evon_moe_gu_iq1_m_p81h_i2_r32")]] kernel void kernel_evon_moe_gu_iq1_5k_t<29u, 56u, 32u, 2u, false>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
 template [[host_name("kernel_evon_moe_gu_iq1_m_routed_p81h_i2_r32")]] kernel void kernel_evon_moe_gu_iq1_routed_5k_t<29u, 56u, 32u, 2u, false>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_p81h_spipe_r16")]] kernel void kernel_evon_moe_gu_iq2_xxs_spipe_5k_t<16u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_p81h_spipe_r16")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_spipe_5k_t<16u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_p81h_spipe_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_spipe_5k_t<32u, 2u>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_p81h_spipe_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_spipe_5k_t<32u, 2u>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, uint2, uint2, uint, uint2, uint, uint);
 
 // ===========================================================================
 // Stage 2C-5L: Strictly 0.000e0 bit-exact IQ1_M qpipe (prefetch q0123+qh01,
@@ -7283,8 +6746,6 @@ template [[host_name("kernel_evon_moe_gu_iq2_xxs_pre_i2_r16")]] kernel void kern
 template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_pre_i2_r16")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_pre_5l_t<16u, 2u, true>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const uint4*, uint2, uint2, uint, uint2, uint, uint);
 template [[host_name("kernel_evon_moe_gu_iq2_xxs_pre_sp_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_pre_5l_t<32u, 2u, false>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const uint4*, uint2, uint2, uint, uint2, uint, uint);
 template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_pre_sp_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_pre_5l_t<32u, 2u, false>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const uint4*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_pre_i2_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_pre_5l_t<32u, 2u, true>(constant EvonMoeGateUpArgs&, device const uchar*, device const uchar*, device const float*, device const uint*, device float*, device const uint4*, uint2, uint2, uint, uint2, uint, uint);
-template [[host_name("kernel_evon_moe_gu_iq2_xxs_routed_pre_i2_r32")]] kernel void kernel_evon_moe_gu_iq2_xxs_routed_pre_5l_t<32u, 2u, true>(constant EvonMoeGateUpRoutedArgs&, device const uchar*, device const uchar*, device const float*, device const float*, device uint*, device float*, device float*, device const uint4*, uint2, uint2, uint, uint2, uint, uint);
 template [[host_name("kernel_evon_moe_dn_iq2_xxs_pre_r64")]] kernel void kernel_evon_moe_dn_pre_5l_t<256u, false, 64u>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, device const uint4*, uint2, uint2, uint, uint2, uint, uint);
 template [[host_name("kernel_evon_moe_dn_iq2_xxs_pre_r32")]] kernel void kernel_evon_moe_dn_pre_5l_t<256u, false, 32u>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, device const uint4*, uint2, uint2, uint, uint2, uint, uint);
 template [[host_name("kernel_evon_moe_dn_iq2_xs_pre_r32_ilp2")]] kernel void kernel_evon_moe_dn_pre_5l_t<512u, true, 32u>(constant EvonMoeDownMergeArgs&, device const uchar*, device const float*, device const uint*, device const float*, device const float*, device float*, device const uint4*, uint2, uint2, uint, uint2, uint, uint);
