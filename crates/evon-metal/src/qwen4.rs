@@ -5425,7 +5425,7 @@ mod tests {
     }
 
     #[test]
-    fn stage2c4w_qsa_idx_score_mma_matches_batch() {
+    fn stage2c4w_qsa_idx_score_5r_matches_batch() {
         let ctx = EvonMetalContext::new().expect("metal ctx");
         let dev = ctx.device();
         let qp = ctx.qsa_ple();

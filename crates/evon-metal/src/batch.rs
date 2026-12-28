@@ -3886,6 +3886,13 @@ mod macos {
                 }
             }
 
+            // KV-sync-only prefill/flush path: blk.40 is a single layer whose only cross-token
+            // state (kv_k, kv_v, idx_k_pooled, idx_k_ring) is now committed. Skipping Steps 3-6
+            // eliminates dead Q4_K MoE + QSA work (453 MB/chunk) with strict diff_bits == 0.
+            if !compute_last_logits {
+                return;
+            }
+
             let n_top_pool = top_k_budget / kpool;
             let max_n_pool_idx = (mtp_pos + nt) / kpool;
             if max_n_pool_idx > n_top_pool {
@@ -4145,7 +4152,8 @@ mod macos {
             );
             bm(enc, &[&mb.exp_ids, &mb.exp_w, &mb.blk_out]);
 
-            for b in 0..n_tok {
+            // Only the final token b = n_tok - 1 feeds Step 6 last_xn / h_out_batch[n_tok - 1] / lm_head.
+            for b in (n_tok - 1)..n_tok {
                 moe.encode_gate_up_silu(
                     enc,
                     &MoeGateUpArgs {
@@ -4165,7 +4173,7 @@ mod macos {
                 );
             }
             b1(enc, &mb.moe_mid);
-            for b in 0..n_tok {
+            for b in (n_tok - 1)..n_tok {
                 let bo_off = (b * 2048 * 4) as u64;
                 moe.encode_down_merge(
                     enc,

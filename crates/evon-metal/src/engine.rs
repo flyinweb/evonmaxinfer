@@ -1206,7 +1206,7 @@ mod macos {
             self.prefill_tokens_ex(tokens, true)
         }
 
-        /// Batched `prefill_tokens_ex` (`BATCH_MAX = 8`) with optional `blk.40` MTP KV sync.
+        /// Batched `prefill_tokens_ex` (`BATCH_MAX = 32`) with optional `blk.40` MTP KV sync.
         pub fn prefill_tokens_ex(
             &mut self,
             tokens: &[u32],
