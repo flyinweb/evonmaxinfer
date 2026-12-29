@@ -1511,10 +1511,16 @@ mod macos {
         /// Reads saved `h_out` (`8192` floats) for batch slot `slot` (`0..=BATCH_MAX`).
         #[must_use]
         pub fn read_h_out_slot(&self, slot: usize) -> Vec<f32> {
+            self.h_out_slot_slice(slot).to_vec()
+        }
+
+        /// Zero-copy slice view of saved `h_out` (`8192` floats) for batch slot `slot` (`0..=BATCH_MAX`).
+        #[must_use]
+        pub fn h_out_slot_slice(&self, slot: usize) -> &[f32] {
             assert!(slot <= BATCH_MAX);
             unsafe {
                 let ptr = self.h_out_ring.contents().cast::<f32>().add(slot * 8192);
-                std::slice::from_raw_parts(ptr, 8192).to_vec()
+                std::slice::from_raw_parts(ptr, 8192)
             }
         }
     }

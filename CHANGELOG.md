@@ -8,6 +8,19 @@ All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepacha
 - Bounded concurrency control and 2:1 tool-followup priority queue (`evon-server::queue`) with fast-fail HTTP `429 queue_full` + `Retry-After`, configurable `--queue-timeout-ms` (`503 queue_timeout`), zero-leak RAII SSE stream permit guards, and graceful `Ctrl-C`/`SIGTERM` shutdown.
 - Multi-user and multi-key API authentication (`evon-server::auth`) with `evk_` 256-bit CSPRNG keys, pure-Rust SHA-256 digest-only storage, constant-time comparison (`subtle`), atomic `0o600` persistence, per-key sliding-window RPM and `max_inflight` quotas, `/admin/keys` & `/admin/usage` endpoints (fail-closed), tenant-isolated `prompt_cache_key` derivation, and Prometheus queue/auth/per-key metrics.
 
+## [0.1.19] - 2026-12-29
+
+### Changed
+- **Async Mid-Loop Rollback & Zero-Alloc Host Buffers (`crates/evon-metal/src/engine.rs`, `batch.rs`, `0` new Metal PSOs)**:
+  - Removed blocking `cb_rb.wait_until_completed()` between rollback blit and independent `blk.40` MTP encoding (FIFO-ordered on the serial `MTLCommandQueue`, `ensure_cb_completed()` checked after the next CB wait, and drained unconditionally on all loop exits including `EOS`, `max_tokens`, `max_ctx`, and `Err`). Stage-1 dual-host AB/BA: `-0.327 ms (-13.95%)` M2 Max / `-0.372 ms (-7.39%)` M1 Pro per rejected step (`LAW-037`).
+  - Added zero-copy `Qwen4BatchScratch::h_out_slot_slice` and reused `ver_toks` across decode steps, pruning dead `copy_prev_h_to_slice` (`OCC-029-01`).
+  - Preserved exact `v0.1.18` AIMD schedule so token trajectories remain bit-identical (`733/852` `pi_agent_native`, `12/12` on both hosts).
+
+### Documented Falsifications
+- `LAW-036`: Early command-buffer splitting excluded (Rust CPU encode is only `0.21-0.31 ms` vs `0.47-0.68 ms` commit/wake overhead and `12.0-22.8 ms` GPU).
+- `LAW-038`: 4-gram pure-SAM + tail grafting pruned (`OCC-029-01`) after dual-host AB/BA showed regression (`-8.7%..-20.3%` e2e/pi-agent, `86.0% -> 78.0%` acc, `64K` `83.80 -> 40.84 tok/s`) because `MemoryLake-Agent-IQ1` `blk.40` MTP already achieves `86%-100%` acceptance.
+- `LAW-039`: Wall-clock `Instant::now()` speculative width control and altered `next_adaptive_k` backoff pruned after tripping `LAW-010` on `anti_overthinking_8gram_loop` across `B=4..6` MMA boundaries (`11/12` M2 Max, `10/12` M1 Pro).
+
 ## [0.1.18] - 2026-12-29
 
 ### Changed

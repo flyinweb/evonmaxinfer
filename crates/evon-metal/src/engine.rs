@@ -412,6 +412,8 @@ mod macos {
         shard1_bytes: u64,
     }
 
+    type DraftList = Vec<(u32, Option<Vec<(u32, f32)>>)>;
+
     impl Qwen4NativeEngine {
         /// Samples one token from `logits` using the exact engine sampling rules.
         #[must_use]
@@ -2060,10 +2062,6 @@ mod macos {
             }
         }
 
-        fn copy_prev_h_to_slice(&self) -> Vec<f32> {
-            self.batch.read_h_out_slot(BATCH_MAX)
-        }
-
         /// Batched `prefill_tokens` (`BATCH_MAX = 8`) updating both target 40L and `blk.40` MTP.
         pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<PrefillStats, MetalError> {
             self.prefill_tokens_ex(tokens, true)
@@ -2369,14 +2367,13 @@ mod macos {
 
         /// Runs batched `blk.40` sync + draft (`n_tok = sync.len() + 1`), returning draft logits `d_0`
         /// and optionally chaining a second draft `d_1` when `draft_k == 2`.
-        #[allow(clippy::type_complexity)]
         fn run_mtp_drafts(
             &mut self,
             last_tok: u32,
             draft_k: usize,
             opts: &GenerateOptions,
             rng: &mut u64,
-        ) -> Vec<(u32, Option<Vec<(u32, f32)>>)> {
+        ) -> DraftList {
             // Flush any oversized MTP sync backlog (e.g. after ReasoningBudgetSampler forced tokens).
             self.flush_mtp_sync_chunks(BATCH_MAX);
 
@@ -2889,27 +2886,123 @@ mod macos {
                     draft_k
                 };
                 let mut full_acc_streak = 0u32;
-                while generated.len() < opts.max_tokens && self.seq_pos + 1 < self.max_ctx {
-                    let remaining = opts.max_tokens - generated.len();
-                    let forcing_now = reasoning_sampler
-                        .as_ref()
-                        .and_then(ReasoningBudgetSampler::next_forced_token)
-                        .map(|t| t as u32);
-                    let max_k_here = cur_k
-                        .min(remaining.saturating_sub(1))
-                        .min(self.max_ctx.saturating_sub(self.seq_pos + 2));
+                let mut pending_rb: Option<metal::CommandBuffer> = None;
+                let mut ver_toks: Vec<u32> = Vec::with_capacity(crate::SNAP_MAX + 1);
 
-                    if forcing_now.is_some()
-                        || max_k_here == 0
-                        || (self.mtp_pos == 0 && self.seq_pos < 2)
-                    {
-                        // Single-token target step via batch path (keeps h_out_ring[0] valid)
+                let loop_res: Result<(), MetalError> = (|| {
+                    while generated.len() < opts.max_tokens && self.seq_pos + 1 < self.max_ctx {
+                        let remaining = opts.max_tokens - generated.len();
+                        let forcing_now = reasoning_sampler
+                            .as_ref()
+                            .and_then(ReasoningBudgetSampler::next_forced_token)
+                            .map(|t| t as u32);
+                        let max_k_here = cur_k
+                            .min(remaining.saturating_sub(1))
+                            .min(self.max_ctx.saturating_sub(self.seq_pos + 2));
+
+                        if forcing_now.is_some()
+                            || max_k_here == 0
+                            || (self.mtp_pos == 0 && self.seq_pos < 2)
+                        {
+                            // Single-token target step via batch path (keeps h_out_ring[0] valid)
+                            let p = self.seq_pos;
+                            self.ensure_slot_writable_pages(0, p, p + 1)?;
+                            self.slot_histories[0].push(last_tok as i32);
+                            self.batch.write_token_ids(&[last_tok]);
+                            let pe = self.gather_ple(p)?;
+                            self.batch.write_ple_emb(0, &pe);
+                            let cb = self.ctx.queue().new_command_buffer();
+                            let enc = cb.compute_command_encoder_with_dispatch_type(
+                                MTLDispatchType::Concurrent,
+                            );
+                            let pt_buf = self.slots[0].page_table.clone();
+                            let paged_arg = self.paged_kv.as_ref().map(|p| (p, pt_buf.as_ref()));
+                            self.slots[0].encode_full_40l_forward_batch_paged(
+                                &self.ctx,
+                                enc,
+                                &self.batch,
+                                &self.weights_buf,
+                                &self.layer_descs,
+                                &self.qsa_layers,
+                                self.ple_offsets.as_ref(),
+                                &self.head,
+                                1,
+                                p as u32,
+                                self.meta.rope_sections,
+                                self.meta.rope_freq_base,
+                                self.meta.indexer_top_k as u32,
+                                self.meta.indexer_kpool as u32,
+                                self.meta.n_expert as u32,
+                                self.meta.n_expert_used as u32,
+                                self.meta.rms_eps,
+                                0,
+                                BatchLogitsMode::LastOnly,
+                                0,
+                                false,
+                                false,
+                                paged_arg,
+                            );
+                            enc.end_encoding();
+                            cb.commit();
+                            cb.wait_until_completed();
+                            ensure_cb_completed(cb, "generate_single_step")?;
+                            if let Some(rb) = pending_rb.take() {
+                                ensure_cb_completed(&rb, "rollback_async")?;
+                            }
+                            self.mtp_sync_toks.push(last_tok);
+                            self.mtp_sync_h
+                                .extend_from_slice(self.batch.h_out_slot_slice(BATCH_MAX));
+                            self.copy_h_slot_to_prev(0);
+                            self.seq_pos = p + 1;
+                            let next_tok = if let Some(ft) = forcing_now {
+                                ft
+                            } else if opts.temperature <= 0.0 {
+                                self.batch.read_argmax_slot(0)
+                            } else {
+                                let logits = self.batch.read_logits_slot(0);
+                                sample_token(&logits, opts, &mut rng)
+                            };
+                            if self.tokenizer.is_eos(next_tok) {
+                                finish_reason = "stop".to_string();
+                                break;
+                            }
+                            generated.push(next_tok);
+                            self.record_frspec_token(next_tok);
+                            self.emit_token(
+                                next_tok,
+                                &mut raw_bytes,
+                                &mut emitted_len,
+                                &mut on_token,
+                            );
+                            if let Some(rs) = reasoning_sampler.as_mut() {
+                                let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
+                                rs.accept(next_tok as i32, utf8_ok);
+                            }
+                            last_tok = next_tok;
+                            continue;
+                        }
+
+                        // 1. Draft `k_eff` tokens using blk.40 MTP (syncing any accepted backlog in 1 pass)
+                        let drafts = self.run_mtp_drafts(last_tok, max_k_here, opts, &mut rng);
+                        let k_eff = drafts.len();
+                        mtp_drafted += k_eff;
+
+                        // 2. Verify `[last_tok, d_0, .., d_{k_eff-1}]` in ONE batched target forward
+                        self.live_h_prev_valid = false;
                         let p = self.seq_pos;
-                        self.ensure_slot_writable_pages(0, p, p + 1)?;
-                        self.slot_histories[0].push(last_tok as i32);
-                        self.batch.write_token_ids(&[last_tok]);
-                        let pe = self.gather_ple(p)?;
-                        self.batch.write_ple_emb(0, &pe);
+                        let n_ver = k_eff + 1;
+                        self.ensure_slot_writable_pages(0, p, p + n_ver)?;
+                        ver_toks.clear();
+                        ver_toks.push(last_tok);
+                        for &(dt, _) in &drafts {
+                            ver_toks.push(dt);
+                        }
+                        self.slot_histories[0].extend(ver_toks.iter().map(|&t| t as i32));
+                        self.batch.write_token_ids(&ver_toks);
+                        for i in 0..n_ver {
+                            let pe = self.gather_ple(p + i)?;
+                            self.batch.write_ple_emb(i, &pe);
+                        }
                         let cb = self.ctx.queue().new_command_buffer();
                         let enc = cb.compute_command_encoder_with_dispatch_type(
                             MTLDispatchType::Concurrent,
@@ -2925,7 +3018,7 @@ mod macos {
                             &self.qsa_layers,
                             self.ple_offsets.as_ref(),
                             &self.head,
-                            1,
+                            n_ver,
                             p as u32,
                             self.meta.rope_sections,
                             self.meta.rope_freq_base,
@@ -2934,8 +3027,8 @@ mod macos {
                             self.meta.n_expert as u32,
                             self.meta.n_expert_used as u32,
                             self.meta.rms_eps,
-                            0,
-                            BatchLogitsMode::LastOnly,
+                            k_eff,
+                            BatchLogitsMode::All,
                             0,
                             false,
                             false,
@@ -2944,256 +3037,192 @@ mod macos {
                         enc.end_encoding();
                         cb.commit();
                         cb.wait_until_completed();
-                        ensure_cb_completed(cb, "generate_single_step")?;
-                        self.mtp_sync_toks.push(last_tok);
-                        self.mtp_sync_h
-                            .extend_from_slice(&self.copy_prev_h_to_slice());
-                        self.copy_h_slot_to_prev(0);
-                        self.seq_pos = p + 1;
-                        let next_tok = if let Some(ft) = forcing_now {
-                            ft
-                        } else if opts.temperature <= 0.0 {
-                            self.batch.read_argmax_slot(0)
-                        } else {
-                            let logits = self.batch.read_logits_slot(0);
-                            sample_token(&logits, opts, &mut rng)
-                        };
+                        ensure_cb_completed(cb, "generate_mtp_verify")?;
+                        if let Some(rb) = pending_rb.take() {
+                            ensure_cb_completed(&rb, "rollback_async")?;
+                        }
+
+                        // 3. Exact greedy or lossless rejection sampling verification
+                        let mut n_acc = 0usize;
+                        let mut hit_eos = false;
+                        let mut next_tok = 0u32;
+                        let mut rejected = false;
+                        for (i, (draft_tok, q_opt)) in drafts.iter().enumerate() {
+                            if opts.temperature <= 0.0 {
+                                let target_tok = self.batch.read_argmax_slot(i);
+                                if *draft_tok == target_tok {
+                                    n_acc += 1;
+                                    mtp_accepted += 1;
+                                    if self.tokenizer.is_eos(*draft_tok) {
+                                        hit_eos = true;
+                                        break;
+                                    }
+                                    generated.push(*draft_tok);
+                                    self.emit_token(
+                                        *draft_tok,
+                                        &mut raw_bytes,
+                                        &mut emitted_len,
+                                        &mut on_token,
+                                    );
+                                    if let Some(rs) = reasoning_sampler.as_mut() {
+                                        let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
+                                        rs.accept(*draft_tok as i32, utf8_ok);
+                                        if let Some(ft) = rs.next_forced_token() {
+                                            next_tok = ft as u32;
+                                            rejected = true;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    next_tok = target_tok;
+                                    rejected = true;
+                                    break;
+                                }
+                            } else {
+                                let t_logits = self.batch.read_logits_slot(i);
+                                let p_probs = top_k_top_p_probs(&t_logits, opts);
+                                let q_probs = q_opt.as_deref().unwrap_or(&[]);
+                                let pv = lookup_prob(&p_probs, *draft_tok);
+                                let qv = lookup_prob(q_probs, *draft_tok);
+                                let ratio = if qv > 0.0 { (pv / qv).min(1.0) } else { 0.0 };
+                                if xorshift64(&mut rng) < ratio {
+                                    n_acc += 1;
+                                    mtp_accepted += 1;
+                                    if self.tokenizer.is_eos(*draft_tok) {
+                                        hit_eos = true;
+                                        break;
+                                    }
+                                    generated.push(*draft_tok);
+                                    self.emit_token(
+                                        *draft_tok,
+                                        &mut raw_bytes,
+                                        &mut emitted_len,
+                                        &mut on_token,
+                                    );
+                                    if let Some(rs) = reasoning_sampler.as_mut() {
+                                        let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
+                                        rs.accept(*draft_tok as i32, utf8_ok);
+                                        if let Some(ft) = rs.next_forced_token() {
+                                            next_tok = ft as u32;
+                                            rejected = true;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    next_tok = sample_residual(&p_probs, q_probs, &mut rng);
+                                    rejected = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if hit_eos {
+                            let n_keep = n_acc.saturating_sub(1);
+                            if n_keep < k_eff {
+                                let cb_rb = self.ctx.queue().new_command_buffer();
+                                self.slots[0].restore_batch_snapshot(cb_rb, &self.batch, n_keep);
+                                cb_rb.commit();
+                                cb_rb.wait_until_completed();
+                                ensure_cb_completed(cb_rb, "rollback_eos")?;
+                            }
+                            self.slot_histories[0].truncate(p + n_keep + 1);
+                            self.seq_pos = p + n_keep + 1;
+                            for (i, &(draft_tok, _)) in drafts.iter().enumerate().take(n_keep) {
+                                self.mtp_sync_toks.push(draft_tok);
+                                self.mtp_sync_h
+                                    .extend_from_slice(self.batch.h_out_slot_slice(i));
+                            }
+                            self.copy_h_slot_to_prev(n_keep);
+                            self.live_h_prev_valid = true;
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+
+                        if !rejected && n_acc == k_eff {
+                            next_tok = if opts.temperature <= 0.0 {
+                                self.batch.read_argmax_slot(k_eff)
+                            } else {
+                                let bonus_logits = self.batch.read_logits_slot(k_eff);
+                                sample_token(&bonus_logits, opts, &mut rng)
+                            };
+                        }
+                        if let Some(rs) = reasoning_sampler.as_ref() {
+                            if let Some(ft) = rs.next_forced_token() {
+                                next_tok = ft as u32;
+                            }
+                        }
+
+                        // 4. Async mid-loop rollback enqueue (FIFO-ordered before next target verify;
+                        //    checked after next CB wait and drained unconditionally on all loop exits).
+                        if n_acc < k_eff {
+                            let cb_rb = self.ctx.queue().new_command_buffer();
+                            self.slots[0].restore_batch_snapshot(cb_rb, &self.batch, n_acc);
+                            cb_rb.commit();
+                            pending_rb = Some(cb_rb.to_owned());
+                        }
+
+                        // Lossless AIMD adaptive MTP draft width controller (`1..=draft_k`, exact v0.1.18 schedule):
+                        // starts at `k=2`, ramps `+1` on full acceptance (2-streak from `k=1`),
+                        // drops immediately to `1` on 0 accept or `n_acc.min(cur_k - 1)` on partial miss.
+                        if opts.adaptive_mtp && draft_k >= 2 {
+                            if n_acc == 0 {
+                                cur_k = 1;
+                                full_acc_streak = 0;
+                            } else if n_acc < k_eff {
+                                full_acc_streak = 0;
+                                cur_k = n_acc.min(cur_k.saturating_sub(1)).max(1);
+                            } else {
+                                full_acc_streak += 1;
+                                let need = if cur_k == 1 { 2 } else { 1 };
+                                if cur_k < draft_k && full_acc_streak >= need {
+                                    cur_k += 1;
+                                    full_acc_streak = 0;
+                                }
+                            }
+                        }
+
+                        // Truncate slot history to exact committed prefix `[0 .. p + n_acc + 1]`
+                        self.slot_histories[0].truncate(p + n_acc + 1);
+                        self.seq_pos = p + n_acc + 1;
+
+                        // Record accepted drafts to sync `blk.40` MTP on the next draft call
+                        for (i, &(draft_tok, _)) in drafts.iter().enumerate().take(n_acc) {
+                            self.mtp_sync_toks.push(draft_tok);
+                            self.mtp_sync_h
+                                .extend_from_slice(self.batch.h_out_slot_slice(i));
+                        }
+                        self.copy_h_slot_to_prev(n_acc);
+                        self.live_h_prev_valid = true;
+
                         if self.tokenizer.is_eos(next_tok) {
                             finish_reason = "stop".to_string();
                             break;
                         }
-                        generated.push(next_tok);
-                        self.record_frspec_token(next_tok);
-                        self.emit_token(next_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
-                        if let Some(rs) = reasoning_sampler.as_mut() {
-                            let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
-                            rs.accept(next_tok as i32, utf8_ok);
-                        }
-                        last_tok = next_tok;
-                        continue;
-                    }
-
-                    // 1. Draft `k_eff` tokens using blk.40 MTP (syncing any accepted backlog in 1 pass)
-                    let drafts = self.run_mtp_drafts(last_tok, max_k_here, opts, &mut rng);
-                    let k_eff = drafts.len();
-                    mtp_drafted += k_eff;
-
-                    // 2. Verify `[last_tok, d_0, .., d_{k_eff-1}]` in ONE batched target forward
-                    self.live_h_prev_valid = false;
-                    let p = self.seq_pos;
-                    let n_ver = k_eff + 1;
-                    self.ensure_slot_writable_pages(0, p, p + n_ver)?;
-                    let mut ver_toks = Vec::with_capacity(n_ver);
-                    ver_toks.push(last_tok);
-                    for &(dt, _) in &drafts {
-                        ver_toks.push(dt);
-                    }
-                    self.slot_histories[0].extend(ver_toks.iter().map(|&t| t as i32));
-                    self.batch.write_token_ids(&ver_toks);
-                    for i in 0..n_ver {
-                        let pe = self.gather_ple(p + i)?;
-                        self.batch.write_ple_emb(i, &pe);
-                    }
-                    let cb = self.ctx.queue().new_command_buffer();
-                    let enc =
-                        cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                    let pt_buf = self.slots[0].page_table.clone();
-                    let paged_arg = self.paged_kv.as_ref().map(|p| (p, pt_buf.as_ref()));
-                    self.slots[0].encode_full_40l_forward_batch_paged(
-                        &self.ctx,
-                        enc,
-                        &self.batch,
-                        &self.weights_buf,
-                        &self.layer_descs,
-                        &self.qsa_layers,
-                        self.ple_offsets.as_ref(),
-                        &self.head,
-                        n_ver,
-                        p as u32,
-                        self.meta.rope_sections,
-                        self.meta.rope_freq_base,
-                        self.meta.indexer_top_k as u32,
-                        self.meta.indexer_kpool as u32,
-                        self.meta.n_expert as u32,
-                        self.meta.n_expert_used as u32,
-                        self.meta.rms_eps,
-                        k_eff,
-                        BatchLogitsMode::All,
-                        0,
-                        false,
-                        false,
-                        paged_arg,
-                    );
-                    enc.end_encoding();
-                    cb.commit();
-                    cb.wait_until_completed();
-                    ensure_cb_completed(cb, "generate_mtp_verify")?;
-
-                    // 3. Exact greedy or lossless rejection sampling verification
-                    let mut n_acc = 0usize;
-                    let mut hit_eos = false;
-                    let mut next_tok = 0u32;
-                    let mut rejected = false;
-                    for (i, (draft_tok, q_opt)) in drafts.iter().enumerate() {
-                        if opts.temperature <= 0.0 {
-                            let target_tok = self.batch.read_argmax_slot(i);
-                            if *draft_tok == target_tok {
-                                n_acc += 1;
-                                mtp_accepted += 1;
-                                if self.tokenizer.is_eos(*draft_tok) {
-                                    hit_eos = true;
-                                    break;
-                                }
-                                generated.push(*draft_tok);
-                                self.emit_token(
-                                    *draft_tok,
-                                    &mut raw_bytes,
-                                    &mut emitted_len,
-                                    &mut on_token,
-                                );
-                                if let Some(rs) = reasoning_sampler.as_mut() {
-                                    let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
-                                    rs.accept(*draft_tok as i32, utf8_ok);
-                                    if let Some(ft) = rs.next_forced_token() {
-                                        next_tok = ft as u32;
-                                        rejected = true;
-                                        break;
-                                    }
-                                }
-                            } else {
-                                next_tok = target_tok;
-                                rejected = true;
-                                break;
+                        if generated.len() < opts.max_tokens {
+                            generated.push(next_tok);
+                            self.record_frspec_token(next_tok);
+                            self.emit_token(
+                                next_tok,
+                                &mut raw_bytes,
+                                &mut emitted_len,
+                                &mut on_token,
+                            );
+                            if let Some(rs) = reasoning_sampler.as_mut() {
+                                let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
+                                rs.accept(next_tok as i32, utf8_ok);
                             }
-                        } else {
-                            let t_logits = self.batch.read_logits_slot(i);
-                            let p_probs = top_k_top_p_probs(&t_logits, opts);
-                            let q_probs = q_opt.as_deref().unwrap_or(&[]);
-                            let pv = lookup_prob(&p_probs, *draft_tok);
-                            let qv = lookup_prob(q_probs, *draft_tok);
-                            let ratio = if qv > 0.0 { (pv / qv).min(1.0) } else { 0.0 };
-                            if xorshift64(&mut rng) < ratio {
-                                n_acc += 1;
-                                mtp_accepted += 1;
-                                if self.tokenizer.is_eos(*draft_tok) {
-                                    hit_eos = true;
-                                    break;
-                                }
-                                generated.push(*draft_tok);
-                                self.emit_token(
-                                    *draft_tok,
-                                    &mut raw_bytes,
-                                    &mut emitted_len,
-                                    &mut on_token,
-                                );
-                                if let Some(rs) = reasoning_sampler.as_mut() {
-                                    let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
-                                    rs.accept(*draft_tok as i32, utf8_ok);
-                                    if let Some(ft) = rs.next_forced_token() {
-                                        next_tok = ft as u32;
-                                        rejected = true;
-                                        break;
-                                    }
-                                }
-                            } else {
-                                next_tok = sample_residual(&p_probs, q_probs, &mut rng);
-                                rejected = true;
-                                break;
-                            }
+                            last_tok = next_tok;
                         }
                     }
+                    Ok(())
+                })();
 
-                    if hit_eos {
-                        let n_keep = n_acc.saturating_sub(1);
-                        if n_keep < k_eff {
-                            let cb_rb = self.ctx.queue().new_command_buffer();
-                            self.slots[0].restore_batch_snapshot(cb_rb, &self.batch, n_keep);
-                            cb_rb.commit();
-                            cb_rb.wait_until_completed();
-                        }
-                        self.slot_histories[0].truncate(p + n_keep + 1);
-                        self.seq_pos = p + n_keep + 1;
-                        for (i, &(draft_tok, _)) in drafts.iter().enumerate().take(n_keep) {
-                            self.mtp_sync_toks.push(draft_tok);
-                            self.mtp_sync_h
-                                .extend_from_slice(&self.batch.read_h_out_slot(i));
-                        }
-                        self.copy_h_slot_to_prev(n_keep);
-                        self.live_h_prev_valid = true;
-                        finish_reason = "stop".to_string();
-                        break;
-                    }
-
-                    if !rejected && n_acc == k_eff {
-                        next_tok = if opts.temperature <= 0.0 {
-                            self.batch.read_argmax_slot(k_eff)
-                        } else {
-                            let bonus_logits = self.batch.read_logits_slot(k_eff);
-                            sample_token(&bonus_logits, opts, &mut rng)
-                        };
-                    }
-                    if let Some(rs) = reasoning_sampler.as_ref() {
-                        if let Some(ft) = rs.next_forced_token() {
-                            next_tok = ft as u32;
-                        }
-                    }
-
-                    // 4. Roll back target state if any draft was rejected
-                    if n_acc < k_eff {
-                        let cb_rb = self.ctx.queue().new_command_buffer();
-                        self.slots[0].restore_batch_snapshot(cb_rb, &self.batch, n_acc);
-                        cb_rb.commit();
-                        cb_rb.wait_until_completed();
-                    }
-
-                    // Lossless AIMD adaptive MTP draft width controller (`1..=draft_k`):
-                    // starts at `k=2`, ramps `+1` on full acceptance (2-streak from `k=1`),
-                    // drops immediately to `1` on 0 accept or `n_acc.min(cur_k - 1)` on partial miss.
-                    if opts.adaptive_mtp && draft_k >= 2 {
-                        if n_acc == 0 {
-                            cur_k = 1;
-                            full_acc_streak = 0;
-                        } else if n_acc < k_eff {
-                            full_acc_streak = 0;
-                            cur_k = n_acc.min(cur_k.saturating_sub(1)).max(1);
-                        } else {
-                            full_acc_streak += 1;
-                            let need = if cur_k == 1 { 2 } else { 1 };
-                            if cur_k < draft_k && full_acc_streak >= need {
-                                cur_k += 1;
-                                full_acc_streak = 0;
-                            }
-                        }
-                    }
-
-                    // Truncate slot history to exact committed prefix `[0 .. p + n_acc + 1]`
-                    self.slot_histories[0].truncate(p + n_acc + 1);
-                    self.seq_pos = p + n_acc + 1;
-
-                    // Record accepted drafts to sync `blk.40` MTP on the next draft call
-                    for (i, &(draft_tok, _)) in drafts.iter().enumerate().take(n_acc) {
-                        self.mtp_sync_toks.push(draft_tok);
-                        self.mtp_sync_h
-                            .extend_from_slice(&self.batch.read_h_out_slot(i));
-                    }
-                    self.copy_h_slot_to_prev(n_acc);
-                    self.live_h_prev_valid = true;
-
-                    if self.tokenizer.is_eos(next_tok) {
-                        finish_reason = "stop".to_string();
-                        break;
-                    }
-                    if generated.len() < opts.max_tokens {
-                        generated.push(next_tok);
-                        self.record_frspec_token(next_tok);
-                        self.emit_token(next_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
-                        if let Some(rs) = reasoning_sampler.as_mut() {
-                            let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
-                            rs.accept(next_tok as i32, utf8_ok);
-                        }
-                        last_tok = next_tok;
-                    }
+                // Mandatory exit drain on ALL exit paths (EOS, max_tokens, max_ctx, Err; F-02).
+                if let Some(rb) = pending_rb.take() {
+                    rb.wait_until_completed();
+                    ensure_cb_completed(&rb, "rollback_async_drain")?;
                 }
+                loop_res?;
             }
 
             let decode_ms = decode_start.elapsed().as_secs_f64() * 1e3;
