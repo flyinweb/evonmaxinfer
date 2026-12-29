@@ -4108,8 +4108,8 @@ mod macos {
                 (&mb.mixed, 0),
                 (&mb.exp_ids, 0),
                 (&mb.moe_mid, 0),
-                32,
-                512,
+                u64::from(top_k_exp) * u64::from(n_ff_exp.div_ceil(4)),
+                128,
             );
             b1(enc, &mb.moe_mid);
             moe.encode_down_merge(
@@ -4129,7 +4129,7 @@ mod macos {
                 (&mb.exp_w, 0),
                 (&mb.blk_out, 0),
                 (&mb.blk_out, 0),
-                ctx.chip_profile().mtp_moe_dn_ng(),
+                2048u64.div_ceil(8),
                 128,
             );
             b1(enc, &mb.blk_out);
@@ -6347,6 +6347,66 @@ mod tests {
                 assert!(
                     max_rel < 1e-4 && sb.iter().all(|v| v.is_finite()),
                     "q5k l1_nr2 nt={nt} mr={max_rel}"
+                );
+            }
+        }
+        // 3b. v0.1.18 regression guard: cross-batch Q5_K B=1 vs B=2/3 token-0 must be bit-identical (diff_bits == 0).
+        {
+            let args_b1 = EvbMmArgs {
+                n_tok: 1,
+                k: 2048,
+                n: 1024,
+                _pad: 0,
+            };
+            let cb_ref = ctx.queue().new_command_buffer();
+            let er = cb_ref.new_compute_command_encoder();
+            er.set_compute_pipeline_state(&bt.mm_q5_k_b1);
+            er.set_bytes(
+                0,
+                mem::size_of::<EvbMmArgs>() as u64,
+                (&args_b1 as *const EvbMmArgs).cast(),
+            );
+            er.set_buffer(1, Some(&w_q5_buf), 0);
+            er.set_buffer(2, Some(&x_buf), 0);
+            er.set_buffer(3, Some(&y_a), 0);
+            er.dispatch_thread_groups(MTLSize::new(1024 / 8, 1, 1), MTLSize::new(128, 1, 1));
+            er.end_encoding();
+            cb_ref.commit();
+            cb_ref.wait_until_completed();
+            let b1_bits =
+                unsafe { std::slice::from_raw_parts(y_a.contents().cast::<u32>(), 1024).to_vec() };
+            for (nt, pipe) in [(2u32, &bt.mm_q5_k_l1_nr2_b2), (3u32, &bt.mm_q5_k_l1_nr2_b3)] {
+                let args = EvbMmArgs {
+                    n_tok: nt,
+                    k: 2048,
+                    n: 1024,
+                    _pad: 0,
+                };
+                let cb_t = ctx.queue().new_command_buffer();
+                let et = cb_t.new_compute_command_encoder();
+                et.set_compute_pipeline_state(pipe);
+                et.set_bytes(
+                    0,
+                    mem::size_of::<EvbMmArgs>() as u64,
+                    (&args as *const EvbMmArgs).cast(),
+                );
+                et.set_buffer(1, Some(&w_q5_buf), 0);
+                et.set_buffer(2, Some(&x_buf), 0);
+                et.set_buffer(3, Some(&y_b), 0);
+                et.dispatch_thread_groups(MTLSize::new(1024 / 4, 1, 1), MTLSize::new(64, 1, 1));
+                et.end_encoding();
+                cb_t.commit();
+                cb_t.wait_until_completed();
+                let bt_bits =
+                    unsafe { std::slice::from_raw_parts(y_b.contents().cast::<u32>(), 1024) };
+                let diff_bits = b1_bits
+                    .iter()
+                    .zip(bt_bits.iter())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(
+                    diff_bits, 0,
+                    "q5k cross-batch b1 vs b{nt} tok0 diff_bits={diff_bits}"
                 );
             }
         }

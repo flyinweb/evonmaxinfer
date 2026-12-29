@@ -4442,8 +4442,8 @@ impl MtpMetalState {
             (scratch, off_mixed),
             (scratch, off_exp_ids),
             (scratch, off_moe_mid),
-            32,
-            512,
+            u64::from(top_k_exp) * u64::from(n_ff_exp.div_ceil(4)),
+            128,
         );
         moe.encode_down_merge(
             enc,
@@ -4462,8 +4462,8 @@ impl MtpMetalState {
             (scratch, off_exp_w),
             (scratch, off_blk_out),
             (scratch, off_blk_out),
-            64,
-            256,
+            2048u64.div_ceil(8),
+            128,
         );
 
         // 7. FFN HC_POST + hc_head_norm -> save h_nextn -> optional hc_head + lm_head

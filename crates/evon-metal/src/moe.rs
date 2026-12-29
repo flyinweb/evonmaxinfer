@@ -805,11 +805,22 @@ impl MoePipelines {
         n_tgs: u64,
         threads_per_tg: u64,
     ) {
-        let pipe = match args.dtype {
-            16 => &self.gu_iq2_xxs,
-            19 => &self.gu_iq1_s,
-            29 => &self.gu_iq1_m,
-            _ => &self.gate_up_silu,
+        let (pipe, grid_tgs, tpg) = match args.dtype {
+            16 => (&self.gu_iq2_xxs, n_tgs, threads_per_tg),
+            19 => (&self.gu_iq1_s, n_tgs, threads_per_tg),
+            29 => (&self.gu_iq1_m, n_tgs, threads_per_tg),
+            _ => {
+                debug_assert_eq!(
+                    args.dtype, 12,
+                    "kernel_evon_moe_gate_up_silu is Q4_K-only (dtype=12)"
+                );
+                debug_assert_eq!(args.k % 256, 0);
+                (
+                    &self.gate_up_silu,
+                    u64::from(args.top_k) * u64::from(args.n_ff.div_ceil(4)),
+                    128,
+                )
+            }
         };
         enc.set_compute_pipeline_state(pipe);
         enc.set_bytes(
@@ -822,10 +833,7 @@ impl MoePipelines {
         enc.set_buffer(3, Some(mixed.0), mixed.1);
         enc.set_buffer(4, Some(exp_ids.0), exp_ids.1);
         enc.set_buffer(5, Some(moe_mid.0), moe_mid.1);
-        enc.dispatch_thread_groups(
-            MTLSize::new(n_tgs, 1, 1),
-            MTLSize::new(threads_per_tg, 1, 1),
-        );
+        enc.dispatch_thread_groups(MTLSize::new(grid_tgs, 1, 1), MTLSize::new(tpg, 1, 1));
     }
 
     /// Stage 2C-4O: Encodes 32-row/TG 2D-batched sparse MoE `down + weighted sum + EVFM merge`.
@@ -1064,10 +1072,23 @@ impl MoePipelines {
         n_tgs: u64,
         threads_per_tg: u64,
     ) {
-        let pipe = match args.dtype {
-            16 => &self.dn_iq2_xxs,
-            17 => &self.dn_iq2_xs,
-            _ => &self.down_merge,
+        let (pipe, grid_tgs, tpg) = match args.dtype {
+            16 => (&self.dn_iq2_xxs, n_tgs, threads_per_tg),
+            17 => (&self.dn_iq2_xs, n_tgs, threads_per_tg),
+            _ => {
+                debug_assert_eq!(
+                    args.dtype, 12,
+                    "kernel_evon_moe_down_merge is Q4_K-only (dtype=12)"
+                );
+                assert!(
+                    args.dtype == 12 && args.k == 512 && args.top_k == 8,
+                    "kernel_evon_moe_down_merge requires Q4_K k=512 top_k=8 (got dtype={} k={} top_k={})",
+                    args.dtype,
+                    args.k,
+                    args.top_k
+                );
+                (&self.down_merge, u64::from(args.n.div_ceil(8)), 128)
+            }
         };
         enc.set_compute_pipeline_state(pipe);
         enc.set_bytes(
@@ -1081,10 +1102,7 @@ impl MoePipelines {
         enc.set_buffer(4, Some(exp_w.0), exp_w.1);
         enc.set_buffer(5, Some(shexp_in.0), shexp_in.1);
         enc.set_buffer(6, Some(blk_out.0), blk_out.1);
-        enc.dispatch_thread_groups(
-            MTLSize::new(n_tgs, 1, 1),
-            MTLSize::new(threads_per_tg, 1, 1),
-        );
+        enc.dispatch_thread_groups(MTLSize::new(grid_tgs, 1, 1), MTLSize::new(tpg, 1, 1));
     }
 
     /// Encodes 2D-batched top-K sparse MoE `down + weighted sum + EVFM merge` (`n_tok` in `grid.y`).

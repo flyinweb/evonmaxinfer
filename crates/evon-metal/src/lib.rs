@@ -110,15 +110,6 @@ impl ChipProfile {
             Self::M1Pro14c => "m1pro-14c",
         }
     }
-
-    /// Returns the wave-aligned threadgroup count for `blk.40` MTP `Q4_K` `moe_dn`.
-    #[must_use]
-    pub const fn mtp_moe_dn_ng(self) -> u64 {
-        match self {
-            Self::M2Max38c => 76,
-            Self::M1Pro14c => 56,
-        }
-    }
 }
 
 /// Errors returned by Metal initialization, shader compilation, or kernel dispatch.
@@ -277,13 +268,13 @@ mod macos_impl {
                     .map_err(MetalError::Compile)
             };
 
+            let chip_profile = ChipProfile::detect(device.name());
             let mega = MegaPipelines::from_library(&device, &lib_mega)?;
             let persistent = PersistentPipelines::from_library(&device, &lib_persistent)?;
             let moe = MoePipelines::from_libraries(&device, &lib_moe, &lib_pmoe)?;
             let qsa_ple = QsaPlePipelines::from_library(&device, &lib_qsa_ple)?;
             let batch = BatchPipelines::from_library(&device, &lib_batch)?;
 
-            let chip_profile = ChipProfile::detect(device.name());
             Ok(Self {
                 device: device.clone(),
                 chip_profile,

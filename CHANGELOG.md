@@ -8,6 +8,39 @@ All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepacha
 - Bounded concurrency control and 2:1 tool-followup priority queue (`evon-server::queue`) with fast-fail HTTP `429 queue_full` + `Retry-After`, configurable `--queue-timeout-ms` (`503 queue_timeout`), zero-leak RAII SSE stream permit guards, and graceful `Ctrl-C`/`SIGTERM` shutdown.
 - Multi-user and multi-key API authentication (`evon-server::auth`) with `evk_` 256-bit CSPRNG keys, pure-Rust SHA-256 digest-only storage, constant-time comparison (`subtle`), atomic `0o600` persistence, per-key sliding-window RPM and `max_inflight` quotas, `/admin/keys` & `/admin/usage` endpoints (fail-closed), tenant-isolated `prompt_cache_key` derivation, and Prometheus queue/auth/per-key metrics.
 
+## [0.1.18] - 2026-12-29
+
+### Changed
+- **Native 16-bit `ushort4` `Q5_K` `u16m` + `half4` (`evon_batch.metal`, 0 new PSOs)**:
+  - Upgraded `kernel_evon_mm_q5_k_l1_nr2_b1` and `kernel_evon_mm_q5_k_frspec_l1_nr2_b1` in place to native 16-bit `ushort4` `qh` loads merged directly into `q1/q2` (`8` `dot()` calls vs `16`, eliminating `8` `uchar4->float4` converts and `8` muls; `max_tg 576->640`).
+  - Upgraded `kernel_evon_mm_q5_k_l1_nr2_t<BT>` (`b2`/`b3`) in place to `u16m` + exact `half4` weight staging (`max_tg 512->576` at `B=2`, keeping `if (t < args.n_tok)` guarded per `LAW-032`).
+  - Aligned `b1`/`frspec` and `b2`/`b3` to the exact same single-block `pos/neg` `fma` tree (`second-half-first` in `b2`/`b3`), guaranteeing cross-batch `diff_bits == 0` between `B=1` and `B=2/3` AND preserving `B=1` vs `B=4` (`4/4 + 3/3 + 4/4`) concurrent parity.
+- **Dedicated Zero-SRAM `Q4_K` `ushort4` `blk.40` MTP MoE (`evon_moe_iq.metal`, 0 new PSOs)**:
+  - Replaced `kernel_evon_moe_gate_up_silu` in place with dedicated zero-SRAM L1-shared `Q4_K` `ushort4` (`ng = top_k * ceil(n_ff/4) = 1024`, `tpg = 128`, `max_tg 576->768`, `16 KiB -> 0 KiB` TG SRAM; Stage-2 AB/BA `-36.59%` M2 Max / `-47.41%` M1 Pro).
+  - Replaced `kernel_evon_moe_down_merge` in place with dedicated `256 B` SRAM half-warp-16 `Q4_K` `ushort4` (`ng = ceil(n/8) = 256`, `tpg = 128`, `max_tg 448->832`, `5.1 KiB -> 256 B` TG SRAM; Stage-2 AB/BA `-66.69%` `3.00×` M2 Max / `-76.25%` `4.24×` M1 Pro).
+  - Added `debug_assert_eq!(args.dtype, 12)` guards on the `moe.rs` `Q4_K` fallback arms and a cross-batch `Q5_K B=1 vs B=2/3 tok0 diff_bits == 0` unit test in `batch.rs`.
+
+### Removed
+- **Occam dead-code prune (`OCC-028-01`, `387 insertions / 733 deletions = -346 net LOC`, `0` new PSOs)**:
+  - Deleted dead polymorphic `IQ1`/`IQ2` branches & TG LUTs inside `kernel_evon_moe_gate_up_silu`/`down_merge` plus 5 superseded/unused helpers (`eviq_q4_k_row_dot_swiz`, `eviq_q4_k_row_dot_dev`, `eviq_gate_up_nr2_swiz_tg`, `eviq_gate_up_spec_impl`, `eviq_down_merge_spec_impl`) and unused `EVON_DTYPE_Q4_K`.
+  - Removed obsolete `ChipProfile::mtp_moe_dn_ng` (`lib.rs`) after unifying `Q4_K` `moe_dn` grid to `n.div_ceil(8) = 256` on both Apple7 and Apple8.
+
+### Verified (Interleaved 4-Leg `v0.1.17` vs `v0.1.18` AB/BA & 6-Suite Dual-Host Acceptance)
+- **Apple M2 Max (`38c`, `96 GB`, Metal 3.2)** *(AB/BA ran with `XProtectRemediatorAdload` `97.3% CPU`, `loadavg 9.39`)*:
+  - `b1_p64`: `qsa_qkv 0.424->0.408 ms (-3.87%, 318.4 GB/s)`, `qsa_out 0.192->0.183 ms (-4.51%, 314.5 GB/s)`, `head 1.114->1.062 ms (-4.62%, 333.4 GB/s)`, `sum 6.751->6.730 ms (-0.32%)`, `full 11.646->11.740 ms (+0.80%` gap drift under host load).
+  - `b2_p64`: `qsa_qkv 0.603->0.558 ms (-7.42%, 232.5 GB/s)`, `qsa_out 0.272->0.252 ms (-7.17%, 228.6 GB/s)`, `head 1.593->1.465 ms (-8.01%, 241.8 GB/s)`, `full 14.990->14.914 ms (-0.50%)`.
+  - `b3_p64` (known parity tradeoff, tracked as `FRN-019`): `pos1/neg1` register pressure for `diff_bits == 0` single-block `pos/neg` adds `+0.146 ms` on `head` (`1.929->2.075 ms`), `+0.058 ms` on `qsa_qkv`, `+0.010 ms` on `qsa_out`, `full 19.155->19.501 ms (+1.81%)`.
+  - `e2e adaptive`: `coding_lru 101.75->112.23 (+10.30%)`, `reasoning_low 76.81->80.75 (+5.13%)`, `tool_call_read 112.27->116.98 (+4.19%)`, `24/24` parity (`B1+B2`); `mtp_b1 pos_64 1.998->1.663 (-16.77%)`, `pos_4k 2.087->2.426 (+16.24%` noisy legs under contention), `ctx_64k 2.121->1.906 (-10.13%)`.
+  - `eval_pi_agent_native`: `12/12` (`B1+B2`, `mtp=733/852`), `113.02->114.50 tok/s (+1.31%)`; `eval_longctx_64k`: `PASS` (`83.80 tok/s`, `196.9s`); `concurrent`: `4/4 + 3/3 + 4/4` (`0` starvation); `bench_ttft_harnesses`: `12/12 < 2,000 ms` (`394.9..927.3 ms`, `diff_bits == 0`); `active_core <= 11.720 GiB`, `swap_delta == 0.00 MB`.
+- **Remote `Apple M1 Pro` (`14c`, `16 GB`, Metal 4)** *(idle `loadavg 1.47`)*:
+  - `b1_p64`: `full 22.429->22.173 ms (-1.15%)` | `qsa_qkv -4.73% (117.3 GB/s)`, `qsa_out -4.54% (118.5 GB/s)`, `head -4.71% (118.0 GB/s)`.
+  - `b2_p64`: `full 32.188->31.585 ms (-1.87%)` | `qsa_qkv -9.17% (85.6 GB/s)`, `qsa_out -7.47% (84.5 GB/s)`, `head -9.31% (86.1 GB/s)`.
+  - `b3_p64`: `full 42.287->42.169 ms (-0.28%)` | `qsa_qkv -1.46% (63.5 GB/s)`, `qsa_out -8.08% (66.0 GB/s)`, `head -2.03% (64.0 GB/s)`.
+  - `mtp_b1`: `pos_64 4.047->3.720 (-8.07%)`, `pos_4k 4.122->3.789 (-8.08%)`, `ctx_64k 4.177->3.847 (-7.89%)`.
+  - `e2e`: `12/12` workloads faster (`coding_lru adaptive 54.99->56.29 +2.35%`, `reasoning_low adaptive 44.49->45.08 +1.33%`, `tool_call_read adaptive 60.29->61.52 +2.04%`), `24/24` parity (`B1+B2`).
+  - `eval_pi_agent_native`: `12/12` (`B1+B2`, `mtp=733/852`), `53.81->57.06 tok/s (+6.04%; note A2 long_ctx_4k dip amplified mean delta, B1 single-pass=55.51 tok/s)`; `eval_longctx_64k`: `PASS **91847**` (`29.94 tok/s`, `413.4s`); `concurrent`: `4/4 + 3/3 + 4/4` (`0` starvation, `dec_agg=67.37 tok/s`); `bench_ttft_harnesses`: `12/12 < 2,000 ms` (`747.1..1811.0 ms`, `diff_bits == 0`); `active_core <= 10.540 GiB`, `swap_delta == 0.00 MB`.
+- **Quality Gates**: `8/8` Metal 3.2 shaders (`0` warnings), `fmt`, `clippy -D warnings`, `doc -D warnings`, `cargo test --workspace --offline`, hygiene (`0` leaks), `evonwork` clean.
+
 ## [0.1.17] - 2026-12-29
 
 ### Added

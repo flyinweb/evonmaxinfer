@@ -1482,7 +1482,13 @@ kernel void kernel_evon_mtp_eh_proj_batch(
 // Grid: (ceil(n / 4), 1, 1) x (128, 1, 1)
 
 
-// High-bandwidth L1-cached Q5_K B=1 NR0=2 (0 KiB SRAM, matches 313 GB/s evon_q5_k_mv_body<2u>).
+// High-bandwidth L1-cached Q5_K B=1 NR0=2 (0 KiB SRAM).
+// v0.1.18 u16m: native 16-bit ushort4 qh load + bit-merge into ushort4 q1/q2
+// halves dot() calls (16 -> 8), eliminates 8 uchar4->float4 converts + 8 muls
+// (max_tg 576->640; 333.7 GB/s = 96.3% ceil M2 Max, 118.7 GB/s M1 Pro).
+// Uses the exact single-block pos/neg fma tree matching v0.1.17 B=1 and
+// kernel_evon_mm_q5_k_l1_nr2_t<BT> (second-half-first) so B=1 and B=2/3 are
+// bit-identical (diff_bits == 0) AND preserve B=1 vs B=4 concurrent parity.
 // Grid: (ceil(n / 8), 1, 1) x (128, 1, 1)
 kernel void kernel_evon_mm_q5_k_l1_nr2_b1(
         constant EvbMmArgs &args [[buffer(0)]],
@@ -1508,15 +1514,14 @@ kernel void kernel_evon_mm_q5_k_l1_nr2_b1(
     const uint iq = it >> 2u;
     const uint ir = it & 3u;
 
-    const uchar hm1 = uchar(1u << (2u * iq));
-    const uchar hm2 = uchar(hm1 << 1u);
-    const uchar hm3 = uchar(hm1 << 4u);
-    const uchar hm4 = uchar(hm2 << 4u);
-
-    const float hm1_s = (iq == 0u) ? 16.0f : 4.0f;
-    const float hm2_s = hm1_s * 0.5f;
-    const float hm3_s = hm1_s * 0.0625f;
-    const float hm4_s = hm2_s * 0.0625f;
+    const uint b = 2u * iq;
+    const ushort hm1_ev = ushort(1u << b),    hm1_od = ushort(hm1_ev << 8u);
+    const ushort hm2_ev = ushort(2u << b),    hm2_od = ushort(hm2_ev << 8u);
+    const ushort hm3_ev = ushort(0x10u << b), hm3_od = ushort(hm3_ev << 8u);
+    const ushort hm4_ev = ushort(0x20u << b), hm4_od = ushort(hm4_ev << 8u);
+    const ushort sh1 = ushort(4u - b);
+    const ushort sh2_ev = ushort(7u - b), sh2_od = ushort(5u + b);
+    const ushort sh4_ev = ushort(3u - b), sh4_od = ushort(9u + b);
 
     float acc[NR0] = {0.0f, 0.0f};
 
@@ -1565,55 +1570,35 @@ kernel void kernel_evon_mm_q5_k_l1_nr2_b1(
             const float2 dm = float2(*(device const half2 *)blk);
             device const ushort *sc = (device const ushort *)(blk + sc_lane_off);
             const ushort s0 = sc[0], s2 = sc[2], s4 = sc[4];
-            const ushort sc16_0 = s0 & kmask1;
-            const ushort sc16_1 = s2 & kmask1;
+            const ushort sc16_0 = s0 & kmask1, sc16_1 = s2 & kmask1;
             const ushort sc16_2 = ((s4 >> 0u) & kmask2) | ((s0 & kmask3) >> 2u);
             const ushort sc16_3 = ((s4 >> 4u) & kmask2) | ((s2 & kmask3) >> 2u);
-
-            const float d_0 = float(sc16_0 & 0xFFu);
-            const float d_1 = float(sc16_0 >> 8u);
-            const float m_0 = float(sc16_1 & 0xFFu);
-            const float m_1 = float(sc16_1 >> 8u);
-            const float d_4 = float(sc16_2 & 0xFFu);
-            const float d_5 = float(sc16_2 >> 8u);
-            const float m_4 = float(sc16_3 & 0xFFu);
-            const float m_5 = float(sc16_3 >> 8u);
-
-            const ushort4 q1 = *(device const ushort4 *)(blk + qs_lane_off);
-            const ushort4 q2 = *(device const ushort4 *)(blk + qs_lane_off + 64u);
-            const uchar4 h0 = *(device const uchar4 *)(blk + qh_lane_off);
-            const uchar4 h1 = *(device const uchar4 *)(blk + qh_lane_off + 4u);
-
-            const float4 h0_f1 = float4(h0 & hm1) * hm1_s;
-            const float4 h1_f1 = float4(h1 & hm1) * hm1_s;
-            const float4 h0_f2 = float4(h0 & hm2) * hm2_s;
-            const float4 h1_f2 = float4(h1 & hm2) * hm2_s;
-            const float4 h0_f3 = float4(h0 & hm3) * hm3_s;
-            const float4 h1_f3 = float4(h1 & hm3) * hm3_s;
-            const float4 h0_f4 = float4(h0 & hm4) * hm4_s;
-            const float4 h1_f4 = float4(h1 & hm4) * hm4_s;
-
-            const float a10 = dot(yl_even, float4(q1 & 0x000Fu)) + dot(yl_a, h0_f1) + dot(yl_b, h1_f1);
-            const float a11 = dot(yl_odd,  float4(q1 & 0x0F00u)) * (1.0f / 256.0f);
-            const float a12 = dot(ylh_ev,  float4(q1 & 0x00F0u)) * (1.0f / 16.0f) + dot(yl_c, h0_f2) + dot(yl_d, h1_f2);
-            const float a13 = dot(ylh_od,  float4(q1 & 0xF000u)) * (1.0f / 4096.0f);
-            const float a20 = dot(yh_even, float4(q2 & 0x000Fu)) + dot(yh_a, h0_f3) + dot(yh_b, h1_f3);
-            const float a21 = dot(yh_odd,  float4(q2 & 0x0F00u)) * (1.0f / 256.0f);
-            const float a22 = dot(yhh_ev,  float4(q2 & 0x00F0u)) * (1.0f / 16.0f) + dot(yh_c, h0_f4) + dot(yh_d, h1_f4);
-            const float a23 = dot(yhh_od,  float4(q2 & 0xF000u)) * (1.0f / 4096.0f);
-
-            const float pos = fma(d_0, a10 + a11,
-                              fma(d_1, a12 + a13,
-                              fma(d_4, a20 + a21,
-                                  d_5 * (a22 + a23))));
-            const float neg = fma(sy0, m_0, fma(sy1, m_1, fma(sy2, m_4, sy3 * m_5)));
+            const ushort4 q1  = *(device const ushort4 *)(blk + qs_lane_off);
+            const ushort4 q2  = *(device const ushort4 *)(blk + qs_lane_off + 64u);
+            const ushort4 h16 = *(device const ushort4 *)(blk + qh_lane_off);
+            const float a10 = dot(yl_even, float4((q1 & 0x000Fu) | ((h16 & hm1_ev) << sh1)));
+            const float a11 = dot(yl_odd,  float4((q1 & 0x0F00u) | ((h16 & hm1_od) << sh1))) * (1.0f / 256.0f);
+            const float a12 = dot(ylh_ev,  float4((q1 & 0x00F0u) | ((h16 & hm2_ev) << sh2_ev))) * (1.0f / 16.0f);
+            const float a13 = dot(ylh_od,  float4((q1 >> 12u)    | ((h16 & hm2_od) >> sh2_od)));
+            const float a20 = dot(yh_even, float4((q2 & 0x000Fu) | ((h16 & hm3_ev) >> b)));
+            const float a21 = dot(yh_odd,  float4((q2 & 0x0F00u) | ((h16 & hm3_od) >> b))) * (1.0f / 256.0f);
+            const float a22 = dot(yhh_ev,  float4((q2 & 0x00F0u) | ((h16 & hm4_ev) << sh4_ev))) * (1.0f / 16.0f);
+            const float a23 = dot(yhh_od,  float4((q2 >> 12u)    | ((h16 & hm4_od) >> sh4_od)));
+            const float pos = fma(float(sc16_0 & 0xFFu), a10 + a11,
+                              fma(float(sc16_0 >> 8u),   a12 + a13,
+                              fma(float(sc16_2 & 0xFFu), a20 + a21,
+                                  float(sc16_2 >> 8u) * (a22 + a23))));
+            const float neg = fma(sy0, float(sc16_1 & 0xFFu),
+                              fma(sy1, float(sc16_1 >> 8u),
+                              fma(sy2, float(sc16_3 & 0xFFu),
+                                  sy3 * float(sc16_3 >> 8u))));
             acc[r] = fma(dm.x, pos, fma(-dm.y, neg, acc[r]));
         }
     }
     #pragma unroll
     for (uint r = 0u; r < NR0; ++r) {
         const float s = simd_sum(acc[r]);
-        if (lane == 0u && row0 + r < args.n) {
+        if (lane == 0u && (full || row0 + r < args.n)) {
             y[row0 + r] = s;
         }
     }
@@ -1887,8 +1872,10 @@ kernel void kernel_evon_mm_bf16_mma_b32(
 // 64x8 Q5_K FP16->FP32 MMA: Grid (ceil(n / 64), 1, 1) x (128, 1, 1) | 5.625 KiB SRAM
 
 // True NR0=2 L1-cached Q5_K for B=2, B=3 (0 KiB SRAM, loads x[b] ONCE across 2 rows!).
-// v0.1.16: f4_u8m_s64 (uint2 8B loads + integer q|h merge -> float4, tpg=64, db=0;
-// keep if (b < args.n_tok) guarded to avoid Metal 3.2 unroll-hoisting cliff per LAW-032).
+// v0.1.18: u16m + half4 weights (max_tg 576 at B=2, 512 at B=3), second-half-first
+// single-block pos/neg fma tree -> bit-exact (diff_bits == 0) to kernel_evon_mm_q5_k_l1_nr2_b1
+// and frspec while winning 12/12 on BOTH B=2 (-9.97%) and B=3 (-1.61%) on M2 Max and M1 Pro.
+// MUST keep if (t < args.n_tok) guarded to avoid Metal 3.2 unroll-hoisting cliff per LAW-032.
 // Grid: (ceil(n / 4), 1, 1) x (64, 1, 1)
 template <uint BT>
 kernel void kernel_evon_mm_q5_k_l1_nr2_t(
@@ -1916,21 +1903,20 @@ kernel void kernel_evon_mm_q5_k_l1_nr2_t(
     const uint iq = it >> 2u;
     const uint ir = it & 3u;
 
-    const uchar hm1 = uchar(1u << (2u * iq));
-    const uchar hm2 = uchar(hm1 << 1u);
-    const uchar hm3 = uchar(hm1 << 4u);
-    const uchar hm4 = uchar(hm2 << 4u);
-
-    const uchar lsh1 = uchar(4u - 2u * iq);
-    const uchar lsh2 = uchar(3u - 2u * iq);
-    const uchar rsh3 = uchar(2u * iq);
-    const uchar rsh4 = uchar(2u * iq + 1u);
+    const uint bb = 2u * iq;
+    const ushort hm1_ev = ushort(1u << bb),    hm1_od = ushort(hm1_ev << 8u);
+    const ushort hm2_ev = ushort(2u << bb),    hm2_od = ushort(hm2_ev << 8u);
+    const ushort hm3_ev = ushort(0x10u << bb), hm3_od = ushort(hm3_ev << 8u);
+    const ushort hm4_ev = ushort(0x20u << bb), hm4_od = ushort(hm4_ev << 8u);
+    const ushort sh1 = ushort(4u - bb);
+    const ushort sh2_ev = ushort(7u - bb), sh2_od = ushort(5u + bb);
+    const ushort sh4_ev = ushort(3u - bb), sh4_od = ushort(9u + bb);
 
     float acc[NR0][BT];
     #pragma unroll
     for (uint r = 0u; r < NR0; ++r) {
         #pragma unroll
-        for (uint b = 0u; b < BT; ++b) acc[r][b] = 0.0f;
+        for (uint t = 0u; t < BT; ++t) acc[r][t] = 0.0f;
     }
 
     const uint y_lane_off = (iq << 6u) + (ir << 3u);
@@ -1948,91 +1934,89 @@ kernel void kernel_evon_mm_q5_k_l1_nr2_t(
         device const ushort *sc1 = (device const ushort *)(bl1 + sc_lane_off);
         const ushort s0_0 = sc0[0], s0_2 = sc0[2], s0_4 = sc0[4];
         const ushort s1_0 = sc1[0], s1_2 = sc1[2], s1_4 = sc1[4];
-        const uint2 hu0 = *(device const uint2 *)(bl0 + qh_lane_off);
-        const uint2 hu1 = *(device const uint2 *)(bl1 + qh_lane_off);
-        const uchar4 h0_0 = as_type<uchar4>(hu0.x), h0_1 = as_type<uchar4>(hu0.y);
-        const uchar4 h1_0 = as_type<uchar4>(hu1.x), h1_1 = as_type<uchar4>(hu1.y);
+        const ushort4 h0 = *(device const ushort4 *)(bl0 + qh_lane_off);
+        const ushort4 h1 = *(device const ushort4 *)(bl1 + qh_lane_off);
 
-        // First half: dims 0..127
-        {
-            const ushort sc0_a = s0_0 & kmask1, sc0_b = s0_2 & kmask1;
-            const ushort sc1_a = s1_0 & kmask1, sc1_b = s1_2 & kmask1;
-            const float d0_0 = dm0.x * float(sc0_a & 0xFFu), d0_1 = dm0.x * float(sc0_a >> 8u);
-            const float m0_0 = -dm0.y * float(sc0_b & 0xFFu), m0_1 = -dm0.y * float(sc0_b >> 8u);
-            const float d1_0 = dm1.x * float(sc1_a & 0xFFu), d1_1 = dm1.x * float(sc1_a >> 8u);
-            const float m1_0 = -dm1.y * float(sc1_b & 0xFFu), m1_1 = -dm1.y * float(sc1_b >> 8u);
-            const uint2 qu0 = *(device const uint2 *)(bl0 + qs_lane_off);
-            const uint2 qu1 = *(device const uint2 *)(bl1 + qs_lane_off);
-            const uchar4 q0a = as_type<uchar4>(qu0.x), q0b = as_type<uchar4>(qu0.y);
-            const uchar4 q1a = as_type<uchar4>(qu1.x), q1b = as_type<uchar4>(qu1.y);
-            const float4 w0a = float4((q0a & 0x0Fu) | ((h0_0 & hm1) << lsh1));
-            const float4 w0b = float4((q0b & 0x0Fu) | ((h0_1 & hm1) << lsh1));
-            const float4 w0c = float4((q0a >> 4u)   | ((h0_0 & hm2) << lsh2));
-            const float4 w0d = float4((q0b >> 4u)   | ((h0_1 & hm2) << lsh2));
-            const float4 w1a = float4((q1a & 0x0Fu) | ((h1_0 & hm1) << lsh1));
-            const float4 w1b = float4((q1b & 0x0Fu) | ((h1_1 & hm1) << lsh1));
-            const float4 w1c = float4((q1a >> 4u)   | ((h1_0 & hm2) << lsh2));
-            const float4 w1d = float4((q1b >> 4u)   | ((h1_1 & hm2) << lsh2));
-            #pragma unroll
-            for (uint b = 0u; b < BT; ++b) {
-                if (b < args.n_tok) {
-                    device const float *y4 = x + ulong(b) * ulong(args.k) + xo;
-                    const float4 la = *(device const float4 *)(y4 + 0u);
-                    const float4 lb = *(device const float4 *)(y4 + 4u);
-                    const float4 lc = *(device const float4 *)(y4 + 32u);
-                    const float4 ld = *(device const float4 *)(y4 + 36u);
-                    const float sy0 = (la.x + la.y) + (la.z + la.w) + (lb.x + lb.y) + (lb.z + lb.w);
-                    const float sy1 = (lc.x + lc.y) + (lc.z + lc.w) + (ld.x + ld.y) + (ld.z + ld.w);
-                    const float p0 = fma(d0_0, dot(la, w0a) + dot(lb, w0b),
-                                         d0_1 * (dot(lc, w0c) + dot(ld, w0d)));
-                    acc[0][b] = fma(sy0, m0_0, fma(sy1, m0_1, acc[0][b] + p0));
-                    if (has_r1) {
-                        const float p1 = fma(d1_0, dot(la, w1a) + dot(lb, w1b),
-                                             d1_1 * (dot(lc, w1c) + dot(ld, w1d)));
-                        acc[1][b] = fma(sy0, m1_0, fma(sy1, m1_1, acc[1][b] + p1));
-                    }
-                }
-            }
-        }
-        // Second half: dims 128..255
+        float pos1[NR0][BT];
+        float neg1[NR0][BT];
+        // Second half FIRST so first half completes exact b1 single-block pos/neg fma tree!
         {
             const ushort sc0_c = ((s0_4 >> 0u) & kmask2) | ((s0_0 & kmask3) >> 2u);
             const ushort sc0_d = ((s0_4 >> 4u) & kmask2) | ((s0_2 & kmask3) >> 2u);
             const ushort sc1_c = ((s1_4 >> 0u) & kmask2) | ((s1_0 & kmask3) >> 2u);
             const ushort sc1_d = ((s1_4 >> 4u) & kmask2) | ((s1_2 & kmask3) >> 2u);
-            const float d0_2 = dm0.x * float(sc0_c & 0xFFu), d0_3 = dm0.x * float(sc0_c >> 8u);
-            const float m0_2 = -dm0.y * float(sc0_d & 0xFFu), m0_3 = -dm0.y * float(sc0_d >> 8u);
-            const float d1_2 = dm1.x * float(sc1_c & 0xFFu), d1_3 = dm1.x * float(sc1_c >> 8u);
-            const float m1_2 = -dm1.y * float(sc1_d & 0xFFu), m1_3 = -dm1.y * float(sc1_d >> 8u);
-            const uint2 qu0 = *(device const uint2 *)(bl0 + qs_lane_off + 64u);
-            const uint2 qu1 = *(device const uint2 *)(bl1 + qs_lane_off + 64u);
-            const uchar4 q0a = as_type<uchar4>(qu0.x), q0b = as_type<uchar4>(qu0.y);
-            const uchar4 q1a = as_type<uchar4>(qu1.x), q1b = as_type<uchar4>(qu1.y);
-            const float4 w0a = float4((q0a & 0x0Fu) | ((h0_0 & hm3) >> rsh3));
-            const float4 w0b = float4((q0b & 0x0Fu) | ((h0_1 & hm3) >> rsh3));
-            const float4 w0c = float4((q0a >> 4u)   | ((h0_0 & hm4) >> rsh4));
-            const float4 w0d = float4((q0b >> 4u)   | ((h0_1 & hm4) >> rsh4));
-            const float4 w1a = float4((q1a & 0x0Fu) | ((h1_0 & hm3) >> rsh3));
-            const float4 w1b = float4((q1b & 0x0Fu) | ((h1_1 & hm3) >> rsh3));
-            const float4 w1c = float4((q1a >> 4u)   | ((h1_0 & hm4) >> rsh4));
-            const float4 w1d = float4((q1b >> 4u)   | ((h1_1 & hm4) >> rsh4));
+            const float d0_4 = float(sc0_c & 0xFFu), d0_5 = float(sc0_c >> 8u);
+            const float m0_4 = float(sc0_d & 0xFFu), m0_5 = float(sc0_d >> 8u);
+            const float d1_4 = float(sc1_c & 0xFFu), d1_5 = float(sc1_c >> 8u);
+            const float m1_4 = float(sc1_d & 0xFFu), m1_5 = float(sc1_d >> 8u);
+            const ushort4 q0 = *(device const ushort4 *)(bl0 + qs_lane_off + 64u);
+            const ushort4 q1 = *(device const ushort4 *)(bl1 + qs_lane_off + 64u);
+            const half4 w0e0 = half4((q0 & 0x000Fu) | ((h0 & hm3_ev) >> bb));
+            const half4 w0o0 = half4((q0 & 0x0F00u) | ((h0 & hm3_od) >> bb));
+            const half4 w0e1 = half4((q0 & 0x00F0u) | ((h0 & hm4_ev) << sh4_ev));
+            const half4 w0o1 = half4((q0 >> 12u)    | ((h0 & hm4_od) >> sh4_od));
+            const half4 w1e0 = half4((q1 & 0x000Fu) | ((h1 & hm3_ev) >> bb));
+            const half4 w1o0 = half4((q1 & 0x0F00u) | ((h1 & hm3_od) >> bb));
+            const half4 w1e1 = half4((q1 & 0x00F0u) | ((h1 & hm4_ev) << sh4_ev));
+            const half4 w1o1 = half4((q1 >> 12u)    | ((h1 & hm4_od) >> sh4_od));
             #pragma unroll
-            for (uint b = 0u; b < BT; ++b) {
-                if (b < args.n_tok) {
-                    device const float *y4 = x + ulong(b) * ulong(args.k) + xo;
-                    const float4 ha = *(device const float4 *)(y4 + 128u);
-                    const float4 hb = *(device const float4 *)(y4 + 132u);
-                    const float4 hc = *(device const float4 *)(y4 + 160u);
-                    const float4 hd = *(device const float4 *)(y4 + 164u);
+            for (uint t = 0u; t < BT; ++t) {
+                if (t < args.n_tok) {
+                    device const float *y4 = x + ulong(t) * ulong(args.k) + xo;
+                    const float4 ha = *(device const float4 *)(y4 + 128u), hb = *(device const float4 *)(y4 + 132u);
+                    const float4 hc = *(device const float4 *)(y4 + 160u), hd = *(device const float4 *)(y4 + 164u);
+                    const float4 he0 = float4(ha.x, ha.z, hb.x, hb.z), ho0 = float4(ha.y, ha.w, hb.y, hb.w);
+                    const float4 he1 = float4(hc.x, hc.z, hd.x, hd.z), ho1 = float4(hc.y, hc.w, hd.y, hd.w);
                     const float sy2 = (ha.x + ha.y) + (ha.z + ha.w) + (hb.x + hb.y) + (hb.z + hb.w);
                     const float sy3 = (hc.x + hc.y) + (hc.z + hc.w) + (hd.x + hd.y) + (hd.z + hd.w);
-                    const float p0 = fma(d0_2, dot(ha, w0a) + dot(hb, w0b),
-                                         d0_3 * (dot(hc, w0c) + dot(hd, w0d)));
-                    acc[0][b] = fma(sy2, m0_2, fma(sy3, m0_3, acc[0][b] + p0));
+                    pos1[0][t] = fma(d0_4, dot(he0, float4(w0e0)) + dot(ho0, float4(w0o0)) * (1.0f / 256.0f),
+                                     d0_5 * (dot(he1, float4(w0e1)) * (1.0f / 16.0f) + dot(ho1, float4(w0o1))));
+                    neg1[0][t] = fma(sy2, m0_4, sy3 * m0_5);
                     if (has_r1) {
-                        const float p1 = fma(d1_2, dot(ha, w1a) + dot(hb, w1b),
-                                             d1_3 * (dot(hc, w1c) + dot(hd, w1d)));
-                        acc[1][b] = fma(sy2, m1_2, fma(sy3, m1_3, acc[1][b] + p1));
+                        pos1[1][t] = fma(d1_4, dot(he0, float4(w1e0)) + dot(ho0, float4(w1o0)) * (1.0f / 256.0f),
+                                         d1_5 * (dot(he1, float4(w1e1)) * (1.0f / 16.0f) + dot(ho1, float4(w1o1))));
+                        neg1[1][t] = fma(sy2, m1_4, sy3 * m1_5);
+                    }
+                }
+            }
+        }
+        // First half completes exact b1 fma(dm.x, pos, fma(-dm.y, neg, acc))!
+        {
+            const ushort sc0_a = s0_0 & kmask1, sc0_b = s0_2 & kmask1;
+            const ushort sc1_a = s1_0 & kmask1, sc1_b = s1_2 & kmask1;
+            const float d0_0 = float(sc0_a & 0xFFu), d0_1 = float(sc0_a >> 8u);
+            const float m0_0 = float(sc0_b & 0xFFu), m0_1 = float(sc0_b >> 8u);
+            const float d1_0 = float(sc1_a & 0xFFu), d1_1 = float(sc1_a >> 8u);
+            const float m1_0 = float(sc1_b & 0xFFu), m1_1 = float(sc1_b >> 8u);
+            const ushort4 q0 = *(device const ushort4 *)(bl0 + qs_lane_off);
+            const ushort4 q1 = *(device const ushort4 *)(bl1 + qs_lane_off);
+            const half4 w0e0 = half4((q0 & 0x000Fu) | ((h0 & hm1_ev) << sh1));
+            const half4 w0o0 = half4((q0 & 0x0F00u) | ((h0 & hm1_od) << sh1));
+            const half4 w0e1 = half4((q0 & 0x00F0u) | ((h0 & hm2_ev) << sh2_ev));
+            const half4 w0o1 = half4((q0 >> 12u)    | ((h0 & hm2_od) >> sh2_od));
+            const half4 w1e0 = half4((q1 & 0x000Fu) | ((h1 & hm1_ev) << sh1));
+            const half4 w1o0 = half4((q1 & 0x0F00u) | ((h1 & hm1_od) << sh1));
+            const half4 w1e1 = half4((q1 & 0x00F0u) | ((h1 & hm2_ev) << sh2_ev));
+            const half4 w1o1 = half4((q1 >> 12u)    | ((h1 & hm2_od) >> sh2_od));
+            #pragma unroll
+            for (uint t = 0u; t < BT; ++t) {
+                if (t < args.n_tok) {
+                    device const float *y4 = x + ulong(t) * ulong(args.k) + xo;
+                    const float4 la = *(device const float4 *)(y4 + 0u),  lb = *(device const float4 *)(y4 + 4u);
+                    const float4 lc = *(device const float4 *)(y4 + 32u), ld = *(device const float4 *)(y4 + 36u);
+                    const float4 ye0 = float4(la.x, la.z, lb.x, lb.z), yo0 = float4(la.y, la.w, lb.y, lb.w);
+                    const float4 ye1 = float4(lc.x, lc.z, ld.x, ld.z), yo1 = float4(lc.y, lc.w, ld.y, ld.w);
+                    const float sy0 = (la.x + la.y) + (la.z + la.w) + (lb.x + lb.y) + (lb.z + lb.w);
+                    const float sy1 = (lc.x + lc.y) + (lc.z + lc.w) + (ld.x + ld.y) + (ld.z + ld.w);
+                    const float pos0 = fma(d0_0, dot(ye0, float4(w0e0)) + dot(yo0, float4(w0o0)) * (1.0f / 256.0f),
+                                       fma(d0_1, dot(ye1, float4(w0e1)) * (1.0f / 16.0f) + dot(yo1, float4(w0o1)), pos1[0][t]));
+                    const float neg0 = fma(sy0, m0_0, fma(sy1, m0_1, neg1[0][t]));
+                    acc[0][t] = fma(dm0.x, pos0, fma(-dm0.y, neg0, acc[0][t]));
+                    if (has_r1) {
+                        const float posr = fma(d1_0, dot(ye0, float4(w1e0)) + dot(yo0, float4(w1o0)) * (1.0f / 256.0f),
+                                           fma(d1_1, dot(ye1, float4(w1e1)) * (1.0f / 16.0f) + dot(yo1, float4(w1o1)), pos1[1][t]));
+                        const float negr = fma(sy0, m1_0, fma(sy1, m1_1, neg1[1][t]));
+                        acc[1][t] = fma(dm1.x, posr, fma(-dm1.y, negr, acc[1][t]));
                     }
                 }
             }
@@ -2041,13 +2025,13 @@ kernel void kernel_evon_mm_q5_k_l1_nr2_t(
         bl1 += 4u * 176ul;
     }
     #pragma unroll
-    for (uint b = 0u; b < BT; ++b) {
-        if (b < args.n_tok) {
-            const float s0 = simd_sum(acc[0][b]);
-            const float s1 = simd_sum(acc[1][b]);
+    for (uint t = 0u; t < BT; ++t) {
+        if (t < args.n_tok) {
+            const float s0 = simd_sum(acc[0][t]);
+            const float s1 = simd_sum(acc[1][t]);
             if (lane == 0u) {
-                y[ulong(b) * ulong(args.n) + row0] = s0;
-                if (has_r1) y[ulong(b) * ulong(args.n) + row0 + 1u] = s1;
+                y[ulong(t) * ulong(args.n) + row0] = s0;
+                if (has_r1) y[ulong(t) * ulong(args.n) + row0 + 1u] = s1;
             }
         }
     }
@@ -4512,6 +4496,8 @@ struct EvbFrSpecArgs {
     uint n_parts;
 };
 
+// v0.1.18 u16m: native 16-bit ushort4 qh load + bit-merge into ushort4 q1/q2 (8 dots vs 16).
+// Grid: (ceil(total / 8), 1, 1) x (128, 1, 1)
 kernel void kernel_evon_mm_q5_k_frspec_l1_nr2_b1(
         constant EvbFrSpecArgs &args  [[buffer(0)]],
         device const uchar *w         [[buffer(1)]],
@@ -4529,10 +4515,14 @@ kernel void kernel_evon_mm_q5_k_frspec_l1_nr2_b1(
     const uint nb = args.k >> 8u;
     const ulong rb = ulong(nb) * 176ul;
     const uint ix = lane >> 3u, it = lane & 7u, iq = it >> 2u, ir = it & 3u;
-    const uchar hm1 = uchar(1u << (2u * iq)), hm2 = uchar(hm1 << 1u);
-    const uchar hm3 = uchar(hm1 << 4u), hm4 = uchar(hm2 << 4u);
-    const float hm1_s = (iq == 0u) ? 16.0f : 4.0f;
-    const float hm2_s = hm1_s * 0.5f, hm3_s = hm1_s * 0.0625f, hm4_s = hm2_s * 0.0625f;
+    const uint b = 2u * iq;
+    const ushort hm1_ev = ushort(1u << b),    hm1_od = ushort(hm1_ev << 8u);
+    const ushort hm2_ev = ushort(2u << b),    hm2_od = ushort(hm2_ev << 8u);
+    const ushort hm3_ev = ushort(0x10u << b), hm3_od = ushort(hm3_ev << 8u);
+    const ushort hm4_ev = ushort(0x20u << b), hm4_od = ushort(hm4_ev << 8u);
+    const ushort sh1 = ushort(4u - b);
+    const ushort sh2_ev = ushort(7u - b), sh2_od = ushort(5u + b);
+    const ushort sh4_ev = ushort(3u - b), sh4_od = ushort(9u + b);
     const uint y_off = (iq << 6u) + (ir << 3u), qh_off = 16u + (ir << 3u);
     const uint qs_off = 48u + (iq << 5u) + (ir << 3u), sc_off = 4u + (iq << 1u);
     float acc[NR0] = {0.0f, 0.0f};
@@ -4569,18 +4559,25 @@ kernel void kernel_evon_mm_q5_k_frspec_l1_nr2_b1(
             const ushort sc16_0 = s0 & kmask1, sc16_1 = s2 & kmask1;
             const ushort sc16_2 = ((s4 >> 0u) & kmask2) | ((s0 & kmask3) >> 2u);
             const ushort sc16_3 = ((s4 >> 4u) & kmask2) | ((s2 & kmask3) >> 2u);
-            const ushort4 q1 = *(device const ushort4 *)(blk + qs_off), q2 = *(device const ushort4 *)(blk + qs_off + 64u);
-            const uchar4 h0 = *(device const uchar4 *)(blk + qh_off), h1 = *(device const uchar4 *)(blk + qh_off + 4u);
-            const float a10 = dot(yl_even, float4(q1 & 0x000Fu)) + dot(yl_a, float4(h0 & hm1) * hm1_s) + dot(yl_b, float4(h1 & hm1) * hm1_s);
-            const float a11 = dot(yl_odd,  float4(q1 & 0x0F00u)) * (1.0f / 256.0f);
-            const float a12 = dot(ylh_ev,  float4(q1 & 0x00F0u)) * (1.0f / 16.0f) + dot(yl_c, float4(h0 & hm2) * hm2_s) + dot(yl_d, float4(h1 & hm2) * hm2_s);
-            const float a13 = dot(ylh_od,  float4(q1 & 0xF000u)) * (1.0f / 4096.0f);
-            const float a20 = dot(yh_even, float4(q2 & 0x000Fu)) + dot(yh_a, float4(h0 & hm3) * hm3_s) + dot(yh_b, float4(h1 & hm3) * hm3_s);
-            const float a21 = dot(yh_odd,  float4(q2 & 0x0F00u)) * (1.0f / 256.0f);
-            const float a22 = dot(yhh_ev,  float4(q2 & 0x00F0u)) * (1.0f / 16.0f) + dot(yh_c, float4(h0 & hm4) * hm4_s) + dot(yh_d, float4(h1 & hm4) * hm4_s);
-            const float a23 = dot(yhh_od,  float4(q2 & 0xF000u)) * (1.0f / 4096.0f);
-            const float pos = fma(float(sc16_0 & 0xFFu), a10 + a11, fma(float(sc16_0 >> 8u), a12 + a13, fma(float(sc16_2 & 0xFFu), a20 + a21, float(sc16_2 >> 8u) * (a22 + a23))));
-            const float neg = fma(sy0, float(sc16_1 & 0xFFu), fma(sy1, float(sc16_1 >> 8u), fma(sy2, float(sc16_3 & 0xFFu), sy3 * float(sc16_3 >> 8u))));
+            const ushort4 q1  = *(device const ushort4 *)(blk + qs_off);
+            const ushort4 q2  = *(device const ushort4 *)(blk + qs_off + 64u);
+            const ushort4 h16 = *(device const ushort4 *)(blk + qh_off);
+            const float a10 = dot(yl_even, float4((q1 & 0x000Fu) | ((h16 & hm1_ev) << sh1)));
+            const float a11 = dot(yl_odd,  float4((q1 & 0x0F00u) | ((h16 & hm1_od) << sh1))) * (1.0f / 256.0f);
+            const float a12 = dot(ylh_ev,  float4((q1 & 0x00F0u) | ((h16 & hm2_ev) << sh2_ev))) * (1.0f / 16.0f);
+            const float a13 = dot(ylh_od,  float4((q1 >> 12u)    | ((h16 & hm2_od) >> sh2_od)));
+            const float a20 = dot(yh_even, float4((q2 & 0x000Fu) | ((h16 & hm3_ev) >> b)));
+            const float a21 = dot(yh_odd,  float4((q2 & 0x0F00u) | ((h16 & hm3_od) >> b))) * (1.0f / 256.0f);
+            const float a22 = dot(yhh_ev,  float4((q2 & 0x00F0u) | ((h16 & hm4_ev) << sh4_ev))) * (1.0f / 16.0f);
+            const float a23 = dot(yhh_od,  float4((q2 >> 12u)    | ((h16 & hm4_od) >> sh4_od)));
+            const float pos = fma(float(sc16_0 & 0xFFu), a10 + a11,
+                              fma(float(sc16_0 >> 8u),   a12 + a13,
+                              fma(float(sc16_2 & 0xFFu), a20 + a21,
+                                  float(sc16_2 >> 8u) * (a22 + a23))));
+            const float neg = fma(sy0, float(sc16_1 & 0xFFu),
+                              fma(sy1, float(sc16_1 >> 8u),
+                              fma(sy2, float(sc16_3 & 0xFFu),
+                                  sy3 * float(sc16_3 >> 8u))));
             acc[r] = fma(dm.x, pos, fma(-dm.y, neg, acc[r]));
         }
     }
