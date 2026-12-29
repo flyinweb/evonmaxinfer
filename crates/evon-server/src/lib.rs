@@ -1,7 +1,7 @@
 //! Production pure-Rust + Metal HTTP server library for `evonmaxinfer`.
 //!
-//! Exposes OpenAI-compatible inference endpoints backed by [`NativeMetalBackend`]
-//! (`--model-dir`), with optional [`SidecarBackend`] HTTP proxying, `EvonTtftFramework`
+//! Exposes OpenAI-compatible inference endpoints backed by `NativeMetalBackend`
+//! (`--model-dir` on macOS Apple Silicon), with optional [`SidecarBackend`] HTTP proxying, `EvonTtftFramework`
 //! `< 2 s` cold-session startup cartridges (`EVONSNAP` v2), native Tool Calling, SSE streaming,
 //! stateless history circuit breaking, bounded concurrency control with a 2:1 tool-followup
 //! priority queue, multi-user / multi-key SHA-256 authentication, frozen `evonwork-v1` LTS
