@@ -370,6 +370,7 @@ pub struct MoePipelines {
 /// populated together by fused `kernel_evon_moe_route_sort_5np`.
 pub const MOE_GRP_5P_OFF: u64 = 6400;
 
+#[cfg(target_os = "macos")]
 impl MoePipelines {
     /// Compiles Stage 2B-2 MoE pipelines from `evon_moe_iq.metal` and combined persistent MoE source.
     pub fn from_libraries(

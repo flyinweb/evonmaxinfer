@@ -1,6 +1,6 @@
 //! Complete end-to-end pure Rust + Metal Qwen4-35B-A3B (`qwen4exp`) inference engine.
 
-/// Generation controls for [`Qwen4NativeEngine::generate_with_callback`].
+/// Generation controls for `Qwen4NativeEngine::generate_with_callback`.
 #[derive(Debug, Clone)]
 pub struct GenerateOptions {
     /// Maximum new tokens to generate.
@@ -39,7 +39,7 @@ impl Default for GenerateOptions {
     }
 }
 
-/// Statistics returned by [`Qwen4NativeEngine::prefill_tokens`].
+/// Statistics returned by `Qwen4NativeEngine::prefill_tokens`.
 #[derive(Debug, Clone)]
 pub struct PrefillStats {
     /// Next-token logits computed at the final prompt position.
@@ -125,7 +125,7 @@ pub struct PrefixCacheStats {
     pub last_save_ms: f64,
 }
 
-/// Complete generation output and timing telemetry from [`Qwen4NativeEngine`].
+/// Complete generation output and timing telemetry from `Qwen4NativeEngine`.
 #[derive(Debug, Clone)]
 pub struct GenerateOutput {
     /// Generated token IDs (excluding prompt).
