@@ -4787,17 +4787,27 @@ kernel void kernel_evon_qsa_gqa_grouped_s14k_5q_t(
             for (uint qb = 0u; qb < 8u; ++qb) { dk_p[qb] = 0.0h; qk_p[qb] = uchar4(0); }
         }
         for (uint qb = 0u; qb < 8u; ++qb) {
-            threadgroup float4 *dk = (threadgroup float4 *)(my_kv + j * 36u + k0_q4);
+            // v0.1.24 (EXP-034-02): col-major my_kv[32][9] (same 4,608 B SRAM, 14,432 B total)
+            // cuts Phase-1 write bank conflicts 4-way (8/32) -> 2-way (20/32) and drops
+            // transpose=true on simdgroup_load (42/42 16/16 wins dual-host, diff_bits==0).
             const float d = float(dk_p[qb]);
             const uchar4 q4 = qk_p[qb];
-            dk[0] = (k_row != nullptr) ? ((float4(q4 & uchar(0x0Fu)) - 8.0f) * d) : float4(0.0f);
-            dk[4] = (k_row != nullptr) ? ((float4(q4 >> 4u) - 8.0f) * d) : float4(0.0f);
+            const float4 lo = (k_row != nullptr) ? ((float4(q4 & uchar(0x0Fu)) - 8.0f) * d) : float4(0.0f);
+            const float4 hi = (k_row != nullptr) ? ((float4(q4 >> 4u) - 8.0f) * d) : float4(0.0f);
+            my_kv[(k0_q4 + 0u) * 9u + j] = lo.x;
+            my_kv[(k0_q4 + 1u) * 9u + j] = lo.y;
+            my_kv[(k0_q4 + 2u) * 9u + j] = lo.z;
+            my_kv[(k0_q4 + 3u) * 9u + j] = lo.w;
+            my_kv[(k0_q4 + 16u) * 9u + j] = hi.x;
+            my_kv[(k0_q4 + 17u) * 9u + j] = hi.y;
+            my_kv[(k0_q4 + 18u) * 9u + j] = hi.z;
+            my_kv[(k0_q4 + 19u) * 9u + j] = hi.w;
             simdgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint ks = 0u; ks < 32u; ks += 8u) {
                 simdgroup_matrix<float, 8, 8> mq, mk;
                 simdgroup_load(mq, tg_q + (qb * 32u + ks), 260u);
-                simdgroup_load(mk, my_kv + ks, 36u, ulong2(0), true);
+                simdgroup_load(mk, my_kv + ks * 9u, 9u);
                 simdgroup_multiply_accumulate(acc_s, mq, mk, acc_s);
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);

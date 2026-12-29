@@ -6183,11 +6183,19 @@ mod tests {
                 >= 128,
             "LAW-006: 5R paged max_tg must be >= 128"
         );
+        // v0.1.24 (EXP-034-02): Phase-1 col-major my_kv[32][9] keeps identical 14,432 B SRAM
+        // and uses max_tg=512 (4x128) while winning 42/42 16/16 dual-host (-9.3%..-15.5%, db=0).
         assert!(
             qp.qsa_gqa_grouped_s14k_5q
                 .max_total_threads_per_threadgroup()
-                >= 640,
-            "NB-05: 5Q max_tg must be >= 640"
+                >= 512,
+            "EXP-034-02: 5Q max_tg must be >= 512"
+        );
+        assert_eq!(
+            qp.qsa_gqa_grouped_s14k_5q
+                .static_threadgroup_memory_length(),
+            14_432,
+            "EXP-034-02: 5Q static SRAM must stay 14,432 B"
         );
         for nt in [
             1u32, 7u32, 9u32, 15u32, 16u32, 17u32, 23u32, 24u32, 25u32, 31u32, 32u32,

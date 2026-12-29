@@ -13,7 +13,7 @@ body:
     id: hardware
     attributes:
       label: Hardware & macOS / Rust Version
-      placeholder: "M1 Max 64GB, macOS 27.2, rustc 1.94.1"
+      placeholder: "M2 Max 38c/96GB or M1 Pro 14c/16GB, macOS 27.3, rustc 1.94+"
     validations:
       required: true
   - type: textarea

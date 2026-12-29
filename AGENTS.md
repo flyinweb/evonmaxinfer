@@ -4,19 +4,21 @@ This file is the single source of truth for coding agents (Claude Code, Codex, A
 
 ## Mission & Non-Negotiable Invariants
 
-`evonmaxinfer` is a **production Rust + Metal** local inference engine targeting **16 GB Apple Silicon MacBooks** running `Qwen4-35B-A3B` (`MemoryLake-Agent-IQ1`) for `pi-agent` coding workloads.
+`evonmaxinfer` is a **pure Rust + bare-metal Apple Metal 3.2/4** local inference engine and OpenAI-compatible HTTP server targeting **16 GB Apple M1 Pro (`M1Pro14c`)** and **96 GB Apple M2 Max (`M2Max38c`)** running `Qwen4-35B-A3B` (`MemoryLake-Agent-IQ1`).
 
-Every PR **must** preserve these hard invariants:
+Every change **must** preserve these hard invariants on both hosts:
 
 | Invariant | Limit | Enforcement |
 | :--- | :--- | :--- |
-| Physical memory (`Active Core`) | `<= 12.0 GiB` | `evon_core::MemoryBudget::check()` + `evon-server /metrics` |
-| Peak RSS at 80K (`64K + 16K`) | `<= 11.5 GiB` | `experiments/scripts/run_80k_qualified.py` |
-| Swap delta | `0.0 MB` | `mem_watchdog.py` + `proc_pid_rusage` |
-| Greedy parity vs reference | `100%` (`dLP <= 0.002`) | `experiments/scripts/evolve_gate.py` |
-| 64K KLD vs `f16` KV | `KLD <= 0.04`, `top1 = 1.0000` | `experiments/scripts/kv_fidelity_eval.py` |
+| Physical memory (`Active Core`) | `<= 12.0 GiB` | `evon_core::MemoryBudget::check()`, `evon-server /metrics`, all 6 acceptance suites |
+| Swap delta | `0.00 MB` | All 6 acceptance suites (`bench_stage2c3b`, `eval_pi_agent_native`, `profile_stage2c3e`, `eval_longctx_64k`, `bench_stage2c4b_concurrent`, `bench_ttft_harnesses`) |
+| E2E & concurrent greedy parity | `100%` (`12/12` E2E, `4/4+3/3+4/4` conc, `starv=0`, CoW bit-exact) | `bench_stage2c3b`, `bench_stage2c4b_concurrent` |
+| Native `pi-agent` & 64K needle | `12/12` `pi-agent` (`733/852` MTP), `64K` `PASS **91847**` (`mtp=5/5`) | `eval_pi_agent_native`, `eval_longctx_64k` |
+| Turn-1 warm harness TTFT | `12/12 < 2,000 ms`, `diff_bits == 0`, tenant isolation `PASS` | `bench_ttft_harnesses` |
+| Frozen `evonwork-v1` contract | `4/4 PASS` (CLI, `/health`, SSE, `EVONSNAP` v2 resilience, zero permit leaks) | `cargo test -p evon-server --test lts_evonwork_contract` |
 | Coding sampling preset | `presence_penalty == 0.0` | `evon_sampler::CodingAgentSamplingPreset` |
-| Zero warnings | `clippy -D warnings`, `rustdoc -D warnings` | `.github/workflows/ci.yml` |
+| Release doc parity (`PRIN-DOC-SYNC`) | Every release syncs all docs, manifests & links; `0` stale claims / `0` personal home paths | Global-review audit before tagging/pushing `vX.Y.Z` |
+| Zero warnings | `metal -std=metal3.2 -Wall -Wextra -Werror`, `clippy -D warnings`, `rustdoc -D warnings` | `.github/workflows/ci.yml` + `Makefile` |
 
 ## Fast Single-Command Entrypoints (`Makefile`)
 
@@ -28,9 +30,21 @@ make fmt-fix       # Auto-format all crates
 make clippy        # Strict clippy (-D warnings) across all targets
 make test          # Fast workspace unit + integration tests (runs Metal GPU tests on macOS)
 make test-gguf-real # Real 35B GGUF read-only test (requires EVON_MODEL_DIR)
-make metal-check   # Compile-check all .metal shaders with xcrun metal
+make metal-check   # Compile-check all 8 .metal shaders with -std=metal3.2 -Wall -Wextra -Werror
 make doc           # Build API docs with RUSTDOCFLAGS="-D warnings"
 make ci            # Full local CI mirror (fmt + clippy + test + doc + metal-check)
+```
+
+Official pure-Rust dual-host acceptance suites (set `EVON_MODEL_DIR=/path/to/iq1-research-v1`):
+
+```sh
+cargo run --release -p evon-metal --example bench_stage2c3b
+cargo run --release -p evon-metal --example eval_pi_agent_native
+cargo run --release -p evon-metal --example profile_stage2c3e
+cargo run --release -p evon-metal --example eval_longctx_64k
+cargo run --release -p evon-metal --example bench_stage2c4b_concurrent
+cargo run --release -p evon-metal --example bench_ttft_harnesses
+cargo test -p evon-server --test lts_evonwork_contract --locked
 ```
 
 ## Workspace Map (Crate Boundaries)
@@ -39,41 +53,47 @@ Each crate has a single responsibility, small modules, typed `thiserror` errors,
 
 ```text
 crates/
-├── evon-core/     # Config, MemoryBudget (12 GiB cap), DType, HyperHadamard256 & CPU ref math
-├── evon-gguf/     # Zero-copy memmap2 GGUF v3 parser + 64 MiB bounded LRU pread Engram/PLE cache
-├── evon-metal/    # Metal device/pipeline/MTLBinaryArchive wrapper + embedded .metal shaders
-│   └── shaders/   # hyper_hadamard_256.metal, evon_decode_fuse.metal, qsa_selvec.metal
-├── evon-kv/       # Q4_0 block packing w/ HyperHadamard rotation + EVONSNAP NVMe prefix snapshots
+├── evon-core/     # Config, MemoryBudget (12 GiB cap), DType, HyperHadamard256, IQ/K-quant CPU ref math
+├── evon-gguf/     # Zero-copy memmap2 GGUF v3 parser, tokenizer, 64 MiB bounded LRU pread Engram/PLE cache
+├── evon-metal/    # ChipProfile::{M2Max38c, M1Pro14c}, Qwen4NativeEngine, PagedKvGpuPool, 8 .metal shaders
+│   └── shaders/   # hyper_hadamard_256.metal, evon_decode_fuse.metal, qsa_selvec.metal,
+│                  # evon_mega_decode.metal, evon_persistent_decode.metal, evon_moe_iq.metal,
+│                  # evon_qsa_ple.metal, evon_batch.metal
+├── evon-kv/       # Q4_0 block packing w/ HyperHadamard, PagedKvPool (PAGE_TOKENS=64), EVONSNAP v2 (F_NOCACHE)
 ├── evon-sampler/  # ReasoningBudgetSampler (8-gram loop stop), ToolCallCircuitBreaker, edit guards
-└── evon-server/   # axum OpenAI server: queue.rs (2:1 priority), auth.rs (multi-key SHA-256), /metrics
+└── evon-server/   # axum OpenAI server: NativeMetalBackend, EvonTtftFramework, queue.rs, auth.rs, evonwork-v1
+    └── tests/     # lts_evonwork_contract.rs (4/4 frozen contract & EVONSNAP v2 resilience suite)
+docs/
+├── TTFT_FRAMEWORK.md  # Open <2s cold-session TTFT framework design & extension guide
+└── CICD_MIGRATION.md  # Self-hosted M2 Max macOS + Linux Tart VM runner setup & security hardening
 experiments/
-├── manifest.json  # Machine-readable index of all waves, metrics, thresholds, and JSON artifacts
+├── manifest.json  # Machine-readable index of dual-host v0.1.24 metrics, gates, and JSON artifacts
 ├── data/          # Sanitized reproducible benchmark & qualification JSON/JSONL records
-├── scripts/       # Parameterized Python evaluation & parity scripts
-└── REPORT.md      # Full scientific log (Waves 0–9) + post-training recipe
+├── scripts/       # Historical Wave 0–9 Python evaluation & parity scripts (preserved for archive)
+└── REPORT.md      # Pure-Rust dual-host v0.1.24 report + Historical Waves 0–9 M1 Max archive
 ```
 
 ## How to Add or Modify a Metal Kernel (Required Checklist)
 
-1. Implement the exact **CPU reference** in `crates/evon-core/src/ops.rs`.
-2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/`.
-3. Add a Rust wrapper in `crates/evon-metal/src/lib.rs` (keeping non-macOS compilation clean via `cfg(target_os = "macos")`).
-4. Add a **GPU vs CPU parity unit test** in `crates/evon-metal/src/lib.rs` asserting `max_abs_err < 1e-5` (gracefully returning early only when `Device::system_default()` is `None` in headless CI VMs).
-5. Run `make metal-check && make test && make clippy`.
+1. Keep exact CPU reference math in `crates/evon-core/src/ops.rs` (or `iq.rs`/`qwen4.rs`).
+2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/` (`0` new PSOs preferred; preserve `ChipProfile::{M2Max38c, M1Pro14c}` specialization).
+3. Update the Rust launcher in `crates/evon-metal/src/` keeping non-macOS Linux CI compilation clean via `#[cfg(target_os = "macos")]`.
+4. Prove **`diff_bits == 0`** (for bit-exact rewrites) or `max_abs_err < 1e-5` (for new ops) on both M2 Max and M1 Pro, and add GPU parity + `max_tg` occupancy unit tests.
+5. Run `make metal-check && make fmt && make clippy && make doc && make test` and verify all 6 official acceptance suites on both hosts (`swap_delta == 0.00 MB`, `Active Core <= 12.0 GiB`).
 
 ## Forbidden Patterns
 
-- **Never** modify read-only user model directories (e.g., `~/.evoninfer/models/`).
-- **Never** commit personal absolute paths (`/Users/<name>/...`), tokens, API keys, or model weights.
+- **Never** modify read-only user model directories or external sibling repos (e.g., `evonwork`).
+- **Never** modify or delete immutable LTS tag `v0.1.23-lts`, break the `evonwork-v1` contract, or weaken `environment:` (`owner-approval` / `owner-main`) gates in `.github/workflows/*.yml`.
+- **Never** commit personal absolute home paths, tokens, API keys, or model weights.
 - **Never** set `presence_penalty > 0` for coding-agent presets (drops diff accuracy by 15%–20%).
 - **Never** drop OpenAI native tool-calling fields (`tools`, `tool_choice`, `tool_calls`, `tool_call_id`, SSE `delta.tool_calls`) or multimodal `MessageContent::Parts` (`image_url`, `input_audio`, `video_url`, `--mmproj`).
-- **Never** weaken `MemoryBudget`, KLD, or parity thresholds to make a test pass.
+- **Never** weaken `MemoryBudget`, swap, parity, or `64K` needle gates to make a test pass.
 - **Never** leave `unsafe` blocks undocumented — every `unsafe` block requires a `// SAFETY:` comment and `unsafe_op_in_unsafe_fn` is denied workspace-wide.
-- **Never** ignore `httpx` / HTTP proxy pitfalls: bypass proxy for `127.0.0.1` / `localhost` in benchmark scripts.
+- **Never** ignore `httpx` / HTTP proxy pitfalls: bypass proxy for `127.0.0.1` / `localhost` in HTTP clients and scripts.
 
 ## Commit & PR Conventions
 
-- Use **Conventional Commits** (`feat(metal): ...`, `fix(sampler): ...`, `perf(kv): ...`, `docs(experiments): ...`, `chore(ci): ...`).
-- Reference the tracking GitHub Issue (`Refs #N` or `Closes #N`).
+- Use **Conventional Commits** (`feat(metal): ...`, `fix(sampler): ...`, `perf(kv): ...`, `docs: ...`, `chore(ci): ...`).
 - Complete every checkbox in `.github/PULL_REQUEST_TEMPLATE.md`.
 - Keep PRs small, focused, and strictly verified with `make ci`.

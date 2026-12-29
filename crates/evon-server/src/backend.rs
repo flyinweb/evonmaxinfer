@@ -255,7 +255,9 @@ impl InferenceBackend for MockBackend {
     }
 }
 
-/// Production bridge forwarding to the verified Waves 0–9 Metal backend (`no_proxy` localhost).
+/// Optional HTTP proxy backend forwarding to an external OpenAI-compatible server (`no_proxy` localhost).
+///
+/// For native bare-metal Apple Silicon inference, use [`crate::NativeMetalBackend`] (`--model-dir`).
 pub struct SidecarBackend {
     client: reqwest::Client,
     upstream_url: String,

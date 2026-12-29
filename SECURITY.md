@@ -2,9 +2,10 @@
 
 ## Supported Versions
 
-| Version | Supported |
-| :--- | :--- |
-| `0.1.x` (`main`) | Yes |
+| Version | Supported | Notes |
+| :--- | :--- | :--- |
+| `0.1.24` (`main`) | Yes | Current release |
+| `0.1.23-lts` | Yes | Immutable LTS tag (frozen `evonwork-v1` contract) |
 
 ## Reporting a Vulnerability
 
@@ -15,7 +16,9 @@ Please report security issues privately via GitHub Security Advisories on `flyin
 
 ## Hardening Principles
 
-- `evonmaxinfer-server` binds to `127.0.0.1` by default.
+- `evonmaxinfer-server` binds to `127.0.0.1` by default and proxies zero external traffic in native `--model-dir` mode.
 - GGUF parsing validates header magic, version, tensor bounds, and overflow before indexing.
-- NVMe prefix snapshots verify magic bytes, version, and CRC32 checksum before loading.
+- `EVONSNAP` v2 NVMe checkpoints enforce `0o700` directory / `0o600` temp file creation, symlink rejection, pre-allocation size validation, `32 B` model/tokenizer/quant/kv_mode fingerprint verification, `CRC32` integrity checks, and atomic rename with macOS `fcntl(F_NOCACHE, 1)` streaming.
+- API authentication stores pure-Rust SHA-256 digests of `evk_` 256-bit CSPRNG tokens only (`0o600` atomic rename), compares digests in constant time (`subtle`), fails closed on `/admin/*`, and isolates `prompt_cache_key` per tenant.
+- Self-hosted GitHub Actions enforce `environment: owner-main / owner-approval` deployment-review gates, SHA-pinned third-party actions, and least-privilege `permissions:`.
 - `unsafe_op_in_unsafe_fn = "deny"` is enforced across the entire workspace.

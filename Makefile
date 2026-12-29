@@ -28,7 +28,7 @@ metal-check:
 		for f in crates/evon-metal/shaders/*.metal; do \
 			base=$$(basename "$$f" .metal); \
 			echo "Compiling $$f..."; \
-			xcrun -sdk macosx metal -std=metal3.0 -Wall -Wextra -c "$$f" -o "target/metal-check/$$base.air"; \
+			xcrun -sdk macosx metal -std=metal3.2 -Wall -Wextra -Werror -c "$$f" -o "target/metal-check/$$base.air"; \
 		done; \
 		echo "All Metal shaders compiled cleanly."; \
 	else \

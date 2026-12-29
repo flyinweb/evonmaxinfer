@@ -1,25 +1,32 @@
 # EvonMaxInfer
 
-> Production Rust + Metal local inference engine for 16 GB Apple Silicon running Qwen4-35B-A3B (`MemoryLake-Agent-IQ1`) under a hard 12.0 GiB physical-memory budget with 80K context (64K input + 16K output), HyperHadamard-256 Q4 KV rotation, QSA SelectionVector late materialization, built-in `blk.40` MTP speculative decoding, and anti-overthinking `pi-agent` guardrails.
+> Production pure-Rust + bare-metal Apple Metal 3.2/4 local inference engine and OpenAI-compatible HTTP server (`v0.1.24`, frozen `evonwork-v1` LTS contract) for Qwen4-35B-A3B (`MemoryLake-Agent-IQ1`) across 16 GB Apple M1 Pro (`M1Pro14c`) and 96 GB Apple M2 Max (`M2Max38c`) under a hard 12.0 GiB Active Core ceiling, 0.00 MB swap, 80K context (64K input + 16K output), Paged-KV CoW, grafted `blk.40` MTP speculative decoding, and `< 2.0 s` Turn-1 agent TTFT via `EvonTtftFramework` + `EVONSNAP` v2.
 
-## Governance & Agent Guides
-- [AGENTS.md](AGENTS.md): Canonical coding-agent playbook, hard invariants, kernel checklist, and forbidden patterns.
+## Governance, Design & Operations Guides
+- [AGENTS.md](AGENTS.md): Canonical coding-agent playbook, hard invariants, 8-shader map, acceptance suites, and forbidden patterns.
 - [CLAUDE.md](CLAUDE.md): Quick-start pointer for Claude-family coding agents.
-- [ARCHITECTURE.md](ARCHITECTURE.md): Systems design, 12 GiB memory accounting, ADRs, and binary formats.
-- [CONTRIBUTING.md](CONTRIBUTING.md): Branch, PR, and experiment submission standards.
-- [docs/PROJECT_BOARD.md](docs/PROJECT_BOARD.md): Milestones M0–M4 and GitHub Projects v2 setup.
+- [ARCHITECTURE.md](ARCHITECTURE.md): Dual-host system design, 12 GiB memory accounting, and ADRs (`ADR-001`–`ADR-011`).
+- [docs/TTFT_FRAMEWORK.md](docs/TTFT_FRAMEWORK.md): Open `< 2 s` cold-session TTFT framework (`pi-agent`, `deepseek-harness`, `evonwork`), `EVONSNAP` v2 `F_NOCACHE`, and extension APIs.
+- [docs/CICD_MIGRATION.md](docs/CICD_MIGRATION.md): Self-hosted M2 Max macOS + Linux ARM64 Tart VM CI/CD runners and security hardening.
+- [CHANGELOG.md](CHANGELOG.md): Full semantic-version release history (`v0.1.0` through `v0.1.24`, incl. immutable `v0.1.23-lts`).
+- [CONTRIBUTING.md](CONTRIBUTING.md): Branch, PR, and dual-host benchmark submission standards.
 
 ## Crates
-- `crates/evon-core`: `Qwen4Config`, `MemoryBudget`, `DType`, `HyperHadamard256`, `evon_hc_lo_inject_ref`, `evon_deltanet_ba_ref`, `qsa_selvec_ref`.
-- `crates/evon-gguf`: Zero-copy `memmap2` GGUF v3 parser, multi-shard loader, bounded 64 MiB LRU `pread` `EngramPleCache`, Qwen4 n-gram hasher.
-- `crates/evon-metal`: Cross-platform Metal compute wrapper (`metal` crate on macOS, stub on Linux), `MTLBinaryArchive` disk cache, embedded shaders:
-  - `crates/evon-metal/shaders/hyper_hadamard_256.metal` (`kernel_evon_hadamard_256_fwd`, `inv`, `inv_gated`)
-  - `crates/evon-metal/shaders/evon_decode_fuse.metal` (`kernel_evon_hc_lo_inject`, `kernel_evon_deltanet_ba`)
-  - `crates/evon-metal/shaders/qsa_selvec.metal` (`kernel_evon_qsa_selvec`, `evon_sparse_mma_q4_0_nobias`)
-- `crates/evon-kv`: `Q4_0` block packer/unpacker with HyperHadamard-256 rotation, `PrefixSnapshot` (`EVONSNAP` binary format with CRC32 + atomic rename).
-- `crates/evon-sampler`: `ReasoningBudgetSampler` (in-`<think>` 8-gram loop early-exit, UTF-8 safe forcing, re-arm), `ToolCallCircuitBreaker`, `parse_qwen_tool_calls`, `validate_tool_call_against_schema`, `CodingAgentSamplingPreset` (`presence_penalty = 0.0`, verbatim `oldText` guard).
-- `crates/evon-server`: `evonmaxinfer-server` (`axum` + `tokio` + `clap`), `queue.rs` (bounded admission, `429 queue_full` + `Retry-After`, 2:1 tool-followup fast-lane, `503 queue_timeout`, RAII SSE permit guard, graceful shutdown), `auth.rs` (multi-user/multi-key `evk_` SHA-256 digests, constant-time compare, `0o600` persistence, per-key RPM & `max_inflight` quotas, tenant-scoped `prompt_cache_key`), endpoints `/health`, `/v1/models`, `/v1/chat/completions`, `/admin/keys`, `/admin/keys/{id}`, `/admin/usage`, `/metrics` (real macOS `proc_pid_rusage` + queue/auth/tool/multimodal counters).
+- `crates/evon-core`: `Qwen4Config`, `MemoryBudget`, `DType`, `HyperHadamard256`, IQ/K-quant CPU reference math (`evon_hc_lo_inject_ref`, `evon_deltanet_ba_ref`, `qsa_selvec_ref`, `matvec_iq*_ref`, `qsa_attn_step_ref`, `mtp_step_ref`).
+- `crates/evon-gguf`: Zero-copy `memmap2` GGUF v3 parser, multi-shard loader, Qwen4 tokenizer/chat template, bounded 64 MiB LRU `pread` `EngramPleCache`, multimodal n-gram hasher.
+- `crates/evon-metal`: Cross-platform Metal compute wrapper (`metal` crate on macOS, clean stub on Linux), `ChipProfile::{M2Max38c, M1Pro14c}`, multi-view `ShardWeights`/`WeightSource`, `Qwen4NativeEngine`, `ContinuousBatchScheduler`, `PagedKvGpuPool`, and 8 embedded `.metal` shaders:
+  - `crates/evon-metal/shaders/hyper_hadamard_256.metal`
+  - `crates/evon-metal/shaders/evon_decode_fuse.metal`
+  - `crates/evon-metal/shaders/qsa_selvec.metal`
+  - `crates/evon-metal/shaders/evon_mega_decode.metal`
+  - `crates/evon-metal/shaders/evon_persistent_decode.metal`
+  - `crates/evon-metal/shaders/evon_moe_iq.metal`
+  - `crates/evon-metal/shaders/evon_qsa_ple.metal`
+  - `crates/evon-metal/shaders/evon_batch.metal`
+- `crates/evon-kv`: `Q4_0` block packer/unpacker with HyperHadamard-256 rotation, `PagedKvPool` (`PAGE_TOKENS=64` CoW), and `EVONSNAP` v2 streaming NVMe checkpoints (`0o600`, CRC32, `32 B` fingerprint, macOS `F_NOCACHE`).
+- `crates/evon-sampler`: `ReasoningBudgetSampler` (in-`<think>` 8-gram loop early-exit, UTF-8 safe forcing, re-arm), `ToolCallCircuitBreaker`, `parse_qwen_tool_calls`, `validate_tool_call_against_schema`, `CodingAgentSamplingPreset` (`presence_penalty = 0.0`).
+- `crates/evon-server`: `evonmaxinfer-server` (`axum` + `tokio` + `clap`), `NativeMetalBackend` (primary `--model-dir` backend), optional `SidecarBackend`, `EvonTtftFramework` (`pi-agent`, `deepseek-harness`, `evonwork` cartridges + `/v1/ttft/warmup` + `/v1/ttft/status`), `queue.rs` (bounded admission, `429`/`503`, 2:1 tool-followup fast-lane, RAII SSE guards), `auth.rs` (`evk_` SHA-256 digests, `0o600`, per-key quotas, tenant-scoped `prompt_cache_key`), frozen `evonwork-v1` contract (`tests/lts_evonwork_contract.rs`), `/health`, `/v1/models`, `/v1/chat/completions`, `/admin/keys`, `/admin/usage`, `/metrics`.
 
 ## Experiments
-- [experiments/manifest.json](experiments/manifest.json): Machine-readable index of verified datasets, hardware specs, and pass gates.
-- [experiments/REPORT.md](experiments/REPORT.md): Full Waves 0–9 evolution ledger, 64K KLD table, 16-case `pi-agent` accuracy scorecard, 80K qualification, and post-training LoRA recipe.
+- [experiments/manifest.json](experiments/manifest.json): Machine-readable index of verified dual-host `v0.1.24` metrics, hardware specs, hard gates, and JSON artifacts.
+- [experiments/REPORT.md](experiments/REPORT.md): Dual-host `v0.1.24` pure-Rust performance report, evolution milestones (`v0.1.0–v0.1.24`), reproduction commands, and archived historical Waves 0–9 Apple M1 Max reference.

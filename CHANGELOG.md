@@ -2,11 +2,40 @@
 
 All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.24] - 2026-12-29
 
-- Wave 10 Stage 1 tail-fusion kernels: `EVDN` (`kernel_evon_rms_norm_sigmoid_mul` — 30L DeltaNet `RMSNorm + sigmoid(z) *`) and `EVFM` (`kernel_evon_ffn_merge_gated` — 40L FFN `moe + shexp * sigmoid(sg)`) with CPU references in `evon-core`, Metal kernels + live M1 Max GPU parity tests in `evon-metal`, and empirical `321.3 GB/s` bandwidth-ceiling & barrier-count profiling in `experiments/REPORT.md` (`1,909 -> 1,769` dispatches/tok, `42.85 -> 43.18 t/s`, `192/192` parity).
-- Bounded concurrency control and 2:1 tool-followup priority queue (`evon-server::queue`) with fast-fail HTTP `429 queue_full` + `Retry-After`, configurable `--queue-timeout-ms` (`503 queue_timeout`), zero-leak RAII SSE stream permit guards, and graceful `Ctrl-C`/`SIGTERM` shutdown.
-- Multi-user and multi-key API authentication (`evon-server::auth`) with `evk_` 256-bit CSPRNG keys, pure-Rust SHA-256 digest-only storage, constant-time comparison (`subtle`), atomic `0o600` persistence, per-key sliding-window RPM and `max_inflight` quotas, `/admin/keys` & `/admin/usage` endpoints (fail-closed), tenant-isolated `prompt_cache_key` derivation, and Prometheus queue/auth/per-key metrics.
+### Changed
+- **QSA `5Q` Phase-1 Column-Major `my_kv[32][9]` SRAM Layout (`crates/evon-metal/shaders/evon_qsa_ple.metal`, `crates/evon-metal/src/qwen4.rs`, `EXP-034-02`, `0` new PSOs, `diff_bits == 0`)**:
+  - Replaced `my_kv[8][36]` (4-way `float4` WRITE bank conflict on `8/32` banks + transposed `simdgroup_load`) with column-major `my_kv[32][9]` (`stride=9`, 2-way scalar scatter WRITE across `20/32` banks + non-transposed `simdgroup_load(..., 9u)`), keeping `4,608 B` `tg_kv` and `14,432 B` total SRAM identical while keeping Phase-3 `P*V` `float4`-aligned (`stride=36`).
+  - Updated `qwen4.rs` occupancy assertion to match `max_tg >= 512` and exact `static_threadgroup_memory_length() == 14_432`.
+  - Stage-1 16-pair dual-host AB/BA: **42/42 (`16/16`) wins**, `diff_bits == 0` — M2 Max `38c` `-9.34%..-15.52%` (`B=32 p=4K..72K`: `-0.397..-0.603 ms`), M1 Pro `14c` `-10.34%..-11.73%` (`B=32 p=4K..72K`: `-1.085..-1.179 ms`).
+- **Repository-Wide Documentation Overhaul & Permanent Release Doc-Parity Rule (`PRIN-DOC-SYNC`)**:
+  - Rewrote `README.md`, `ARCHITECTURE.md`, `AGENTS.md`, `CLAUDE.md`, `llms.txt`, `CONTRIBUTING.md`, `SECURITY.md`, and `experiments/REPORT.md` to reflect the pure-Rust + bare-metal Metal 3.2/4 dual-host architecture (`M2Max38c` & `M1Pro14c`, `8` `.metal` shaders, `EvonTtftFramework`, `EVONSNAP` v2 `F_NOCACHE`, frozen `evonwork-v1` contract).
+  - Updated `Makefile` (`-std=metal3.2 -Wall -Wextra -Werror`), `docs/CICD_MIGRATION.md`, `docs/TTFT_FRAMEWORK.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/{bug_report,experiment_proposal}.yml`, `experiments/manifest.json` (version `0.1.24`, dual-host hardware + `v0.1.23-lts` & `v0.1.24` artifacts), and doc comments in `crates/evon-server/src/{backend,lib}.rs`.
+  - Enshrined `PRIN-DOC-SYNC` in `AGENTS.md`, `CONTRIBUTING.md`, and `.github/PULL_REQUEST_TEMPLATE.md` so every release updates all docs, manifests, and links to withstand global developer review.
+
+### Removed
+- Deleted obsolete pre-Stage-2 documentation `docs/PROJECT_BOARD.md` and `docs/POST_TRAINING.md` and removed the stale Wave-10-Stage-1 `Unreleased` block in `CHANGELOG.md`.
+
+### Documented Falsifications (`OCC-034-01`, `OCC-034-02`)
+- `OCC-034-01` (`EXP-034-03`): Rejected `qsa_prep_batch` `tpg=64` rewrite — Round-1 `float4` `simd_sum` showed 1-ULP rounding diffs (`1.19e-7..4.77e-7`) + a WAR race; Round-2 `exact_t64` achieved `0` diffs across `160/160` configs but regressed `B=4,8` `+12.3%..+59.6%` (`0/16`) due to 4× strided scalar reads.
+- `OCC-034-02` (`EXP-034-01`): Reverted `M1Pro14c` `5NP` `C2=(4,8,16,8)` at `n_tok=32` after `eval_longctx_64k` (`72,890` tok on Metal 4) shifted needle output `"**91847**" -> "91847"` (`7 tok 5/5 -> 5 tok 4/4`); a `2×2` `{M2Max, M1Pro} × {m2max, m1pro}` matrix isolated the shift strictly to `M1Pro` Metal 4 + `C2(4,8,16,8)`.
+
+### Verified (Dual-Host 4-Leg AB/BA & All 6 Acceptance Suites, ALL 12 `swap_delta == 0.00 MB`)
+- **Apple M2 Max (`38c`, `96 GiB`, Metal 3.2)**:
+  - Idle 4-leg AB/BA steady-state (`B2` vs `A2`): `b32_p4096` `full 77.797 -> 75.418 ms`, `qsa_core 4.871 -> 4.624 ms (-0.247 ms / -5.07%)`; `b1_p64` `11.605 -> 11.595 ms`; `b8_p64` `33.017 -> 32.853 ms`; `b32_p64` `78.043 -> 77.498 ms`.
+  - `bench_stage2c3b`: `12/12` greedy parity, `coding_lru adaptive = 127.31 tok/s`, `tool_call_read adaptive = 121.61 tok/s`, `prefill_4096 = 383.5 tok/s`, `mtp_b1 = 1.886 ms`, `active_core = 10.528 GiB`, `swap_delta = 0.00 MB`.
+  - `eval_pi_agent_native`: `12/12 PASS`, avg `117.73 tok/s` (best `162.31`), `733/852` MTP (`86.0%`), `active_core = 10.035 GiB`, `swap_delta = 0.00 MB`.
+  - `eval_longctx_64k`: **`PASS **91847**`**, `prefill = 363.12 tok/s`, `ttft = 200,733.4 ms (-1.31 s vs v0.1.23-lts)`, **`decode = 100.73 tok/s`**, `mtp=5/5`, `active_core = 10.536 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_stage2c4b_concurrent`: `4/4 + 3/3 + 4/4`, `conc = 79.44 tok/s (1.40x)`, `decode_agg = 132.00 tok/s (1.69x)`, `starv=0`, `cow=true`, `active_core = 11.719 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_ttft_harnesses`: `12/12 PASS`, `warm = 378.5..927.6 ms` (up to `36.88x`), `db=0`, `tenant_iso=PASS`, `active_core = 10.548 GiB`, `swap_delta = 0.00 MB`.
+- **Apple M1 Pro (`14c`, `16 GiB`, Metal 4)**:
+  - 4-leg AB/BA (`A1/A2` vs `B1/B2`, swap unchanged `1627.62M -> 1627.62M`): **`b32_p4096` `full 173.313 -> 172.131 ms (-1.183 ms / -0.68%)`, `qsa_core 11.252 -> 10.118 ms (-1.134 ms / -10.08%)`**; `b1_p64 21.296/22.113 -> 21.776/22.137 ms`; `b8_p64 63.530/63.681 -> 63.809/63.518 ms`; `b32_p64 163.437/163.495 -> 163.418/163.442 ms`.
+  - `bench_stage2c3b`: `12/12` greedy parity, `coding_lru adaptive = 56.76 tok/s`, `tool_call_read adaptive = 61.88 tok/s`, `prefill_4096 = 183.4 tok/s`, `mtp_b1 = 3.676 ms`, `active_core = 10.523 GiB`, `swap_delta = 0.00 MB`.
+  - `eval_pi_agent_native`: `12/12 PASS`, avg `55.17 tok/s` (best `67.81`), `733/852` MTP (`86.0%`), `active_core = 10.031 GiB`, `swap_delta = 0.00 MB`.
+  - `eval_longctx_64k`: **`PASS **91847**`**, `prefill = 177.58 tok/s`, **`ttft = 410,468.8 ms (-2.71 s vs v0.1.23-lts)`**, `decode = 30.25 tok/s`, `mtp=5/5`, `active_core = 10.530 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_stage2c4b_concurrent`: `4/4 + 3/3 + 4/4`, `conc = 38.33 tok/s (1.42x)`, `decode_agg = 67.90 tok/s (1.70x)`, `starv=0`, `cow=true`, `active_core = 10.480 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_ttft_harnesses`: `12/12 PASS`, `warm = 763.1..1,796.2 ms` (up to `38.00x`), `db=0`, `tenant_iso=PASS`, `active_core = 10.540 GiB`, `swap_delta = 0.00 MB`.
 
 ## [0.1.23-lts] - 2026-12-29
 

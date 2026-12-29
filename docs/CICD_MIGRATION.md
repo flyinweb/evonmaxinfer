@@ -6,6 +6,7 @@ All repository CI/CD workflows for `flyinweb/evonmaxinfer` run on self-hosted ru
 
 ## Security Hardening
 - **Fork PR approval policy**: Enforced as `all_external_contributors` on GitHub (`repos/flyinweb/evonmaxinfer/actions/permissions/fork-pr-contributor-approval`), so every external contributor PR requires explicit maintainer approval before any workflow can run.
+- **Deployment-review environment gates**: All 5 self-hosted jobs require GitHub `environment:` protection (`owner-approval` on `bench-gate.yml` and `release.yml`; `owner-main` for non-forced pushes to `main` by the repository owner and `owner-approval` otherwise on all 3 `ci.yml` jobs).
 - **SHA-pinned third-party Actions**: All workflow `uses:` references are pinned to immutable 40-character commit SHAs (`actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`, `softprops/action-gh-release`).
 - **Least-privilege permissions**: `.github/workflows/ci.yml` and `.github/workflows/bench-gate.yml` declare `permissions: { contents: read }`; only `.github/workflows/release.yml` declares `contents: write`.
 - **Untrusted fork isolation**: `check-linux-fork-pr` runs on GitHub-hosted `ubuntu-latest` rather than self-hosted local runners.
@@ -82,6 +83,6 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 mkdir -p target/metal-check
 for f in crates/evon-metal/shaders/*.metal; do
   base=$(basename "$f" .metal)
-  xcrun -sdk macosx metal -std=metal3.2 -Wall -Wextra -c "$f" -o "target/metal-check/$base.air"
+  xcrun -sdk macosx metal -std=metal3.2 -Wall -Wextra -Werror -c "$f" -o "target/metal-check/$base.air"
 done
 ```
