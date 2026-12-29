@@ -8,6 +8,48 @@ All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepacha
 - Bounded concurrency control and 2:1 tool-followup priority queue (`evon-server::queue`) with fast-fail HTTP `429 queue_full` + `Retry-After`, configurable `--queue-timeout-ms` (`503 queue_timeout`), zero-leak RAII SSE stream permit guards, and graceful `Ctrl-C`/`SIGTERM` shutdown.
 - Multi-user and multi-key API authentication (`evon-server::auth`) with `evk_` 256-bit CSPRNG keys, pure-Rust SHA-256 digest-only storage, constant-time comparison (`subtle`), atomic `0o600` persistence, per-key sliding-window RPM and `max_inflight` quotas, `/admin/keys` & `/admin/usage` endpoints (fail-closed), tenant-isolated `prompt_cache_key` derivation, and Prometheus queue/auth/per-key metrics.
 
+## [0.1.21] - 2026-12-29
+
+### Changed
+- **`blk.40` MTP & 40L Shared-Expert Sub-Op Optimizations (`evon_batch.metal`, `batch.rs`, `0` new Metal PSOs, `diff_bits == 0`)**:
+  - Upgraded `hc_down_q4_k_batch` `b1` to `NR0=2` (`max_tg=704`): Stage-1 16-pair AB/BA **`-0.0310 ms (-22.88%, 16/16)`** M2 Max / **`-0.0717 ms (-29.45%, 16/16)`** M1 Pro.
+  - Upgraded `kernel_evon_ffn_router_shexp_batch_t<BT>` (`blk.40` `Q4_K` & target 40L `Q8_0`) to single-pass interleaved `wg_shexp`/`wu_shexp` with decoupled `sg_g == 768` gate (`max_tg`: `blk.40` `448->832`, 40L `Q8_0` `1024`):
+    - `blk.40 router_shexp_q4k (x8)`: **`-0.1206 ms (-56.66%, 16/16)`** M2 Max / **`-0.1689 ms (-51.55%, 16/16)`** M1 Pro.
+    - `40L rs_q80 sg768` `B=1/2/3/6`: M2 Max **`-1.39% / -9.07% / -19.77% / -25.53%`** (`15..16/16`), M1 Pro **`-6.37% / -15.90% / -15.99% / -19.93%`** (`16/16`).
+  - Upgraded `ffn_shexp_down_q4_k_batch` `b1` to `NR0=2` (`max_tg 512->768`): **`-0.0289 ms (-36.77%, 16/16)`** M2 Max / **`-0.2340 ms (-42.17%, 16/16)`** M1 Pro.
+  - Reordered `blk.40` QSA Step 3 launches small-first: `B=1/2/3` **`-9.16% / -8.60% / -12.76%`** M2 Max / **`-4.56% / -8.60% / -9.03%`** M1 Pro (`16/16`).
+  - *Note*: R1 (`run_id=2529`) missed the interleaved `wg_shexp`/`wu_shexp` single-pass loop and patched `encode_mm_bf16_scalar` instead of `encode_mm` (`n_tok 2..=8`); both fixed cleanly in R2 (`run_id=2530` gates passed).
+- **BF16 `qsa_idx` Dispatch Routing (`crates/evon-metal/src/batch.rs`, `0` net new PSOs, `diff_bits == 0`)**:
+  - Routed `n_tok >= 2` (`2..=8`) to `mm_bf16_f32_nr4_bt4` inside `encode_mm`, while keeping `mm_bf16_f32` for `B=1` (Stage-1 `B=1` `nr4_bt4` regressed `+30.60%` M2 Max / `+44.35%` M1 Pro, `0/16`, `OCC-031-03`).
+  - Stage-1 `10L qsa_idx` `B=2/3/4/6/8`: M2 Max **`-10.95%..-52.43%`**, M1 Pro **`-6.21%..-48.67%`** (`16/16`).
+  - `profile_stage2c3e` `b8_p64` `qsa_idx`: M2 Max `0.244 -> 0.125 ms (-48.8%)` (`b8_p4096`: `0.242 -> 0.139 ms`, `-42.4%` raw), M1 Pro `0.673 -> 0.347 ms (-48.4%)`. *(Note: untouched `n_tok >= 9` `b32_p64/b32_p4096 qsa_idx` ticked up `+24.8%/+27.6%` in profile; re-check idle in `v0.1.22`.)*
+- **Chip-Specialized `5N/5O/5P` MoE Crossover (`crates/evon-metal/src/moe.rs`, `FRN-018`)**:
+  - Lowered `moe_5np_min_n_tok(M2Max38c)` to `10` (Stage-1 `40L` `B=10`: `zipf -0.674 ms [-5.42%, 16/16]`, `uniform -0.106 ms [-0.84%, 14/16]`; `B=6` regressed `+0.502/+1.054 ms`, `0/16`).
+  - Kept `M1Pro14c` at `12` in this frozen binary; Stage-1 `M1 Pro 14c` discovery queued as `FRN-021` for `v0.1.22` (`zipf B=6..12 -1.91..-6.01 ms [-9.57%..-16.05%, 16/16]`, `uniform -0.30..-1.55 ms [16/16]`).
+- **Regression Guards (`crates/evon-metal/src/batch.rs`)**:
+  - Added `v0121_cross_batch_parity()` and updated `max_tg` occupancy guards (`hc_down_q4k`, `router_shexp_q4k`, `40L rs_q80`, `shexp_dn_q4k`).
+
+### Documented Falsifications (`OCC-031-01..03`, `LAW-043`)
+- `OCC-031-01`: `mtp_eh_proj_batch` `nr1_h4` / `nr2` rejected (`max_tg=384`): M2 Max `+17.49% / +110.92% (0/16)`, M1 Pro `-0.55% (11/16) / +107.95% (0/16)`.
+- `OCC-031-02` / `LAW-043` (`FRN-002` `KILLED`): `Q5_K` (`465 MB`) & `Q4_K` (`570 MB`) `mma32_b8` `packed_float4` (`S_w=33, S_x=9`, `5,376 B`) regressed on both Apple8 M2 Max (`Q5_K v2a +16.15..+17.09%`, `v2b +1.91..+2.04%`, `Q4_K v2 +2.77..+2.90%`) and Apple7 M1 Pro (`Q5_K v2a +13.48..+13.98%`, `v2b +2.13..+2.31%`, `Q4_K v2 +3.11..+3.19%`, `0/16`); hoist-only `v1c_u16_36` saved up to `-0.0324 ms` (M1 Pro `Q5_K B=8`, `4.6x` below the `0.15 ms` OCCAM gate).
+- `OCC-031-03`: Kept `mm_bf16_f32` for `B=1` (`nr4_bt4` regresses `+30.60%` M2 Max / `+44.35%` M1 Pro, `0/16`).
+
+### Verified (Dual-Host 4-Leg `v0.1.20` vs `v0.1.21` AB/BA & 6-Suite Acceptance, ALL `v0.1.21` `swap_delta == 0.00 MB`)
+*(Note: on M1 Pro, the cold baseline `v0.1.20` `e2e_v20_a1` leg saw `swap_delta=82.31 MB` and `e2e_v20_a2` saw `4.75 MB`; every `v0.1.21` run across E2E/PI/64K/concurrent/TTFT had `swap_delta == 0.00 MB`.)*
+- **Apple M2 Max (`38c`, `96 GB`, Metal 3.2)**:
+  - `eval_pi_agent_native`: **`12/12` task wins**, mean `112.83 -> 116.87 tok/s` (**`+4.04 tok/s`, `+3.58%`**), best `tool_edit_verbatim 149.28 tok/s`, `733/852` MTP (`86.0%`), `active_core = 10.035 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_stage2c3b`: `48/48` greedy parity, `pos_64 bat_b1 11.999 -> 11.806 ms (-1.60%)`, `pos_64 bat_b3 22.400 -> 21.094 ms (-5.83%)`, `pos_64 mtp_b1 1.895 -> 1.792 ms (-5.46%)`, `ctx_64k bat_b3 24.869 -> 24.183 ms (-2.76%)`. *(Note: raw 12-case workload mean `99.84 -> 97.37 tok/s` due to cool-start burst in `A1` `reasoning_low k1=110.0` vs `A2=83.3 / B1=88.4`; `profile_stage2c3e` ran under host `load=2.61..2.90` inflating `gap_ms`.)*
+  - `eval_longctx_64k`: `PASS **91847**`, `prefill = 370.1 tok/s`, `ttft = 196,930.7 ms`, `decode = 100.24 tok/s (+7.02 vs v0.1.20)`, `mtp=5/5`, `active_core = 10.536 GiB`.
+  - `bench_stage2c4b_concurrent`: `4/4 + 3/3 + 4/4`, `0` starvation, `conc = 76.68 tok/s (1.32x)`, `decode_agg = 129.61 tok/s (1.62x)`, `active_core = 11.718 GiB`.
+  - `bench_ttft_harnesses`: **`12/12 PASS`**, `db=0`, `warm = 379.2..936.6 ms`, `tenant_scope_isolation PASS`, `active_core = 10.548 GiB`, `nvme_mb = 1823.0 MB`, `reopen_idx = 2.38 ms`.
+- **Apple M1 Pro (`14c`, `16 GB` hard ceiling, Metal 4)**:
+  - `eval_pi_agent_native`: **`12/12` task wins**, mean `55.15 -> 60.17 tok/s` (**`+5.02 tok/s`, `+9.11%`**), best `tool_edit_verbatim 69.59 tok/s`, `733/852` MTP (`86.0%`), `active_core = 10.031 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_stage2c3b`: `48/48` greedy parity, **`9/12` workload wins (`49.02 -> 49.93 tok/s`, `+1.86%`)**, `pos_64 mtp_b1 3.719 -> 3.671 ms (-1.30%)`, `pos_64 bat_b3 41.915 -> 41.270 ms (-1.54%)`, `ctx_64k bat_b3 44.738 -> 44.103 ms (-1.42%)`.
+  - `profile_stage2c3e`: `b8_p64` full `67.264 -> 65.953 ms (-1.311 ms, -1.95%)`, `router+shexp 4.675 -> 3.933 ms (-15.9%)`, `qsa_idx 0.673 -> 0.347 ms (-48.4%)`.
+  - `eval_longctx_64k`: `PASS **91847**`, `prefill = 176.5 tok/s`, `ttft = 413,060.9 ms`, `decode = 31.36 tok/s`, `mtp=5/5`, `active_core = 10.531 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_stage2c4b_concurrent`: `4/4 + 3/3 + 4/4`, `0` starvation, `conc = 38.38 tok/s (1.42x)`, `decode_agg = 68.28 tok/s (1.71x)`, `ITL min=137.2 med=140.9 max=160.0 ms`, `cow_fork=(16->3, rc=3/1, bit_exact=true)`, `active_core = 10.481 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_ttft_harnesses`: **`12/12 PASS`**, `db=0`, `warm = 803.5..1,825.0 ms`, `tenant_scope_isolation PASS`, `active_core = 10.540 GiB`, `swap_delta = 0.00 MB`, `nvme_mb = 1823.0 MB`, `reopen_idx = 2.85 ms`.
+
 ## [0.1.20] - 2026-12-29
 
 ### Changed

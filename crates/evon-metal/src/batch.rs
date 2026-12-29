@@ -668,7 +668,11 @@ mod macos {
             let (pso, gx, gy, tpg) = if is_q4k {
                 (
                     &self.hc_down_q4_k_batch,
-                    u64::from(total_n),
+                    if args.n_tok == 1 {
+                        u64::from(total_n.div_ceil(2))
+                    } else {
+                        u64::from(total_n)
+                    },
                     u64::from(args.n_tok.div_ceil(8)),
                     256u64,
                 )
@@ -898,6 +902,13 @@ mod macos {
                     1u64,
                     256u64,
                 )
+            } else if std::ptr::eq(pso, &self.mm_bf16_f32) && (2..=8).contains(&n_tok) {
+                (
+                    &self.mm_bf16_f32_nr4_bt4,
+                    u64::from(n.div_ceil(16)),
+                    u64::from(n_tok.div_ceil(4)),
+                    128u64,
+                )
             } else {
                 (
                     pso,
@@ -943,7 +954,7 @@ mod macos {
                 n,
                 _pad: 0,
             };
-            let (pso, gx, gy) = if n_tok >= 4 {
+            let (pso, gx, gy) = if n_tok >= 2 {
                 (
                     &self.mm_bf16_f32_nr4_bt4,
                     u64::from(n.div_ceil(16)),
@@ -1065,10 +1076,7 @@ mod macos {
                 return;
             }
             let (pso, gy) = if is_q4k {
-                (
-                    &self.ffn_router_shexp_q4_k_batch,
-                    u64::from(args.n_tok.div_ceil(8)),
-                )
+                (&self.ffn_router_shexp_q4_k_batch, u64::from(args.n_tok))
             } else {
                 match args.n_tok {
                     1 => (&self.ffn_router_shexp_b1, 1u64),
@@ -1078,7 +1086,7 @@ mod macos {
                     _ => (&self.ffn_router_shexp_b8, u64::from(args.n_tok.div_ceil(8))),
                 }
             };
-            let total_sgs = args.n_expert + args.n_ff_shexp;
+            let total_sgs = args.n_expert + args.n_ff_shexp + 1;
             enc.set_compute_pipeline_state(pso);
             enc.set_bytes(
                 0,
@@ -1141,13 +1149,14 @@ mod macos {
                 enc.dispatch_thread_groups(MTLSize::new(gx, 1, 1), MTLSize::new(128, 1, 1));
                 return;
             }
-            let (pso, gy) = if is_q4k {
+            let (pso, gx, gy) = if is_q4k {
                 (
                     &self.ffn_shexp_down_q4_k_batch,
-                    u64::from(args.n_tok.div_ceil(8)),
+                    u64::from(args.n_embd.div_ceil(8)),
+                    u64::from(args.n_tok),
                 )
             } else {
-                match args.n_tok {
+                let (p, g) = match args.n_tok {
                     1 => (&self.ffn_shexp_down_q8_0_b1, 1u64),
                     2 => (&self.ffn_shexp_down_q8_0_b2, 1u64),
                     3 => (&self.ffn_shexp_down_q8_0_b3, 1u64),
@@ -1156,7 +1165,8 @@ mod macos {
                         &self.ffn_shexp_down_q8_0_b8,
                         u64::from(args.n_tok.div_ceil(8)),
                     ),
-                }
+                };
+                (p, u64::from(args.n_embd.div_ceil(4)), g)
             };
             enc.set_compute_pipeline_state(pso);
             enc.set_bytes(
@@ -1168,10 +1178,7 @@ mod macos {
             enc.set_buffer(2, Some(shexp_mid.0), shexp_mid.1);
             enc.set_buffer(3, Some(shexp_gate.0), shexp_gate.1);
             enc.set_buffer(4, Some(blk_out.0), blk_out.1);
-            enc.dispatch_thread_groups(
-                MTLSize::new(u64::from(args.n_embd.div_ceil(4)), gy, 1),
-                MTLSize::new(128, 1, 1),
-            );
+            enc.dispatch_thread_groups(MTLSize::new(gx, gy, 1), MTLSize::new(128, 1, 1));
         }
 
         pub fn encode_moe_route_top8_batch(
@@ -2969,13 +2976,13 @@ mod macos {
                         dtype: desc.moe_gate_dtype,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    // v0.1.15: MonoMoE 5N/5O/5P extended 24..=32 -> 12..=32
-                    // (cold 40L zipf_code -1.049..-3.801 ms 16/16; uniform -0.097..-1.723 ms 11..16/16).
-                    let use_5n_gu = (12..=32).contains(&n_tok)
+                    // v0.1.21 (FRN-018): chip-profile-aware MonoMoE 5N/5O/5P threshold (10 M2Max38c, 12 M1Pro14c).
+                    let min_5np = crate::moe::moe_5np_min_n_tok(ctx.chip_profile());
+                    let use_5n_gu = (min_5np..=32).contains(&n_tok)
                         && top_k_exp == 8
                         && n_expert <= 256
                         && matches!(desc.moe_gate_dtype, 16 | 19 | 29);
-                    let use_5p_dn = (12..=32).contains(&n_tok)
+                    let use_5p_dn = (min_5np..=32).contains(&n_tok)
                         && top_k_exp == 8
                         && n_expert <= 256
                         && desc.n_ff_exp == 512
@@ -3692,17 +3699,29 @@ mod macos {
             let last_hc_off = (last_b * 8192 * 4) as u64;
             let last_inj_off = (last_b * 4 * 4) as u64;
 
+            // v0.1.21 (EXP-031-01e): small-first launch order so small TGs avoid tail-blocking behind attn_q.
+            bt.encode_mm(
+                enc,
+                &bt.mm_bf16_f32,
+                false,
+                nt,
+                2048,
+                128,
+                weights.weight_slice(mtp.idx_k_off),
+                (&mb.mixed, 0),
+                (&mb.idx_k_raw, 0),
+            );
             if compute_last_logits {
                 bt.encode_mm(
                     enc,
-                    &bt.mm_q4_k_f32,
+                    &bt.mm_bf16_f32,
                     false,
                     1,
                     2048,
-                    8192,
-                    weights.weight_slice(mtp.attn_q_off),
+                    512,
+                    weights.weight_slice(mtp.idx_q_off),
                     (&mb.mixed, last_mixed_off),
-                    (&mb.q_full, last_qfull_off),
+                    (&mb.idx_q_raw, last_idxq_off),
                 );
             }
             bt.encode_mm(
@@ -3730,27 +3749,16 @@ mod macos {
             if compute_last_logits {
                 bt.encode_mm(
                     enc,
-                    &bt.mm_bf16_f32,
+                    &bt.mm_q4_k_f32,
                     false,
                     1,
                     2048,
-                    512,
-                    weights.weight_slice(mtp.idx_q_off),
+                    8192,
+                    weights.weight_slice(mtp.attn_q_off),
                     (&mb.mixed, last_mixed_off),
-                    (&mb.idx_q_raw, last_idxq_off),
+                    (&mb.q_full, last_qfull_off),
                 );
             }
-            bt.encode_mm(
-                enc,
-                &bt.mm_bf16_f32,
-                false,
-                nt,
-                2048,
-                128,
-                weights.weight_slice(mtp.idx_k_off),
-                (&mb.mixed, 0),
-                (&mb.idx_k_raw, 0),
-            );
             if compute_last_logits {
                 bm(
                     enc,
@@ -5402,12 +5410,13 @@ mod macos {
                     dtype: desc.moe_gate_dtype,
                     expert_bytes: desc.moe_gate_exp_bytes,
                 };
-                // v0.1.15: MonoMoE 5N/5O/5P extended 24..=32 -> 12..=32.
-                let use_5n_gu = (12..=32).contains(&n_tok)
+                // v0.1.21 (FRN-018): chip-profile-aware MonoMoE 5N/5O/5P threshold (10 M2Max38c, 12 M1Pro14c).
+                let min_5np = crate::moe::moe_5np_min_n_tok(ctx.chip_profile());
+                let use_5n_gu = (min_5np..=32).contains(&n_tok)
                     && top_k_exp == 8
                     && n_expert <= 256
                     && matches!(desc.moe_gate_dtype, 16 | 19 | 29);
-                let use_5p_dn = (12..=32).contains(&n_tok)
+                let use_5p_dn = (min_5np..=32).contains(&n_tok)
                     && top_k_exp == 8
                     && n_expert <= 256
                     && desc.n_ff_exp == 512
@@ -6023,7 +6032,7 @@ mod tests {
         let sm_b = dev.new_buffer(4 * 512 * 4, opts);
         let cb_r = ctx.queue().new_command_buffer();
         let e_r = cb_r.new_compute_command_encoder();
-        let r_sgs = r_args.n_expert + r_args.n_ff_shexp;
+        let r_sgs = r_args.n_expert + r_args.n_ff_shexp + 1;
         e_r.set_compute_pipeline_state(&bt.ffn_router_shexp_b8);
         e_r.set_bytes(
             0,
@@ -6366,6 +6375,35 @@ mod tests {
             bt.mm_q4_k_nr2h[4].max_total_threads_per_threadgroup() >= 512,
             "v0.1.20 M3_reg_split: q4_k_nr2h_b6 max_tg must stay >= 512"
         );
+        // v0.1.21 (EXP-031-01): max_tg occupancy floors for blk.40 Q4_K fast-paths.
+        assert!(
+            bt.ffn_router_shexp_q4_k_batch
+                .max_total_threads_per_threadgroup()
+                >= 768,
+            "v0.1.21 EXP-031-01b: ffn_router_shexp_q4_k_batch max_tg must stay >= 768"
+        );
+        assert!(
+            bt.ffn_shexp_down_q4_k_batch
+                .max_total_threads_per_threadgroup()
+                >= 704,
+            "v0.1.21 EXP-031-01d: ffn_shexp_down_q4_k_batch max_tg must stay >= 704"
+        );
+        assert!(
+            bt.hc_down_q4_k_batch.max_total_threads_per_threadgroup() >= 704,
+            "v0.1.21 EXP-031-01c: hc_down_q4_k_batch max_tg must stay >= 704"
+        );
+        for (nm, pso) in [
+            ("b1", &bt.ffn_router_shexp_b1),
+            ("b2", &bt.ffn_router_shexp_b2),
+            ("b3", &bt.ffn_router_shexp_b3),
+            ("b4", &bt.ffn_router_shexp_b4),
+            ("b8", &bt.ffn_router_shexp_b8),
+        ] {
+            assert!(
+                pso.max_total_threads_per_threadgroup() >= 1024,
+                "v0.1.21 EXP-031-01a: ffn_router_shexp_{nm} max_tg must stay >= 1024"
+            );
+        }
         {
             let args_b1 = EvbMmArgs {
                 n_tok: 1,
@@ -6838,5 +6876,247 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn v0121_cross_batch_parity() {
+        let ctx = EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        let opts = MTLResourceOptions::StorageModeShared;
+
+        // Deterministic PRNG helpers
+        let mut seed = 0x51A7_0121_u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as u32
+        };
+        let make_f32 = |n: usize, next_u32: &mut dyn FnMut() -> u32| {
+            let v: Vec<f32> = (0..n)
+                .map(|_| ((next_u32() & 0xFFFF) as f32 / 65535.0) - 0.5)
+                .collect();
+            dev.new_buffer_with_data(v.as_ptr().cast(), (n * 4) as u64, opts)
+        };
+        let make_q4k = |rows: usize, k: usize, next_u32: &mut dyn FnMut() -> u32| {
+            let nb = k / 256;
+            let mut b = vec![0u8; rows * nb * 144];
+            for blk in b.chunks_exact_mut(144) {
+                blk[0..2].copy_from_slice(&0x2C00u16.to_le_bytes()); // d = 0.0625
+                blk[2..4].copy_from_slice(&0x2400u16.to_le_bytes()); // dmin = 0.015625
+                for byte in &mut blk[4..] {
+                    *byte = (next_u32() & 0xFF) as u8;
+                }
+            }
+            dev.new_buffer_with_data(b.as_ptr().cast(), b.len() as u64, opts)
+        };
+        let make_bf16 = |n: usize, next_u32: &mut dyn FnMut() -> u32| {
+            let v: Vec<u16> = (0..n)
+                .map(|_| {
+                    let f = ((next_u32() & 0xFFFF) as f32 / 65535.0) - 0.5;
+                    (f.to_bits() >> 16) as u16
+                })
+                .collect();
+            dev.new_buffer_with_data(v.as_ptr().cast(), (n * 2) as u64, opts)
+        };
+        let run_cb = |f: &dyn Fn(&metal::ComputeCommandEncoderRef)| {
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            f(enc);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+        };
+        let assert_eq_bits = |label: &str, a: &metal::Buffer, b: &metal::Buffer, n: usize| unsafe {
+            let sa = std::slice::from_raw_parts(a.contents().cast::<u32>(), n);
+            let sb = std::slice::from_raw_parts(b.contents().cast::<u32>(), n);
+            let db = sa.iter().zip(sb.iter()).filter(|(x, y)| x != y).count();
+            assert_eq!(db, 0, "v0121 {label} diff_bits={db}");
+        };
+
+        // 1. hc_down_q4_k_batch: nt=1 (NR0=2 fast-path) vs nt=2 tok0
+        let w_hc = make_q4k(260, 8192, &mut next_u32);
+        let x_hc = make_f32(2 * 8192, &mut next_u32);
+        let lo1 = dev.new_buffer(256 * 4, opts);
+        let inj1 = dev.new_buffer(4 * 4, opts);
+        let lo2 = dev.new_buffer(2 * 256 * 4, opts);
+        let inj2 = dev.new_buffer(2 * 4 * 4, opts);
+        run_cb(&|enc| {
+            bt.encode_hc_down_batch(
+                enc,
+                true,
+                &EvbHcDownArgs {
+                    n_tok: 1,
+                    hc_dim: 8192,
+                    n_lo: 256,
+                    hc_mult: 4,
+                    has_inject: 1,
+                    inv_hc: 0.25,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (&w_hc, 0),
+                (&x_hc, 0),
+                (&lo1, 0),
+                (&inj1, 0),
+            );
+            bt.encode_hc_down_batch(
+                enc,
+                true,
+                &EvbHcDownArgs {
+                    n_tok: 2,
+                    hc_dim: 8192,
+                    n_lo: 256,
+                    hc_mult: 4,
+                    has_inject: 1,
+                    inv_hc: 0.25,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (&w_hc, 0),
+                (&x_hc, 0),
+                (&lo2, 0),
+                (&inj2, 0),
+            );
+        });
+        assert_eq_bits("hc_down_q4k_lo", &lo1, &lo2, 256);
+        assert_eq_bits("hc_down_q4k_inj", &inj1, &inj2, 4);
+
+        // 2. ffn_router_shexp_q4_k_batch: nt=1 vs nt=2 tok0 (decoupled sg_g==768)
+        let w_r = make_f32(256 * 2048, &mut next_u32);
+        let w_sg = make_f32(2048, &mut next_u32);
+        let w_g = make_q4k(512, 2048, &mut next_u32);
+        let w_u = make_q4k(512, 2048, &mut next_u32);
+        let x_rs = make_f32(2 * 2048, &mut next_u32);
+        let rl1 = dev.new_buffer(256 * 4, opts);
+        let sg1 = dev.new_buffer(4, opts);
+        let sm1 = dev.new_buffer(512 * 4, opts);
+        let rl2 = dev.new_buffer(2 * 256 * 4, opts);
+        let sg2 = dev.new_buffer(2 * 4, opts);
+        let sm2 = dev.new_buffer(2 * 512 * 4, opts);
+        run_cb(&|enc| {
+            bt.encode_ffn_router_shexp_batch(
+                enc,
+                true,
+                &EvbRouterShexpArgs {
+                    n_tok: 1,
+                    n_embd: 2048,
+                    n_expert: 256,
+                    n_ff_shexp: 512,
+                },
+                (&w_r, 0),
+                (&w_sg, 0),
+                (&w_g, 0),
+                (&w_u, 0),
+                (&x_rs, 0),
+                (&rl1, 0),
+                (&sg1, 0),
+                (&sm1, 0),
+            );
+            bt.encode_ffn_router_shexp_batch(
+                enc,
+                true,
+                &EvbRouterShexpArgs {
+                    n_tok: 2,
+                    n_embd: 2048,
+                    n_expert: 256,
+                    n_ff_shexp: 512,
+                },
+                (&w_r, 0),
+                (&w_sg, 0),
+                (&w_g, 0),
+                (&w_u, 0),
+                (&x_rs, 0),
+                (&rl2, 0),
+                (&sg2, 0),
+                (&sm2, 0),
+            );
+        });
+        assert_eq_bits("router_shexp_q4k_rl", &rl1, &rl2, 256);
+        assert_eq_bits("router_shexp_q4k_sg", &sg1, &sg2, 1);
+        assert_eq_bits("router_shexp_q4k_sm", &sm1, &sm2, 512);
+
+        // 3. ffn_shexp_down_q4_k_batch: nt=1 vs nt=2 tok0 (NR0=2)
+        let w_d = make_q4k(2048, 512, &mut next_u32);
+        let mid_d = make_f32(2 * 512, &mut next_u32);
+        let g_d = make_f32(2, &mut next_u32);
+        let bo1 = dev.new_buffer(2048 * 4, opts);
+        let bo2 = dev.new_buffer(2 * 2048 * 4, opts);
+        run_cb(&|enc| {
+            bt.encode_ffn_shexp_down_batch(
+                enc,
+                true,
+                &EvbRouterShexpArgs {
+                    n_tok: 1,
+                    n_embd: 2048,
+                    n_expert: 256,
+                    n_ff_shexp: 512,
+                },
+                (&w_d, 0),
+                (&mid_d, 0),
+                (&g_d, 0),
+                (&bo1, 0),
+            );
+            bt.encode_ffn_shexp_down_batch(
+                enc,
+                true,
+                &EvbRouterShexpArgs {
+                    n_tok: 2,
+                    n_embd: 2048,
+                    n_expert: 256,
+                    n_ff_shexp: 512,
+                },
+                (&w_d, 0),
+                (&mid_d, 0),
+                (&g_d, 0),
+                (&bo2, 0),
+            );
+        });
+        assert_eq_bits("shexp_down_q4k", &bo1, &bo2, 2048);
+
+        // 4. mm_bf16_f32 (nt=1) vs mm_bf16_f32_nr4_bt4 (nt=2, 3) tok0
+        let w_bf = make_bf16(512 * 2048, &mut next_u32);
+        let x_bf = make_f32(3 * 2048, &mut next_u32);
+        let y_b1 = dev.new_buffer(512 * 4, opts);
+        let y_b2 = dev.new_buffer(2 * 512 * 4, opts);
+        let y_b3 = dev.new_buffer(3 * 512 * 4, opts);
+        run_cb(&|enc| {
+            bt.encode_mm(
+                enc,
+                &bt.mm_bf16_f32,
+                false,
+                1,
+                2048,
+                512,
+                (&w_bf, 0),
+                (&x_bf, 0),
+                (&y_b1, 0),
+            );
+            bt.encode_mm(
+                enc,
+                &bt.mm_bf16_f32,
+                false,
+                2,
+                2048,
+                512,
+                (&w_bf, 0),
+                (&x_bf, 0),
+                (&y_b2, 0),
+            );
+            bt.encode_mm(
+                enc,
+                &bt.mm_bf16_f32,
+                false,
+                3,
+                2048,
+                512,
+                (&w_bf, 0),
+                (&x_bf, 0),
+                (&y_b3, 0),
+            );
+        });
+        assert_eq_bits("mm_bf16_b1_vs_b2", &y_b1, &y_b2, 512);
+        assert_eq_bits("mm_bf16_b1_vs_b3", &y_b1, &y_b3, 512);
     }
 }

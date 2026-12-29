@@ -583,6 +583,66 @@ kernel void kernel_evon_hc_down_q4_k_batch(
         uint sg     [[simdgroup_index_in_threadgroup]],
         uint lane   [[thread_index_in_simdgroup]]) {
     const uint total_n = args.n_lo + (args.has_inject != 0u ? args.hc_mult : 0u);
+    if (args.n_tok == 1u) {
+        // v0.1.21 (EXP-031-01c): NR0=2 fast-path for n_tok==1 (halves 32 KiB xn reloads,
+        // -22.88% 16/16 wins, diff_bits==0, 0 new PSOs).
+        const uint row0 = tg_id.x * 2u;
+        if (row0 >= total_n) return;
+        const bool has_r1 = (row0 + 1u) < total_n;
+        const uint k = args.hc_dim;
+        const uint nb = k >> 8u;
+        const ulong row_bytes = ulong(nb) * 144ul;
+        const uint ix = lane >> 3u;
+        const uint it = lane & 7u;
+        const uint iq = it >> 2u;
+        const uint ir = it & 3u;
+        const uint y_lane_off = (iq << 6u) + (ir << 3u);
+        const uint qs_lane_off = 16u + (iq << 5u) + (ir << 3u);
+        const uint sc_lane_off = 4u + (iq << 1u);
+        float a0 = 0.0f, a1 = 0.0f;
+        const uint ib_start = sg * 4u + ix;
+        if (ib_start < nb) {
+            device const uchar *b0 = w + ulong(row0) * row_bytes + ulong(ib_start) * 144ul;
+            device const uchar *b1 = w + ulong(has_r1 ? row0 + 1u : row0) * row_bytes + ulong(ib_start) * 144ul;
+            for (uint ib = ib_start; ib < nb; ib += 32u) {
+                device const float *y4 = xn + (ib << 8u) + y_lane_off;
+                float2 dm;
+                float4 d_vec, m_vec;
+                ushort4 q1, q2;
+                evb_q4_k_block_unpack(b0, sc_lane_off, qs_lane_off, dm, d_vec, m_vec, q1, q2);
+                a0 += evb_q4_k_dot_x(y4, dm, d_vec, m_vec, q1, q2);
+                if (has_r1) {
+                    evb_q4_k_block_unpack(b1, sc_lane_off, qs_lane_off, dm, d_vec, m_vec, q1, q2);
+                    a1 += evb_q4_k_dot_x(y4, dm, d_vec, m_vec, q1, q2);
+                }
+                b0 += 32u * 144ul;
+                b1 += 32u * 144ul;
+            }
+        }
+        threadgroup float tg_red1[16];
+        const float s0 = simd_sum(a0), s1 = simd_sum(a1);
+        if (lane == 0u) {
+            tg_red1[sg] = s0;
+            tg_red1[8u + sg] = s1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float t0 = simd_sum(lane < 8u ? tg_red1[lane] : 0.0f);
+            const float t1 = simd_sum(lane < 8u ? tg_red1[8u + lane] : 0.0f);
+            if (lane == 0u) {
+                const float u0 = t0 * args.inv_hc;
+                if (row0 < args.n_lo) lo_out[row0] = evb_silu(u0);
+                else inj_out[row0 - args.n_lo] = 2.0f * evb_sigmoid(u0);
+                if (has_r1) {
+                    const uint r1 = row0 + 1u;
+                    const float u1 = t1 * args.inv_hc;
+                    if (r1 < args.n_lo) lo_out[r1] = evb_silu(u1);
+                    else inj_out[r1 - args.n_lo] = 2.0f * evb_sigmoid(u1);
+                }
+            }
+        }
+        return;
+    }
     const uint row = tg_id.x;
     const uint b0 = tg_id.y * 8u;
     if (row >= total_n || b0 >= args.n_tok) return;
@@ -1044,36 +1104,61 @@ kernel void kernel_evon_ffn_router_shexp_batch_t(
                 if (lane == 0u) router_logits[ulong(b0 + b) * ulong(args.n_expert) + sg_g] = s;
             }
         }
-        if (sg_g == 0u) {
-            device const float4 *ws = (device const float4 *)w_shexp_gate;
-            float gacc[BT];
-            #pragma unroll
-            for (uint b = 0u; b < BT; ++b) gacc[b] = 0.0f;
-            for (uint j = lane; j < k4; j += 32u) {
-                const float4 wv = ws[j];
-                #pragma unroll
-                for (uint b = 0u; b < BT; ++b) {
-                    if (b < rem) {
-                        const float4 xv = *((device const float4 *)(xb + ulong(b) * ulong(k)) + j);
-                        gacc[b] = fma(dot(wv, xv), 1.0f, gacc[b]);
-                    }
-                }
-            }
+    } else if (sg_g == args.n_expert + args.n_ff_shexp) {
+        // v0.1.21 (EXP-031-01a): decoupled shexp_gate SG (total_sgs = 769, 193 TGs, diff_bits==0).
+        device const float4 *ws = (device const float4 *)w_shexp_gate;
+        float gacc[BT];
+        #pragma unroll
+        for (uint b = 0u; b < BT; ++b) gacc[b] = 0.0f;
+        for (uint j = lane; j < k4; j += 32u) {
+            const float4 wv = ws[j];
             #pragma unroll
             for (uint b = 0u; b < BT; ++b) {
                 if (b < rem) {
-                    const float g = simd_sum(gacc[b]);
-                    if (lane == 0u) shexp_gate_out[b0 + b] = evb_sigmoid(g);
+                    const float4 xv = *((device const float4 *)(xb + ulong(b) * ulong(k)) + j);
+                    gacc[b] = fma(dot(wv, xv), 1.0f, gacc[b]);
                 }
+            }
+        }
+        #pragma unroll
+        for (uint b = 0u; b < BT; ++b) {
+            if (b < rem) {
+                const float g = simd_sum(gacc[b]);
+                if (lane == 0u) shexp_gate_out[b0 + b] = evb_sigmoid(g);
             }
         }
     } else {
         const uint row = sg_g - args.n_expert;
         if (row >= args.n_ff_shexp) return;
-        const ulong row_bytes = ulong(k >> 5u) * 34ul;
+        const uint nb = k >> 5u;
+        const ulong row_bytes = ulong(nb) * 34ul;
+        const uint ix = lane >> 3u;
+        const uint x_lane = (lane & 7u) << 2u;
         float ag[BT], au[BT];
-        evb_q8_0_row_acc_bt<BT>(wg_shexp + ulong(row) * row_bytes, xb, k, rem, lane, ag);
-        evb_q8_0_row_acc_bt<BT>(wu_shexp + ulong(row) * row_bytes, xb, k, rem, lane, au);
+        #pragma unroll
+        for (uint b = 0u; b < BT; ++b) {
+            ag[b] = 0.0f;
+            au[b] = 0.0f;
+        }
+        device const uchar *bg = wg_shexp + ulong(row) * row_bytes + ulong(ix) * 34ul;
+        device const uchar *bu = wu_shexp + ulong(row) * row_bytes + ulong(ix) * 34ul;
+        for (uint ib = ix; ib < nb; ib += 4u) {
+            const float dg = evb_half_load(bg);
+            const float du = evb_half_load(bu);
+            const float4 qg = float4(char4(*(device const packed_char4 *)(bg + 2u + x_lane))) * dg;
+            const float4 qu = float4(char4(*(device const packed_char4 *)(bu + 2u + x_lane))) * du;
+            bg += 4u * 34ul;
+            bu += 4u * 34ul;
+            const uint xo = (ib << 5u) + x_lane;
+            #pragma unroll
+            for (uint b = 0u; b < BT; ++b) {
+                if (b < rem) {
+                    const float4 xv = *(device const float4 *)(xb + ulong(b) * ulong(k) + xo);
+                    ag[b] = fma(dot(qg, xv), 1.0f, ag[b]);
+                    au[b] = fma(dot(qu, xv), 1.0f, au[b]);
+                }
+            }
+        }
         #pragma unroll
         for (uint b = 0u; b < BT; ++b) {
             if (b < rem) {
@@ -1146,56 +1231,86 @@ kernel void kernel_evon_ffn_router_shexp_q4_k_batch(
         uint2 tg_id [[threadgroup_position_in_grid]],
         uint sg     [[simdgroup_index_in_threadgroup]],
         uint lane   [[thread_index_in_simdgroup]]) {
+    // v0.1.21 (EXP-031-01b): 1 token per tg_id.y (scalar accumulators, max_tg 448->832),
+    // decoupled sg_g == n_expert + n_ff_shexp (193 TGs), single-pass x_mixed, exact FMA order.
     const uint sg_g = tg_id.x * 4u + sg;
-    const uint b0 = tg_id.y * 8u;
-    if (b0 >= args.n_tok) return;
-    const uint rem = min(8u, args.n_tok - b0);
+    const uint b = tg_id.y;
+    if (b >= args.n_tok) return;
     const uint k = args.n_embd;
     const uint k4 = k >> 2u;
-    device const float *xb = x_mixed + ulong(b0) * ulong(k);
+    device const float *xb = x_mixed + ulong(b) * ulong(k);
 
     if (sg_g < args.n_expert) {
         device const float4 *wr = (device const float4 *)(w_router + ulong(sg_g) * ulong(k));
-        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float acc = 0.0f;
         for (uint j = lane; j < k4; j += 32u) {
             const float4 wv = wr[j];
-            for (uint b = 0u; b < rem; ++b) {
-                const float4 xv = *((device const float4 *)(xb + ulong(b) * ulong(k)) + j);
-                acc[b] = fma(dot(wv, xv), 1.0f, acc[b]);
-            }
+            const float4 xv = *((device const float4 *)xb + j);
+            acc = fma(dot(wv, xv), 1.0f, acc);
         }
-        for (uint b = 0u; b < rem; ++b) {
-            const float s = simd_sum(acc[b]);
-            if (lane == 0u) router_logits[ulong(b0 + b) * ulong(args.n_expert) + sg_g] = s;
+        const float s = simd_sum(acc);
+        if (lane == 0u) router_logits[ulong(b) * ulong(args.n_expert) + sg_g] = s;
+    } else if (sg_g == args.n_expert + args.n_ff_shexp) {
+        device const float4 *ws = (device const float4 *)w_shexp_gate;
+        float gacc = 0.0f;
+        for (uint j = lane; j < k4; j += 32u) {
+            const float4 wv = ws[j];
+            const float4 xv = *((device const float4 *)xb + j);
+            gacc = fma(dot(wv, xv), 1.0f, gacc);
         }
-        if (sg_g == 0u) {
-            device const float4 *ws = (device const float4 *)w_shexp_gate;
-            float gacc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            for (uint j = lane; j < k4; j += 32u) {
-                const float4 wv = ws[j];
-                for (uint b = 0u; b < rem; ++b) {
-                    const float4 xv = *((device const float4 *)(xb + ulong(b) * ulong(k)) + j);
-                    gacc[b] = fma(dot(wv, xv), 1.0f, gacc[b]);
-                }
-            }
-            for (uint b = 0u; b < rem; ++b) {
-                const float g = simd_sum(gacc[b]);
-                if (lane == 0u) shexp_gate_out[b0 + b] = evb_sigmoid(g);
-            }
-        }
+        const float g = simd_sum(gacc);
+        if (lane == 0u) shexp_gate_out[b] = evb_sigmoid(g);
     } else {
         const uint row = sg_g - args.n_expert;
         if (row >= args.n_ff_shexp) return;
-        const ulong row_bytes = ulong(k >> 8u) * 144ul;
-        float ag[8], au[8];
-        evb_q4_k_row_acc_b8(wg_shexp + ulong(row) * row_bytes, xb, k, rem, lane, ag);
-        evb_q4_k_row_acc_b8(wu_shexp + ulong(row) * row_bytes, xb, k, rem, lane, au);
-        for (uint b = 0u; b < rem; ++b) {
-            const float g = simd_sum(ag[b]);
-            const float u = simd_sum(au[b]);
-            if (lane == 0u) {
-                shexp_mid_out[ulong(b0 + b) * ulong(args.n_ff_shexp) + row] = evb_silu(g) * u;
-            }
+        const uint nb = k >> 8u;
+        const ulong row_bytes = ulong(nb) * 144ul;
+        const uint ix = lane >> 3u;
+        const uint it = lane & 7u;
+        const uint iq = it >> 2u;
+        const uint ir = it & 3u;
+        const uint y_off = (iq << 6u) + (ir << 3u);
+        const uint qs_off = 16u + (iq << 5u) + (ir << 3u);
+        const uint sc_off = 4u + (iq << 1u);
+        device const uchar *bg = wg_shexp + ulong(row) * row_bytes + ulong(ix) * 144ul;
+        device const uchar *bu = wu_shexp + ulong(row) * row_bytes + ulong(ix) * 144ul;
+        float ag = 0.0f, au = 0.0f;
+        for (uint ib = ix; ib < nb; ib += 4u) {
+            device const float *y4 = xb + (ib << 8u) + y_off;
+            const float4 yl_a = *(device const float4 *)(y4 + 0u),   yl_b = *(device const float4 *)(y4 + 4u);
+            const float4 yl_c = *(device const float4 *)(y4 + 32u),  yl_d = *(device const float4 *)(y4 + 36u);
+            const float4 yh_a = *(device const float4 *)(y4 + 128u), yh_b = *(device const float4 *)(y4 + 132u);
+            const float4 yh_c = *(device const float4 *)(y4 + 160u), yh_d = *(device const float4 *)(y4 + 164u);
+            const float sy0 = (yl_a.x + yl_a.y) + (yl_a.z + yl_a.w) + (yl_b.x + yl_b.y) + (yl_b.z + yl_b.w);
+            const float sy1 = (yl_c.x + yl_c.y) + (yl_c.z + yl_c.w) + (yl_d.x + yl_d.y) + (yl_d.z + yl_d.w);
+            const float sy2 = (yh_a.x + yh_a.y) + (yh_a.z + yh_a.w) + (yh_b.x + yh_b.y) + (yh_b.z + yh_b.w);
+            const float sy3 = (yh_c.x + yh_c.y) + (yh_c.z + yh_c.w) + (yh_d.x + yh_d.y) + (yh_d.z + yh_d.w);
+            const float4 sy = float4(sy0, sy1, sy2, sy3);
+            const float4 y10 = float4(yl_a.x, yl_a.z, yl_b.x, yl_b.z), y11 = float4(yl_a.y, yl_a.w, yl_b.y, yl_b.w);
+            const float4 y12 = float4(yl_c.x, yl_c.z, yl_d.x, yl_d.z), y13 = float4(yl_c.y, yl_c.w, yl_d.y, yl_d.w);
+            const float4 y20 = float4(yh_a.x, yh_a.z, yh_b.x, yh_b.z), y21 = float4(yh_a.y, yh_a.w, yh_b.y, yh_b.w);
+            const float4 y22 = float4(yh_c.x, yh_c.z, yh_d.x, yh_d.z), y23 = float4(yh_c.y, yh_c.w, yh_d.y, yh_d.w);
+            float2 dm;
+            float4 dv, mv;
+            ushort4 q1, q2;
+            evb_q4_k_block_unpack(bg, sc_off, qs_off, dm, dv, mv, q1, q2);
+            const float pg = fma(dv.x, fma(dot(y11, float4(q1 & 0x0F00u)), 1.0f / 256.0f, dot(y10, float4(q1 & 0x000Fu))),
+                             fma(dv.y, fma(dot(y13, float4(q1 & 0xF000u)), 1.0f / 256.0f, dot(y12, float4(q1 & 0x00F0u))),
+                             fma(dv.z, fma(dot(y21, float4(q2 & 0x0F00u)), 1.0f / 256.0f, dot(y20, float4(q2 & 0x000Fu))),
+                                 dv.w * fma(dot(y23, float4(q2 & 0xF000u)), 1.0f / 256.0f, dot(y22, float4(q2 & 0x00F0u))))));
+            ag = fma(dm.x, pg, fma(-dm.y, dot(sy, mv), ag));
+            evb_q4_k_block_unpack(bu, sc_off, qs_off, dm, dv, mv, q1, q2);
+            const float pu = fma(dv.x, fma(dot(y11, float4(q1 & 0x0F00u)), 1.0f / 256.0f, dot(y10, float4(q1 & 0x000Fu))),
+                             fma(dv.y, fma(dot(y13, float4(q1 & 0xF000u)), 1.0f / 256.0f, dot(y12, float4(q1 & 0x00F0u))),
+                             fma(dv.z, fma(dot(y21, float4(q2 & 0x0F00u)), 1.0f / 256.0f, dot(y20, float4(q2 & 0x000Fu))),
+                                 dv.w * fma(dot(y23, float4(q2 & 0xF000u)), 1.0f / 256.0f, dot(y22, float4(q2 & 0x00F0u))))));
+            au = fma(dm.x, pu, fma(-dm.y, dot(sy, mv), au));
+            bg += 4u * 144ul;
+            bu += 4u * 144ul;
+        }
+        const float g = simd_sum(ag), u = simd_sum(au);
+        if (lane == 0u) {
+            shexp_mid_out[ulong(b) * ulong(args.n_ff_shexp) + row] = evb_silu(g) * u;
         }
     }
 }
@@ -1209,24 +1324,65 @@ kernel void kernel_evon_ffn_shexp_down_q4_k_batch(
         uint2 tg_id [[threadgroup_position_in_grid]],
         uint sg     [[simdgroup_index_in_threadgroup]],
         uint lane   [[thread_index_in_simdgroup]]) {
-    const uint row = tg_id.x * 4u + sg;
-    const uint b0 = tg_id.y * 8u;
-    if (row >= args.n_embd || b0 >= args.n_tok) return;
-    const uint rem = min(8u, args.n_tok - b0);
-    const ulong row_bytes = ulong(args.n_ff_shexp >> 8u) * 144ul;
-    float acc[8];
-    evb_q4_k_row_acc_b8(
-        wd_shexp + ulong(row) * row_bytes,
-        shexp_mid + ulong(b0) * ulong(args.n_ff_shexp),
-        args.n_ff_shexp,
-        rem,
-        lane,
-        acc);
-    for (uint b = 0u; b < rem; ++b) {
-        const float s = simd_sum(acc[b]);
-        if (lane == 0u) {
-            blk_out[ulong(b0 + b) * ulong(args.n_embd) + row] = s * shexp_gate[b0 + b];
+    // v0.1.21 (EXP-031-01d): NR0=2 + 1 token per tg_id.y (max_tg 512->768, -36.77% 16/16 wins),
+    // exact FMA order matching evb_q4_k_row_acc_bt (diff_bits==0 for all n_tok >= 1).
+    const uint row0 = (tg_id.x * 4u + sg) * 2u;
+    const uint b = tg_id.y;
+    if (row0 >= args.n_embd || b >= args.n_tok) return;
+    const bool has_r1 = (row0 + 1u) < args.n_embd;
+    const uint nb = args.n_ff_shexp >> 8u;
+    const ulong row_bytes = ulong(nb) * 144ul;
+    const uint ix = lane >> 3u;
+    const uint it = lane & 7u;
+    const uint iq = it >> 2u;
+    const uint ir = it & 3u;
+    const uint y_off = (iq << 6u) + (ir << 3u);
+    const uint qs_off = 16u + (iq << 5u) + (ir << 3u);
+    const uint sc_off = 4u + (iq << 1u);
+    device const float *xb = shexp_mid + ulong(b) * ulong(args.n_ff_shexp);
+    device const uchar *b0 = wd_shexp + ulong(row0) * row_bytes + ulong(ix) * 144ul;
+    device const uchar *b1 = wd_shexp + ulong(has_r1 ? row0 + 1u : row0) * row_bytes + ulong(ix) * 144ul;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint ib = ix; ib < nb; ib += 4u) {
+        device const float *y4 = xb + (ib << 8u) + y_off;
+        const float4 yl_a = *(device const float4 *)(y4 + 0u),   yl_b = *(device const float4 *)(y4 + 4u);
+        const float4 yl_c = *(device const float4 *)(y4 + 32u),  yl_d = *(device const float4 *)(y4 + 36u);
+        const float4 yh_a = *(device const float4 *)(y4 + 128u), yh_b = *(device const float4 *)(y4 + 132u);
+        const float4 yh_c = *(device const float4 *)(y4 + 160u), yh_d = *(device const float4 *)(y4 + 164u);
+        const float sy0 = (yl_a.x + yl_a.y) + (yl_a.z + yl_a.w) + (yl_b.x + yl_b.y) + (yl_b.z + yl_b.w);
+        const float sy1 = (yl_c.x + yl_c.y) + (yl_c.z + yl_c.w) + (yl_d.x + yl_d.y) + (yl_d.z + yl_d.w);
+        const float sy2 = (yh_a.x + yh_a.y) + (yh_a.z + yh_a.w) + (yh_b.x + yh_b.y) + (yh_b.z + yh_b.w);
+        const float sy3 = (yh_c.x + yh_c.y) + (yh_c.z + yh_c.w) + (yh_d.x + yh_d.y) + (yh_d.z + yh_d.w);
+        const float4 sy = float4(sy0, sy1, sy2, sy3);
+        const float4 y10 = float4(yl_a.x, yl_a.z, yl_b.x, yl_b.z), y11 = float4(yl_a.y, yl_a.w, yl_b.y, yl_b.w);
+        const float4 y12 = float4(yl_c.x, yl_c.z, yl_d.x, yl_d.z), y13 = float4(yl_c.y, yl_c.w, yl_d.y, yl_d.w);
+        const float4 y20 = float4(yh_a.x, yh_a.z, yh_b.x, yh_b.z), y21 = float4(yh_a.y, yh_a.w, yh_b.y, yh_b.w);
+        const float4 y22 = float4(yh_c.x, yh_c.z, yh_d.x, yh_d.z), y23 = float4(yh_c.y, yh_c.w, yh_d.y, yh_d.w);
+        float2 dm;
+        float4 dv, mv;
+        ushort4 q1, q2;
+        evb_q4_k_block_unpack(b0, sc_off, qs_off, dm, dv, mv, q1, q2);
+        const float p0 = fma(dv.x, fma(dot(y11, float4(q1 & 0x0F00u)), 1.0f / 256.0f, dot(y10, float4(q1 & 0x000Fu))),
+                         fma(dv.y, fma(dot(y13, float4(q1 & 0xF000u)), 1.0f / 256.0f, dot(y12, float4(q1 & 0x00F0u))),
+                         fma(dv.z, fma(dot(y21, float4(q2 & 0x0F00u)), 1.0f / 256.0f, dot(y20, float4(q2 & 0x000Fu))),
+                             dv.w * fma(dot(y23, float4(q2 & 0xF000u)), 1.0f / 256.0f, dot(y22, float4(q2 & 0x00F0u))))));
+        a0 = fma(dm.x, p0, fma(-dm.y, dot(sy, mv), a0));
+        if (has_r1) {
+            evb_q4_k_block_unpack(b1, sc_off, qs_off, dm, dv, mv, q1, q2);
+            const float p1 = fma(dv.x, fma(dot(y11, float4(q1 & 0x0F00u)), 1.0f / 256.0f, dot(y10, float4(q1 & 0x000Fu))),
+                             fma(dv.y, fma(dot(y13, float4(q1 & 0xF000u)), 1.0f / 256.0f, dot(y12, float4(q1 & 0x00F0u))),
+                             fma(dv.z, fma(dot(y21, float4(q2 & 0x0F00u)), 1.0f / 256.0f, dot(y20, float4(q2 & 0x000Fu))),
+                                 dv.w * fma(dot(y23, float4(q2 & 0xF000u)), 1.0f / 256.0f, dot(y22, float4(q2 & 0x00F0u))))));
+            a1 = fma(dm.x, p1, fma(-dm.y, dot(sy, mv), a1));
         }
+        b0 += 4u * 144ul;
+        b1 += 4u * 144ul;
+    }
+    const float s0 = simd_sum(a0), s1 = simd_sum(a1);
+    if (lane == 0u) {
+        const float g = shexp_gate[b];
+        blk_out[ulong(b) * ulong(args.n_embd) + row0] = s0 * g;
+        if (has_r1) blk_out[ulong(b) * ulong(args.n_embd) + row0 + 1u] = s1 * g;
     }
 }
 
