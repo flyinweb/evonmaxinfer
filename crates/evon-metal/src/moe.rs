@@ -2583,13 +2583,15 @@ pub fn moe_dn_ng_dt(n_tok: usize, dtype: u32) -> u64 {
 
 /// Chip-profile-aware minimum batch width for MonoMoE `5N/5O/5P` presorted dispatch (`diff_bits==0`).
 ///
-/// On M2 Max 38c (`EXP-031-04`), `B=10` wins both Zipfian (`-0.6739 ms, 16/16`) and uniform
-/// (`-0.1059 ms, 14/16`) routing; M1 Pro 14c stays at `12` until verified on `10.252.1.129`.
+/// On M2 Max 38c (`EXP-031-04` / `EXP-032-01`), `B=10` wins both Zipfian (`-0.6736 ms, 16/16`)
+/// and uniform (`-0.1173 ms, 16/16`) routing while `B=4..8` uniform regresses.
+/// On M1 Pro 14c (`EXP-032-01`, `FRN-021`), `B=4..10` wins `16/16` on BOTH Zipfian
+/// (`-1.262..-4.869 ms`) and uniform (`-0.142..-1.513 ms`) routing while `B=3` regresses.
 #[must_use]
 pub fn moe_5np_min_n_tok(profile: crate::ChipProfile) -> usize {
     match profile {
         crate::ChipProfile::M2Max38c => 10,
-        crate::ChipProfile::M1Pro14c => 12,
+        crate::ChipProfile::M1Pro14c => 4,
     }
 }
 

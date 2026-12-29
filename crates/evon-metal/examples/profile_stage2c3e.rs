@@ -968,8 +968,9 @@ fn main() {
         });
 
         let moe_gu_ms = bench_cb(&ctx, 10, |enc| {
+            let min_5np = evon_metal::moe::moe_5np_min_n_tok(ctx.chip_profile());
             for desc in &layer_descs {
-                if nt <= 8 {
+                if (nt as usize) < min_5np && nt <= 8 {
                     let gu_rargs = MoeGateUpRoutedArgs {
                         k: 2048,
                         n_ff: desc.n_ff_exp,
@@ -1048,9 +1049,11 @@ fn main() {
                             (&batch.moe_mid, 0),
                             nt,
                         );
-                    } else if let Some((b_var, b_ng)) =
-                        evon_metal::moe::iq1_b01_gu_cfg(nt as usize, desc.moe_gate_dtype)
-                    {
+                    } else if let Some((b_var, b_ng)) = evon_metal::moe::iq1_b01_gu_cfg_for(
+                        ctx.chip_profile(),
+                        nt as usize,
+                        desc.moe_gate_dtype,
+                    ) {
                         moe.encode_gate_up_silu_iq1_b01_batch(
                             enc,
                             b_var,

@@ -8,6 +8,40 @@ All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepacha
 - Bounded concurrency control and 2:1 tool-followup priority queue (`evon-server::queue`) with fast-fail HTTP `429 queue_full` + `Retry-After`, configurable `--queue-timeout-ms` (`503 queue_timeout`), zero-leak RAII SSE stream permit guards, and graceful `Ctrl-C`/`SIGTERM` shutdown.
 - Multi-user and multi-key API authentication (`evon-server::auth`) with `evk_` 256-bit CSPRNG keys, pure-Rust SHA-256 digest-only storage, constant-time comparison (`subtle`), atomic `0o600` persistence, per-key sliding-window RPM and `max_inflight` quotas, `/admin/keys` & `/admin/usage` endpoints (fail-closed), tenant-isolated `prompt_cache_key` derivation, and Prometheus queue/auth/per-key metrics.
 
+## [0.1.22] - 2026-12-29
+
+### Changed
+- **M1 Pro `14c` `5NP` MoE Threshold Lowering & Dispatch Bug Fixes (`crates/evon-metal/src/moe.rs`, `batch.rs`, `examples/profile_stage2c3e.rs`, `FRN-021`, `0` new Metal PSOs, `diff_bits == 0`)**:
+  - Lowered `moe_5np_min_n_tok(ChipProfile::M1Pro14c)` from `12 -> 4` (Stage-1 16-pair AB/BA `run_id=2561`: `B=4..10` won `16/16` on **both** `zipf_code` **`-1.2620..-4.8687 ms (-9.01%..-15.19%)`** and `uniform` **`-0.1420..-1.5130 ms (-1.01%..-4.67%)`**, while `B=3` regressed `+0.0443/+0.3580 ms`). Kept `M2Max38c` at `10` (`run_id=2560`: `B=4..8` `uniform` regressed `+0.3267..+1.0703 ms`, `0/16`; `B=10` won both `zipf -0.6736 ms` and `uniform -0.1173 ms`, `16/16`).
+  - Fixed two latent dispatch bugs in `batch.rs`: (1) `L2902, L5340` guarded `if n_tok <= 8 && is_iq_moe` *before* `min_5np` (now `n_tok < min_5np && n_tok <= 8 && is_iq_moe`); (2) `L3120, L3141, L5553, L5574` hardcoded `(12..=32).contains(&n_tok)` for presorted `5P` `moe_dn` (now `(min_5np..=32).contains(&n_tok)`, fixing `B=10..11` on M2 Max and `B=4..11` on M1 Pro!). Synced `profile_stage2c3e.rs` (`L972`, `L1052` `iq1_b01_gu_cfg_for`).
+  - Added regression guard test `v0122_moe_5np_thresholds_and_qsa_reduce_parity` in `batch.rs`.
+- **QSA Split-KV Reduce Vectorization (`crates/evon-metal/shaders/evon_qsa_ple.metal`, `crates/evon-metal/src/qwen4.rs`, `FRN-008`, `0` new Metal PSOs, `diff_bits == 0`)**:
+  - Upgraded `kernel_evon_qsa_gqa_reduce_batch` in place to `tpg=64` `float4` register-direct inverse Hadamard-256 across all 5 `qwen4.rs` call sites (added `head_dim == 256` and 16-byte stride alignment `debug_assert!`s). Deletes `tg_o[256]`, halves SRAM (`2,048 -> 1,024 B`), cuts `threadgroup_barrier`s (`3 -> 1`), eliminates `75%` idle threads.
+  - Stage-1 16-pair AB/BA (`16/16` wins on **every** case on **both** chips, `kv_mode=0 & 1` `diff_bits == 0`):
+    - M2 Max: `B=1 -3.36%`, `B=4 -41.85%`, `B=8 -50.02%`, **`B=32 -0.0550 ms (-52.91%)`**.
+    - M1 Pro: `B=1 -33.33%`, `B=4 -48.38%`, `B=8 -43.40%`, **`B=32 -0.1089 ms (-40.00%)`**.
+
+### Documented Falsifications & Diagnostics (`OCC-032-01`, `EXP-032-03`)
+- `OCC-032-01`: Rejected 8-SG SIMD `evq_q4_0_pack_256` rewrite — although edge-case parity passed (`diff_bytes == 0` across all-zero, `-0.0f`, exact `+/-amax` ties, subnormals), M1 Pro `B=32` regressed `+0.0012 ms (+5.76%, 1/16)` and M2 Max `B=32` saved only `-0.0005 ms` (`<< 0.15 ms` OCCAM gate).
+- `EXP-032-03` (`AUD-031-B1` Watch #2 closed): Idle 16-sample check of untouched `mm_bf16_mma_b32` (`qsa_idx B=32`, `13,824 B` SRAM) measured `0.2909 ms` M2 Max (`0.2890..0.2951`, matching `v0.1.20` `0.291 ms`) and `0.5163 ms` M1 Pro (`min=0.4311..max=0.5561`, matching `v0.1.20` `0.433 ms`), confirming the `v0.1.21` profile uptick was host-load/DVFS variance.
+
+### Verified (Dual-Host 4-Leg `v0.1.21` vs `v0.1.22` AB/BA & 6-Suite Acceptance, ALL `v0.1.22` `swap_delta == 0.00 MB`)
+*(Note: on M1 Pro, cold baseline leg `e2e_v21_a1` saw `swap_delta=370.81 MB`; every `v0.1.22` run had `swap_delta == 0.00 MB`. On M2 Max, `bench_stage2c3b` started under transient host `load averages: 6.27 3.81 2.69`, settling to `1.55 2.78 2.55` before `eval_pi_agent_native` and acceptance suites.)*
+- **Apple M2 Max (`38c`, `96 GB`, Metal 3.2)**:
+  - `eval_pi_agent_native`: `12/12` (`733/852` MTP), mean `117.25 -> 118.32 tok/s` (`B1=120.51, B2=116.12`), `swap_delta = 0.00 MB`.
+  - `bench_stage2c3b`: `48/48` greedy parity, `pos_64 bat_b3 22.114 -> 21.812 ms (-1.37%)`, `ctx_64k bat_b1 13.862 -> 13.774 ms (-0.63%)` *(raw 12-case mean `103.09 -> 97.57 tok/s` during `load=6.27` spike)*.
+  - `profile_stage2c3e`: `b1_p64 11.799 -> 11.722 ms`, `b3_p64 27.706 -> 26.392 ms`, `b8_p64 34.372 -> 33.142 ms`, **`b32_p64 79.331 -> 77.247 ms` (`qsa_core 1.028 -> 0.927 ms`, `-9.8%`)**, `b32_p4096 82.290 -> 77.761 ms` *(mostly `gap_ms 13.995 -> 10.666 ms` and MoE variance; `qsa_core` `5.265 -> 5.299 ms`)*.
+  - `eval_longctx_64k`: `PASS **91847**`, `prefill = 367.1 tok/s`, `ttft = 198,537.3 ms`, `decode = 99.74 tok/s`, `mtp=5/5`, `active_core = 10.536 GiB`.
+  - `bench_stage2c4b_concurrent`: `4/4 + 3/3 + 4/4`, `0` starvation, **`conc = 78.52 tok/s (1.35x, vs 76.68)`**, `decode_agg = 128.46 tok/s (1.62x)`, `active_core = 11.718 GiB`.
+  - `bench_ttft_harnesses`: **`12/12 PASS`**, `db=0`, `warm = 394.2..923.4 ms`, `tenant_scope_isolation PASS`, `active_core = 10.549 GiB`.
+- **Apple M1 Pro (`14c`, `16 GB` hard ceiling, Metal 4)**:
+  - `eval_pi_agent_native`: `12/12` (`733/852` MTP), mean `58.17 (56.18/60.16) -> 60.15 (60.32/59.99) tok/s`, `swap_delta = 0.00 MB`.
+  - `bench_stage2c3b`: `48/48` greedy parity, `7/12` workload wins (`49.94 -> 49.91 tok/s`), `pos_4k bat_b1 22.738 -> 22.343 ms (-1.74%)`, `ctx_64k bat_b1 23.316 -> 23.198 ms (-0.50%)`.
+  - `profile_stage2c3e`: **`b8_p64 65.953 -> 63.639 ms (-2.314 ms, -3.51%, moe_gu 14.812 -> 12.985 ms [-12.3%])`**, **`b8_p4096 69.396 -> 67.097 ms (-2.299 ms, -3.31%)`**, **`b32_p4096 qsa_core 11.393 -> 11.246 ms (-0.147 ms)`**.
+  - `eval_longctx_64k`: `PASS **91847**`, `prefill = 176.5 tok/s`, `ttft = 412,923.6 ms`, `decode = 29.25 tok/s`, `mtp=5/5`, `active_core = 10.531 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_stage2c4b_concurrent`: `4/4 + 3/3 + 4/4`, `0` starvation, `conc = 38.29 tok/s (1.42x)`, `decode_agg = 67.83 tok/s (1.70x)`, `ITL min=137.2 med=140.6 max=160.9 ms`, `cow_fork bit_exact=true`, `active_core = 10.480 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_ttft_harnesses`: **`12/12 PASS`**, `db=0`, `warm = 803.0..1,823.5 ms`, `tenant_scope_isolation PASS`, `active_core = 10.540 GiB`, `swap_delta = 0.00 MB` (`1749.31 -> 1741.31 MB` inside TTFT; outer 64K→TTFT snapshot `1757.31 -> 1741.31 MB`).
+
 ## [0.1.21] - 2026-12-29
 
 ### Changed

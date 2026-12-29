@@ -2832,6 +2832,9 @@ kernel void kernel_evon_qsa_gqa_grouped(
 
 // Batched split-KV reduction + optional inverse Hadamard-256 + sigmoid gate.
 // Grid: (n_head, n_tok, 1) x (256, 1, 1)
+// v0.1.22 (FRN-008): tpg=64 float4 register-direct inverse Hadamard-256 (deletes tg_o[256],
+// SRAM 2,048->1,024 B, barriers 3->1, 0% idle threads, diff_bits==0 across kv_mode=0/1).
+// Requires head_dim == 256 and 16-byte alignment (q_stride % 4 == 0, part_o_stride % 4 == 0).
 kernel void kernel_evon_qsa_gqa_reduce_batch(
         constant EvonQsaAttnBatchArgs &args [[buffer(0)]],
         device const float *part_o_all      [[buffer(1)]],
@@ -2846,12 +2849,11 @@ kernel void kernel_evon_qsa_gqa_reduce_batch(
     if (h >= args.n_head || b >= args.n_tok) return;
     const uint hd = args.head_dim;
     const uint n_splits = args.n_splits;
-    device const float *part_o = part_o_all + ulong(b) * ulong(args.part_o_stride);
-    device const float *part_ml = part_ml_all + ulong(b) * ulong(args.part_ml_stride);
-    device const float *gate_b = gate_all + ulong(b) * ulong(args.q_stride);
-    device float *out_b = out_gated_all + ulong(b) * ulong(args.q_stride);
+    device const float4 *part_o4 = (device const float4 *)(part_o_all + ulong(b) * ulong(args.part_o_stride));
+    device const float *part_ml  = part_ml_all + ulong(b) * ulong(args.part_ml_stride);
+    device const float4 *gate4   = (device const float4 *)(gate_all + ulong(b) * ulong(args.q_stride) + ulong(h) * ulong(hd));
+    device float4 *out4          = (device float4 *)(out_gated_all + ulong(b) * ulong(args.q_stride) + ulong(h) * ulong(hd));
 
-    threadgroup float tg_o[256];
     threadgroup float4 tg_had[64];
 
     float max_m = -INFINITY;
@@ -2860,7 +2862,7 @@ kernel void kernel_evon_qsa_gqa_reduce_batch(
         max_m = max(max_m, m);
     }
     float l_tot = 0.0f;
-    float o_acc = 0.0f;
+    float4 o_acc = float4(0.0f);
     if (max_m > -INFINITY) {
         for (uint sp = 0u; sp < n_splits; ++sp) {
             const uint p_idx = h * n_splits + sp;
@@ -2869,17 +2871,38 @@ kernel void kernel_evon_qsa_gqa_reduce_batch(
             if (l > 0.0f && m > -INFINITY) {
                 const float w = exp(m - max_m);
                 l_tot += l * w;
-                o_acc = fma(part_o[p_idx * hd + tid], w, o_acc);
+                o_acc = fma(part_o4[p_idx * 64u + tid], w, o_acc);
             }
         }
     }
     const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
-    tg_o[tid] = o_acc * inv_l;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 v = o_acc * inv_l;
     if (args.kv_mode == 1u) {
-        evq_hadamard_256_tg<true>(tg_o, tg_had, tid);
+        const uint idx0 = tid << 2u;
+        const uint lane = tid & 31u;
+        const uint sg = tid >> 5u;
+        const float a0 = v.x + v.y, a1 = v.x - v.y;
+        const float a2 = v.z + v.w, a3 = v.z - v.w;
+        v = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+        #pragma clang loop unroll(full)
+        for (ushort mask = 1u; mask <= 16u; mask <<= 1u) {
+            const float4 p = simd_shuffle_xor(v, mask);
+            v = ((lane & mask) != 0u) ? (p - v) : (v + p);
+        }
+        tg_had[tid] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float4 p = tg_had[tid ^ 32u];
+        v = (sg != 0u) ? (p - v) : (v + p);
+        v *= 0.0625f;
+        const float4 sgn = float4(
+            evq_rademacher_sign(idx0 + 0u),
+            evq_rademacher_sign(idx0 + 1u),
+            evq_rademacher_sign(idx0 + 2u),
+            evq_rademacher_sign(idx0 + 3u));
+        v *= sgn;
     }
-    out_b[ulong(h) * ulong(hd) + tid] = tg_o[tid] * evq_sigmoid(gate_b[ulong(h) * ulong(hd) + tid]);
+    const float4 g = gate4[tid];
+    out4[tid] = v * float4(evq_sigmoid(g.x), evq_sigmoid(g.y), evq_sigmoid(g.z), evq_sigmoid(g.w));
 }
 
 // ===========================================================================

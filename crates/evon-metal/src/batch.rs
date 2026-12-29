@@ -2899,7 +2899,8 @@ mod macos {
                 );
 
                 let is_iq_moe = matches!(desc.moe_gate_dtype, 16 | 19 | 29);
-                if n_tok <= 8 && is_iq_moe {
+                let min_5np = crate::moe::moe_5np_min_n_tok(ctx.chip_profile());
+                if n_tok < min_5np && n_tok <= 8 && is_iq_moe {
                     // Stage 2C-4E/4T / v0.1.13 Probe B r2: inline route_top8 into moe_gu;
                     // launch moe_gu before shexp_dn for all B<=8 (cold-routed -0.257..-0.736 ms est 40L at B=4..8, 15..16/16).
                     let gu_rargs = MoeGateUpRoutedArgs {
@@ -3116,7 +3117,7 @@ mod macos {
                 };
                 let dn_ng =
                     crate::moe::moe_dn_ng_dt_for(ctx.chip_profile(), n_tok, desc.moe_down_dtype);
-                let use_5n_5p_dn = (12..=32).contains(&n_tok)
+                let use_5n_5p_dn = (min_5np..=32).contains(&n_tok)
                     && top_k_exp == 8
                     && n_expert <= 256
                     && desc.n_ff_exp == 512
@@ -3137,7 +3138,7 @@ mod macos {
                         nt,
                     );
                     bm(enc, &[&batch.blk_out, &batch.moe_grp, &batch.moe_dn_part]);
-                } else if (12..=32).contains(&n_tok)
+                } else if (min_5np..=32).contains(&n_tok)
                     && top_k_exp == 8
                     && n_expert <= 256
                     && desc.n_ff_exp == 512
@@ -5336,7 +5337,8 @@ mod macos {
             );
 
             let is_iq_moe = matches!(desc.moe_gate_dtype, 16 | 19 | 29);
-            if n_tok <= 8 && is_iq_moe {
+            let min_5np = crate::moe::moe_5np_min_n_tok(ctx.chip_profile());
+            if n_tok < min_5np && n_tok <= 8 && is_iq_moe {
                 // v0.1.13 Probe B r2: launch moe_gu before shexp_dn for all B<=8.
                 let gu_rargs = MoeGateUpRoutedArgs {
                     k: 2048,
@@ -5548,7 +5550,7 @@ mod macos {
             };
             let dn_ng =
                 crate::moe::moe_dn_ng_dt_for(ctx.chip_profile(), n_tok, desc.moe_down_dtype);
-            let use_5n_5p_dn = (12..=32).contains(&n_tok)
+            let use_5n_5p_dn = (min_5np..=32).contains(&n_tok)
                 && top_k_exp == 8
                 && n_expert <= 256
                 && desc.n_ff_exp == 512
@@ -5569,7 +5571,7 @@ mod macos {
                     nt,
                 );
                 bm(enc, &[&batch.blk_out, &batch.moe_grp, &batch.moe_dn_part]);
-            } else if (12..=32).contains(&n_tok)
+            } else if (min_5np..=32).contains(&n_tok)
                 && top_k_exp == 8
                 && n_expert <= 256
                 && desc.n_ff_exp == 512
@@ -7118,5 +7120,90 @@ mod tests {
         });
         assert_eq_bits("mm_bf16_b1_vs_b2", &y_b1, &y_b2, 512);
         assert_eq_bits("mm_bf16_b1_vs_b3", &y_b1, &y_b3, 512);
+    }
+
+    #[test]
+    fn v0122_moe_5np_thresholds_and_qsa_reduce_parity() {
+        assert_eq!(
+            crate::moe::moe_5np_min_n_tok(crate::ChipProfile::M2Max38c),
+            10
+        );
+        assert_eq!(
+            crate::moe::moe_5np_min_n_tok(crate::ChipProfile::M1Pro14c),
+            4
+        );
+        assert!(crate::moe::moe_5np_min_n_tok(crate::ChipProfile::M1Pro14c) <= 8);
+
+        let Ok(ctx) = crate::EvonMetalContext::new() else {
+            return;
+        };
+        let dev = ctx.device();
+        let qp = ctx.qsa_ple();
+        assert!(qp.qsa_gqa_reduce_batch.max_total_threads_per_threadgroup() >= 64);
+
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+        let po = dev.new_buffer(4 * 65_536 * 4, opts);
+        let ml = dev.new_buffer(4 * 512 * 4, opts);
+        let gate = dev.new_buffer(4 * 4096 * 4, opts);
+        let out = dev.new_buffer(4 * 4096 * 4, opts);
+        unsafe {
+            let p = std::slice::from_raw_parts_mut(po.contents().cast::<f32>(), 4 * 65_536);
+            for (i, v) in p.iter_mut().enumerate() {
+                *v = ((i % 97) as f32 - 48.0) * 0.01;
+            }
+            let m = std::slice::from_raw_parts_mut(ml.contents().cast::<f32>(), 4 * 512);
+            for i in 0..(4 * 256) {
+                m[2 * i] = ((i % 11) as f32 - 5.0) * 0.25;
+                m[2 * i + 1] = 1.0 + (i % 5) as f32 * 0.5;
+            }
+            let g = std::slice::from_raw_parts_mut(gate.contents().cast::<f32>(), 4 * 4096);
+            for (i, v) in g.iter_mut().enumerate() {
+                *v = ((i % 53) as f32 - 26.0) * 0.05;
+            }
+        }
+        for kv_mode in [0u32, 1u32] {
+            let args = crate::QsaAttnBatchArgs {
+                max_ctx: 4096,
+                n_head: 16,
+                n_head_kv: 2,
+                head_dim: 256,
+                seq_pos0: 128,
+                kpool: 4,
+                n_top_pool: 512,
+                n_tok: 4,
+                n_splits: 8,
+                kv_mode,
+                kq_scale: 1.0 / 16.0,
+                q_stride: 4096,
+                sel_stride: 2080,
+                part_o_stride: 65_536,
+                part_ml_stride: 512,
+                _pad0: 0,
+            };
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&qp.qsa_gqa_reduce_batch);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<crate::QsaAttnBatchArgs>() as u64,
+                (&args as *const crate::QsaAttnBatchArgs).cast(),
+            );
+            enc.set_buffer(1, Some(&po), 0);
+            enc.set_buffer(2, Some(&ml), 0);
+            enc.set_buffer(3, Some(&gate), 0);
+            enc.set_buffer(4, Some(&out), 0);
+            enc.dispatch_thread_groups(
+                metal::MTLSize::new(16, 4, 1),
+                metal::MTLSize::new(64, 1, 1),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            unsafe {
+                let s = std::slice::from_raw_parts(out.contents().cast::<f32>(), 4 * 4096);
+                assert!(s.iter().all(|v| v.is_finite()), "non-finite reduce output");
+                assert!(s.iter().any(|v| v.abs() > 1e-6), "all-zero reduce output");
+            }
+        }
     }
 }

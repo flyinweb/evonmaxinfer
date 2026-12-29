@@ -1895,6 +1895,9 @@ impl QsaPlePipelines {
         );
         if args.n_splits > 1 {
             enc.memory_barrier_with_resources(&[part_o_all.0, part_ml_all.0]);
+            debug_assert_eq!(args.head_dim, 256);
+            debug_assert_eq!(args.q_stride % 4, 0);
+            debug_assert_eq!(args.part_o_stride % 4, 0);
             enc.set_compute_pipeline_state(&self.qsa_gqa_reduce_batch);
             enc.set_bytes(
                 0,
@@ -1907,7 +1910,7 @@ impl QsaPlePipelines {
             enc.set_buffer(4, Some(out_gated_all.0), out_gated_all.1);
             enc.dispatch_thread_groups(
                 MTLSize::new(u64::from(args.n_head), u64::from(args.n_tok), 1),
-                MTLSize::new(256, 1, 1),
+                MTLSize::new(64, 1, 1),
             );
         }
     }
@@ -1955,6 +1958,9 @@ impl QsaPlePipelines {
         );
         if args.n_splits > 1 {
             enc.memory_barrier_with_resources(&[part_o_all.0, part_ml_all.0]);
+            debug_assert_eq!(args.head_dim, 256);
+            debug_assert_eq!(args.q_stride % 4, 0);
+            debug_assert_eq!(args.part_o_stride % 4, 0);
             enc.set_compute_pipeline_state(&self.qsa_gqa_reduce_batch);
             enc.set_bytes(
                 0,
@@ -1967,7 +1973,7 @@ impl QsaPlePipelines {
             enc.set_buffer(4, Some(out_gated_all.0), out_gated_all.1);
             enc.dispatch_thread_groups(
                 MTLSize::new(u64::from(args.n_head), u64::from(args.n_tok), 1),
-                MTLSize::new(256, 1, 1),
+                MTLSize::new(64, 1, 1),
             );
         }
     }
@@ -2017,6 +2023,9 @@ impl QsaPlePipelines {
         );
         if args.n_splits > 1 {
             enc.memory_barrier_with_resources(&[part_o_all.0, part_ml_all.0]);
+            debug_assert_eq!(args.head_dim, 256);
+            debug_assert_eq!(args.q_stride % 4, 0);
+            debug_assert_eq!(args.part_o_stride % 4, 0);
             enc.set_compute_pipeline_state(&self.qsa_gqa_reduce_batch);
             enc.set_bytes(
                 0,
@@ -2029,7 +2038,7 @@ impl QsaPlePipelines {
             enc.set_buffer(4, Some(out_gated_all.0), out_gated_all.1);
             enc.dispatch_thread_groups(
                 MTLSize::new(u64::from(args.n_head), u64::from(args.n_tok), 1),
-                MTLSize::new(256, 1, 1),
+                MTLSize::new(64, 1, 1),
             );
         }
     }
@@ -2098,6 +2107,9 @@ impl QsaPlePipelines {
             MTLSize::new(128, 1, 1),
         );
         enc.memory_barrier_with_resources(&[part_o_all.0, part_ml_all.0]);
+        debug_assert_eq!(args.head_dim, 256);
+        debug_assert_eq!(args.q_stride % 4, 0);
+        debug_assert_eq!(args.part_o_stride % 4, 0);
         enc.set_compute_pipeline_state(&self.qsa_gqa_reduce_batch);
         enc.set_bytes(
             0,
@@ -2110,7 +2122,7 @@ impl QsaPlePipelines {
         enc.set_buffer(4, Some(out_gated_all.0), out_gated_all.1);
         enc.dispatch_thread_groups(
             MTLSize::new(u64::from(args.n_head), u64::from(args.n_tok), 1),
-            MTLSize::new(256, 1, 1),
+            MTLSize::new(64, 1, 1),
         );
     }
 
@@ -2178,6 +2190,9 @@ impl QsaPlePipelines {
             MTLSize::new(128, 1, 1),
         );
         enc.memory_barrier_with_resources(&[part_o_all.0, part_ml_all.0]);
+        debug_assert_eq!(args.head_dim, 256);
+        debug_assert_eq!(args.q_stride % 4, 0);
+        debug_assert_eq!(args.part_o_stride % 4, 0);
         enc.set_compute_pipeline_state(&self.qsa_gqa_reduce_batch);
         enc.set_bytes(
             0,
@@ -2190,7 +2205,7 @@ impl QsaPlePipelines {
         enc.set_buffer(4, Some(out_gated_all.0), out_gated_all.1);
         enc.dispatch_thread_groups(
             MTLSize::new(u64::from(args.n_head), u64::from(args.n_tok), 1),
-            MTLSize::new(256, 1, 1),
+            MTLSize::new(64, 1, 1),
         );
     }
 
