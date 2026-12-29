@@ -6356,7 +6356,16 @@ mod tests {
                 );
             }
         }
-        // 3b. v0.1.18 regression guard: cross-batch Q5_K B=1 vs B=2/3 token-0 must be bit-identical (diff_bits == 0).
+        // 3b. v0.1.18/v0.1.20 regression guards: cross-batch Q5_K B=1 vs B=2/3 tok0 diff_bits == 0
+        //     and FRN-019 / M3_reg_split max_tg occupancy floors (Q5_K B=3 >= 576, Q4_K B=6 >= 512).
+        assert!(
+            bt.mm_q5_k_l1_nr2_b3.max_total_threads_per_threadgroup() >= 576,
+            "v0.1.20 FRN-019: q5_k_l1_nr2_b3 max_tg must stay >= 576"
+        );
+        assert!(
+            bt.mm_q4_k_nr2h[4].max_total_threads_per_threadgroup() >= 512,
+            "v0.1.20 M3_reg_split: q4_k_nr2h_b6 max_tg must stay >= 512"
+        );
         {
             let args_b1 = EvbMmArgs {
                 n_tok: 1,
@@ -6416,8 +6425,8 @@ mod tests {
                 );
             }
         }
-        // 4. v0.1.16 narrow-M Q4_K s64 (nt=2,3) parity directly vs mm_q4_k_f32 (AUD-026-B1 NB-05)
-        for nt in [2u32, 3u32] {
+        // 4. v0.1.16/v0.1.20 narrow-M Q4_K (nt=2,3,6) parity directly vs mm_q4_k_f32 (AUD-026-B1 NB-05, M3_reg_split)
+        for nt in [2u32, 3u32, 6u32] {
             let args = EvbMmArgs {
                 n_tok: nt,
                 k: 2048,

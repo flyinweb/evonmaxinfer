@@ -3976,21 +3976,33 @@ kernel void kernel_evon_qsa_idx_score_k128_5r_t(
     const uint p_base = tg_x * 16u;
     if (p_base >= max_n_pool || max_n_pool <= args.n_top_pool) return;
 
-    threadgroup float tg_k[16u * 128u]; // 8,192 B (8.00 KiB exact, 4 TGs/core!)
+    // v0.1.20 (FRN-008, R1_pad17): col-major padded tg_k[128][17] (8,704 B = 8.50 KiB, gcd(17,32)=1
+    // -> TRUE 1-way bank-conflict-free on 32-bank x 4 B Apple SRAM), non-transposed simdgroup_load,
+    // strictly diff_bits == 0 across nt=32 & odd tails; dual-host 15..16/16 wins (p=4K..72K).
+    threadgroup float tg_k[128u * 17u]; // 8,704 B (8.50 KiB, gcd(17,32)=1)
 
     for (uint c = tid; c < 256u; c += 128u) {
         const uint kp = c >> 4u;
         const uint kk = (c & 15u) << 3u;
         const uint p_idx = p_base + kp;
-        threadgroup float4 *dk4 = (threadgroup float4 *)(tg_k + kp * 128u + kk);
         if (p_idx < max_n_pool) {
             const uint phys_p = PAGED ? evq_paged_pool(page_table, p_idx, args.kpool) : p_idx;
             device const half4 *kh4 = (device const half4 *)(idx_k_pooled + ulong(phys_p) * 128ul + kk);
-            dk4[0] = float4(kh4[0]);
-            dk4[1] = float4(kh4[1]);
+            const float4 v0 = float4(kh4[0]);
+            const float4 v1 = float4(kh4[1]);
+            tg_k[(kk + 0u) * 17u + kp] = v0.x;
+            tg_k[(kk + 1u) * 17u + kp] = v0.y;
+            tg_k[(kk + 2u) * 17u + kp] = v0.z;
+            tg_k[(kk + 3u) * 17u + kp] = v0.w;
+            tg_k[(kk + 4u) * 17u + kp] = v1.x;
+            tg_k[(kk + 5u) * 17u + kp] = v1.y;
+            tg_k[(kk + 6u) * 17u + kp] = v1.z;
+            tg_k[(kk + 7u) * 17u + kp] = v1.w;
         } else {
-            dk4[0] = float4(0.0f);
-            dk4[1] = float4(0.0f);
+            #pragma unroll
+            for (uint u = 0u; u < 8u; ++u) {
+                tg_k[(kk + u) * 17u + kp] = 0.0f;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4004,7 +4016,6 @@ kernel void kernel_evon_qsa_idx_score_k128_5r_t(
         const uint p_loc = lane & 15u;
         const uint p = p_base + p_loc;
         if (p < max_n_pool) {
-            threadgroup const float4 *kp4 = (threadgroup const float4 *)(tg_k + p_loc * 128u);
             for (uint r = half_sg; r < valid_rows; r += 2u) {
                 float sum_h = 0.0f;
                 for (uint h = 0u; h < 4u; ++h) {
@@ -4012,7 +4023,13 @@ kernel void kernel_evon_qsa_idx_score_k128_5r_t(
                     float acc = 0.0f;
                     #pragma unroll
                     for (uint k4 = 0u; k4 < 32u; ++k4) {
-                        const float4 qv = qp4[k4], kv = kp4[k4];
+                        const uint kb = k4 << 2u;
+                        const float4 qv = qp4[k4];
+                        const float4 kv = float4(
+                            tg_k[(kb + 0u) * 17u + p_loc],
+                            tg_k[(kb + 1u) * 17u + p_loc],
+                            tg_k[(kb + 2u) * 17u + p_loc],
+                            tg_k[(kb + 3u) * 17u + p_loc]);
                         acc = fma(qv.x, kv.x, fma(qv.y, kv.y, fma(qv.z, kv.z, fma(qv.w, kv.w, acc))));
                     }
                     sum_h += max(acc, 0.0f);
@@ -4035,8 +4052,8 @@ kernel void kernel_evon_qsa_idx_score_k128_5r_t(
         for (uint kk = 0u; kk < 128u; kk += 8u) {
             simdgroup_matrix<float, 8, 8> mq, mk0, mk1;
             simdgroup_load(mq, qb + kk, 512u);
-            simdgroup_load(mk0, tg_k + kk, 128u, ulong2(0), true);
-            simdgroup_load(mk1, tg_k + 8u * 128u + kk, 128u, ulong2(0), true);
+            simdgroup_load(mk0, tg_k + kk * 17u, 17u);
+            simdgroup_load(mk1, tg_k + kk * 17u + 8u, 17u);
             simdgroup_multiply_accumulate(acc0, mq, mk0, acc0);
             simdgroup_multiply_accumulate(acc1, mq, mk1, acc1);
         }

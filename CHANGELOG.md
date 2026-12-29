@@ -8,6 +8,43 @@ All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepacha
 - Bounded concurrency control and 2:1 tool-followup priority queue (`evon-server::queue`) with fast-fail HTTP `429 queue_full` + `Retry-After`, configurable `--queue-timeout-ms` (`503 queue_timeout`), zero-leak RAII SSE stream permit guards, and graceful `Ctrl-C`/`SIGTERM` shutdown.
 - Multi-user and multi-key API authentication (`evon-server::auth`) with `evk_` 256-bit CSPRNG keys, pure-Rust SHA-256 digest-only storage, constant-time comparison (`subtle`), atomic `0o600` persistence, per-key sliding-window RPM and `max_inflight` quotas, `/admin/keys` & `/admin/usage` endpoints (fail-closed), tenant-isolated `prompt_cache_key` derivation, and Prometheus queue/auth/per-key metrics.
 
+## [0.1.20] - 2026-12-29
+
+### Changed
+- **Narrow-M `Q5_K` & `Q4_K` Live-Range Decompression (`evon_batch.metal`, `0` new Metal PSOs, `diff_bits == 0`)**:
+  - Upgraded `kernel_evon_mm_q5_k_l1_nr2_t<BT>` (`BT=2, 3`) in place (`M1_reg_split`): deferred `dm0`/`dm1` loads and scoped `(ha,hb)`/`(hc,hd)` and `(la,lb)`/`(lc,ld)` activation live ranges while preserving the exact IEEE-754 FMA tree and `LAW-032` `if (t < args.n_tok)` guard. Lifts `B=3` `max_tg` from `512 -> 576` (`FRN-019` resolved):
+    - Stage-1 16-pair AB/BA (`run_id=2495/2496`): `B=3` **`-0.441 ms (-14.02%, 16/16)`** M2 Max / **`-0.377 ms (-4.72%, 16/16)`** M1 Pro; `B=2` `-0.034 ms (9/16)` M2 Max / **`-0.068 ms (-1.13%, 16/16)`** M1 Pro.
+    - `profile_stage2c3e` `b3_p64` (`Q5_K` sum): M2 Max `3.145 -> 2.698 ms (-0.447 ms, head 2.040 -> 1.735 ms)`, M1 Pro `8.448 -> 8.170 ms (-0.278 ms, head 5.531 -> 5.315 ms)`.
+  - Upgraded `kernel_evon_mm_q4_k_nr2h_t<BT>` (`BT == 2 || BT == 6`) in place (`M3_reg_split`, keeping `BT=3,4,5` unchanged after `B=3` dropped `max_tg 640->576`). Lifts `B=6` `max_tg` from `448 -> 512`:
+    - Stage-1 16-pair AB/BA: `B=6` **`-0.530 ms (-7.57%, 16/16)`** M2 Max / **`-0.971 ms (-5.15%, 16/16)`** M1 Pro; `B=2` **`-0.062 ms (-1.68%, 13/16)`** M2 Max / **`-0.072 ms (-0.95%, 16/16)`** M1 Pro.
+- **QSA `5R` Bank-Conflict-Free Padded Column-Major SRAM (`evon_qsa_ple.metal`, `0` new PSOs, `diff_bits == 0`)**:
+  - Upgraded `kernel_evon_qsa_idx_score_k128_5r_t<PAGED>` in place to `tg_k[128][17]` (`8,704 B`, `gcd(17, 32) = 1` true 1-way bank-conflict-free on 32-bank × 4 B Apple SRAM) with non-transposed `simdgroup_load(..., 17u)` (`max_tg = 1024`, `0.000e0` across `nt=1..32` & `PAGED=false/true`):
+    - Stage-1 16-pair AB/BA (`10L B=32`): M2 Max `p4K -0.038 ms (-10.82%, 16/16)`, `p32K -0.034 (-4.53%, 14/16)`, `p72K -0.066 (-5.21%, 15/16)`; M1 Pro `p4K -0.017 (-3.40%, 15/16)`, `p32K -0.084 (-5.01%, 16/16)`, `p72K -0.236 (-6.95%, 16/16)`.
+- **Error-Priority Hygiene (`crates/evon-metal/src/engine.rs`, `AUD-029-B1` `FLAW-06`)**:
+  - Drains `pending_rb` unconditionally on all exit paths before propagating `loop_res?; rb_res?;` so primary verify/MTP errors are never masked by rollback drain errors.
+- **Regression Guards (`crates/evon-metal/src/batch.rs`)**:
+  - Added `max_tg` occupancy floor assertions (`mm_q5_k_l1_nr2_b3 >= 576`, `mm_q4_k_nr2h_b6 >= 512`) and extended narrow-M `Q4_K` parity check to `nt=6`.
+
+### Documented Falsifications (`OCC-030-01`)
+- `LAW-040`: Multi-split `5Q` shared-`tg_q` (`Q1` `2sp K=64 t256` & `Q2` `4sp K=32 t512`) regressed `+10.2%..+22.1%` M2 Max (`0..1/16`) and `+10.2%..+18.1%` M1 Pro (`0/16`) due to cross-split `threadgroup_barrier` coupling and `max_tg 640->576`.
+- `LAW-041`: Row-sequential `bl0`-then-`bl1` (`M2_row_seq`, `M3b_row_seq`) regressed `+18.8%..+54.7%` (`0/16`) on both chips despite higher `max_tg` due to 2× `y4` activation reload.
+- `5R` `R2_32_pad36` (`tg_k[64][36]`, `9,216 B`) rejected for strict `diff_bits == 0` gate (`22,628` 1-ULP diffs, `max_abs=1.192e-7`) and `p4K` regression (`+0.035 ms` M2 Max, `0/16`).
+
+### Verified (Dual-Host 4-Leg `v0.1.19` vs `v0.1.20` AB/BA & 6-Suite Acceptance, `v0.1.20` `swap_delta == 0.00 MB`)
+*(Note: on M1 Pro, the initial `v0.1.19` `e2e_v19_a1` baseline leg saw `swap_delta_mb=+110.63 MB` (`2051.12 -> 2161.75 MB`); every `v0.1.20` leg stayed flat at `0.00 MB` delta.)*
+- **Apple M2 Max (`38c`, `96 GB`, Metal 3.2)**:
+  - `bench_stage2c3b`: `48/48` greedy parity (note: `B2` leg hit transient load/thermal drift visible on untouched `B=1` `k0` `-1.03%..-3.07%`).
+  - `eval_pi_agent_native`: `12/12` (`733/852` MTP), mean `112.32 -> 113.73 tok/s (+1.25%; B-leg spread 115.91 vs 111.55)`.
+  - `eval_longctx_64k`: `PASS **91847**`, `ttft = 196,094.0 ms (-174.7 ms vs v0.1.19)`, `decode = 93.22 tok/s (+3.87% vs 89.75)`, `mtp=5/5`.
+  - `bench_stage2c4b_concurrent`: `4/4 + 3/3 + 4/4`, `0` starvation, `decode_agg = 118.31 tok/s`, `active_core = 11.719 GiB`.
+  - `bench_ttft_harnesses`: `12/12 PASS`, `db=0`, `warm = 388.5..942.1 ms`.
+- **Apple M1 Pro (`14c`, `16 GB` hard ceiling, Metal 4)**:
+  - `bench_stage2c3b`: `48/48` greedy parity, **11/12 cells win (`+0.03%..+5.57%`)** (`coding_lru/k2 +1.52%`, `tool_call_read/adaptive +5.57%`; single `tool_call_read/k1` `B1` outlier `42.49` vs `51.51..52.02 tok/s`).
+  - `eval_pi_agent_native`: `12/12` (`733/852` MTP), mean **`54.90 -> 57.26 tok/s (+4.29%; B-leg spread 55.53 vs 58.98)`**.
+  - `eval_longctx_64k`: `PASS **91847**`, `ttft = 413,010.4 ms (-697.4 ms vs v0.1.19)`, `decode = 31.15 tok/s`, `mtp=5/5` *(note: `v0.1.19` emitted `"91847"` `5 tok`, `mtp=4/4`, `20.65 tok/s`; decode jump not credited to `v0.1.20` since kernels are `diff_bits == 0`)*.
+  - `bench_stage2c4b_concurrent`: `4/4 + 3/3 + 4/4`, `0` starvation, `decode_agg = 67.48 tok/s`, `active_core = 10.480 GiB`.
+  - `bench_ttft_harnesses`: `12/12 PASS`, `db=0`, `warm = 763.2..1,789.3 ms`.
+
 ## [0.1.19] - 2026-12-29
 
 ### Changed

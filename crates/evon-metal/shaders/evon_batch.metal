@@ -1928,8 +1928,8 @@ kernel void kernel_evon_mm_q5_k_l1_nr2_t(
 
     for (uint ib = ix; ib < nb; ib += 4u) {
         const uint xo = (ib << 8u) + y_lane_off;
-        const float2 dm0 = float2(*(device const half2 *)bl0);
-        const float2 dm1 = float2(*(device const half2 *)bl1);
+        // v0.1.20 (FRN-019, M1_reg_split): defer dm0/dm1 load and split (ha,hb)/(hc,hd) & (la,lb)/(lc,ld)
+        // live ranges -> lifts B=3 max_tg 512->576 (16/16 wins both chips, -14.02% M2 / -4.72% M1, diff_bits==0).
         device const ushort *sc0 = (device const ushort *)(bl0 + sc_lane_off);
         device const ushort *sc1 = (device const ushort *)(bl1 + sc_lane_off);
         const ushort s0_0 = sc0[0], s0_2 = sc0[2], s0_4 = sc0[4];
@@ -1963,19 +1963,24 @@ kernel void kernel_evon_mm_q5_k_l1_nr2_t(
             for (uint t = 0u; t < BT; ++t) {
                 if (t < args.n_tok) {
                     device const float *y4 = x + ulong(t) * ulong(args.k) + xo;
-                    const float4 ha = *(device const float4 *)(y4 + 128u), hb = *(device const float4 *)(y4 + 132u);
-                    const float4 hc = *(device const float4 *)(y4 + 160u), hd = *(device const float4 *)(y4 + 164u);
-                    const float4 he0 = float4(ha.x, ha.z, hb.x, hb.z), ho0 = float4(ha.y, ha.w, hb.y, hb.w);
-                    const float4 he1 = float4(hc.x, hc.z, hd.x, hd.z), ho1 = float4(hc.y, hc.w, hd.y, hd.w);
-                    const float sy2 = (ha.x + ha.y) + (ha.z + ha.w) + (hb.x + hb.y) + (hb.z + hb.w);
-                    const float sy3 = (hc.x + hc.y) + (hc.z + hc.w) + (hd.x + hd.y) + (hd.z + hd.w);
-                    pos1[0][t] = fma(d0_4, dot(he0, float4(w0e0)) + dot(ho0, float4(w0o0)) * (1.0f / 256.0f),
-                                     d0_5 * (dot(he1, float4(w0e1)) * (1.0f / 16.0f) + dot(ho1, float4(w0o1))));
-                    neg1[0][t] = fma(sy2, m0_4, sy3 * m0_5);
-                    if (has_r1) {
-                        pos1[1][t] = fma(d1_4, dot(he0, float4(w1e0)) + dot(ho0, float4(w1o0)) * (1.0f / 256.0f),
-                                         d1_5 * (dot(he1, float4(w1e1)) * (1.0f / 16.0f) + dot(ho1, float4(w1o1))));
-                        neg1[1][t] = fma(sy2, m1_4, sy3 * m1_5);
+                    float a0, sy2, a1 = 0.0f;
+                    {
+                        const float4 ha = *(device const float4 *)(y4 + 128u), hb = *(device const float4 *)(y4 + 132u);
+                        const float4 he0 = float4(ha.x, ha.z, hb.x, hb.z), ho0 = float4(ha.y, ha.w, hb.y, hb.w);
+                        sy2 = (ha.x + ha.y) + (ha.z + ha.w) + (hb.x + hb.y) + (hb.z + hb.w);
+                        a0 = dot(he0, float4(w0e0)) + dot(ho0, float4(w0o0)) * (1.0f / 256.0f);
+                        if (has_r1) a1 = dot(he0, float4(w1e0)) + dot(ho0, float4(w1o0)) * (1.0f / 256.0f);
+                    }
+                    {
+                        const float4 hc = *(device const float4 *)(y4 + 160u), hd = *(device const float4 *)(y4 + 164u);
+                        const float4 he1 = float4(hc.x, hc.z, hd.x, hd.z), ho1 = float4(hc.y, hc.w, hd.y, hd.w);
+                        const float sy3 = (hc.x + hc.y) + (hc.z + hc.w) + (hd.x + hd.y) + (hd.z + hd.w);
+                        pos1[0][t] = fma(d0_4, a0, d0_5 * (dot(he1, float4(w0e1)) * (1.0f / 16.0f) + dot(ho1, float4(w0o1))));
+                        neg1[0][t] = fma(sy2, m0_4, sy3 * m0_5);
+                        if (has_r1) {
+                            pos1[1][t] = fma(d1_4, a1, d1_5 * (dot(he1, float4(w1e1)) * (1.0f / 16.0f) + dot(ho1, float4(w1o1))));
+                            neg1[1][t] = fma(sy2, m1_4, sy3 * m1_5);
+                        }
                     }
                 }
             }
@@ -1998,25 +2003,34 @@ kernel void kernel_evon_mm_q5_k_l1_nr2_t(
             const half4 w1o0 = half4((q1 & 0x0F00u) | ((h1 & hm1_od) << sh1));
             const half4 w1e1 = half4((q1 & 0x00F0u) | ((h1 & hm2_ev) << sh2_ev));
             const half4 w1o1 = half4((q1 >> 12u)    | ((h1 & hm2_od) >> sh2_od));
+            const float2 dm0 = float2(*(device const half2 *)bl0);
+            const float2 dm1 = float2(*(device const half2 *)bl1);
             #pragma unroll
             for (uint t = 0u; t < BT; ++t) {
                 if (t < args.n_tok) {
                     device const float *y4 = x + ulong(t) * ulong(args.k) + xo;
-                    const float4 la = *(device const float4 *)(y4 + 0u),  lb = *(device const float4 *)(y4 + 4u);
-                    const float4 lc = *(device const float4 *)(y4 + 32u), ld = *(device const float4 *)(y4 + 36u);
-                    const float4 ye0 = float4(la.x, la.z, lb.x, lb.z), yo0 = float4(la.y, la.w, lb.y, lb.w);
-                    const float4 ye1 = float4(lc.x, lc.z, ld.x, ld.z), yo1 = float4(lc.y, lc.w, ld.y, ld.w);
-                    const float sy0 = (la.x + la.y) + (la.z + la.w) + (lb.x + lb.y) + (lb.z + lb.w);
-                    const float sy1 = (lc.x + lc.y) + (lc.z + lc.w) + (ld.x + ld.y) + (ld.z + ld.w);
-                    const float pos0 = fma(d0_0, dot(ye0, float4(w0e0)) + dot(yo0, float4(w0o0)) * (1.0f / 256.0f),
-                                       fma(d0_1, dot(ye1, float4(w0e1)) * (1.0f / 16.0f) + dot(yo1, float4(w0o1)), pos1[0][t]));
-                    const float neg0 = fma(sy0, m0_0, fma(sy1, m0_1, neg1[0][t]));
-                    acc[0][t] = fma(dm0.x, pos0, fma(-dm0.y, neg0, acc[0][t]));
-                    if (has_r1) {
-                        const float posr = fma(d1_0, dot(ye0, float4(w1e0)) + dot(yo0, float4(w1o0)) * (1.0f / 256.0f),
-                                           fma(d1_1, dot(ye1, float4(w1e1)) * (1.0f / 16.0f) + dot(yo1, float4(w1o1)), pos1[1][t]));
-                        const float negr = fma(sy0, m1_0, fma(sy1, m1_1, neg1[1][t]));
-                        acc[1][t] = fma(dm1.x, posr, fma(-dm1.y, negr, acc[1][t]));
+                    float a0, sy0, a1 = 0.0f;
+                    {
+                        const float4 la = *(device const float4 *)(y4 + 0u),  lb = *(device const float4 *)(y4 + 4u);
+                        const float4 ye0 = float4(la.x, la.z, lb.x, lb.z), yo0 = float4(la.y, la.w, lb.y, lb.w);
+                        sy0 = (la.x + la.y) + (la.z + la.w) + (lb.x + lb.y) + (lb.z + lb.w);
+                        a0 = dot(ye0, float4(w0e0)) + dot(yo0, float4(w0o0)) * (1.0f / 256.0f);
+                        if (has_r1) a1 = dot(ye0, float4(w1e0)) + dot(yo0, float4(w1o0)) * (1.0f / 256.0f);
+                    }
+                    {
+                        const float4 lc = *(device const float4 *)(y4 + 32u), ld = *(device const float4 *)(y4 + 36u);
+                        const float4 ye1 = float4(lc.x, lc.z, ld.x, ld.z), yo1 = float4(lc.y, lc.w, ld.y, ld.w);
+                        const float sy1 = (lc.x + lc.y) + (lc.z + lc.w) + (ld.x + ld.y) + (ld.z + ld.w);
+                        const float pos0 = fma(d0_0, a0,
+                                           fma(d0_1, dot(ye1, float4(w0e1)) * (1.0f / 16.0f) + dot(yo1, float4(w0o1)), pos1[0][t]));
+                        const float neg0 = fma(sy0, m0_0, fma(sy1, m0_1, neg1[0][t]));
+                        acc[0][t] = fma(dm0.x, pos0, fma(-dm0.y, neg0, acc[0][t]));
+                        if (has_r1) {
+                            const float posr = fma(d1_0, a1,
+                                               fma(d1_1, dot(ye1, float4(w1e1)) * (1.0f / 16.0f) + dot(yo1, float4(w1o1)), pos1[1][t]));
+                            const float negr = fma(sy0, m1_0, fma(sy1, m1_1, neg1[1][t]));
+                            acc[1][t] = fma(dm1.x, posr, fma(-dm1.y, negr, acc[1][t]));
+                        }
                     }
                 }
             }
@@ -3807,23 +3821,48 @@ kernel void kernel_evon_mm_q4_k_nr2h_t(
             const w4_t q0e1 = w4_t(q10 & 0x00F0u), q0o1 = w4_t(q10 & 0xF000u);
             const w4_t q1e0 = w4_t(q11 & 0x000Fu), q1o0 = w4_t(q11 & 0x0F00u);
             const w4_t q1e1 = w4_t(q11 & 0x00F0u), q1o1 = w4_t(q11 & 0xF000u);
+            // v0.1.20 (M3_reg_split): scope (la,lb)/(lc,ld) on BT==2,6 (lifts B=6 max_tg 448->512,
+            // 16/16 wins both chips, -7.57% M2 / -5.15% M1; excludes B=3/4 where split hurts or ties).
+            constexpr bool SPLIT_REGS = (BT == 2u || BT == 6u);
             #pragma unroll
             for (uint b = 0u; b < BT; ++b) {
                 if (b < args.n_tok) {
                     device const float *y4 = x + ulong(b) * ulong(args.k) + xo;
-                    const float4 la = *(device const float4 *)(y4 + 0u), lb = *(device const float4 *)(y4 + 4u);
-                    const float4 lc = *(device const float4 *)(y4 + 32u), ld = *(device const float4 *)(y4 + 36u);
-                    const float sy0 = (la.x + la.y) + (la.z + la.w) + (lb.x + lb.y) + (lb.z + lb.w);
-                    const float sy1 = (lc.x + lc.y) + (lc.z + lc.w) + (ld.x + ld.y) + (ld.z + ld.w);
-                    const float4 ye0 = float4(la.x, la.z, lb.x, lb.z), yo0 = float4(la.y, la.w, lb.y, lb.w);
-                    const float4 ye1 = float4(lc.x, lc.z, ld.x, ld.z), yo1 = float4(lc.y, lc.w, ld.y, ld.w);
-                    const float p0 = fma(dv0.x, fma(dot(yo0, float4(q0o0)), 1.0f / 256.0f, dot(ye0, float4(q0e0))),
-                                         dv0.y * fma(dot(yo1, float4(q0o1)), 1.0f / 256.0f, dot(ye1, float4(q0e1))));
-                    acc0[b] = fma(d0.x, p0, fma(-d0.y, fma(sy0, mv0.x, sy1 * mv0.y), acc0[b]));
-                    if (has_r1) {
-                        const float p1 = fma(dv1.x, fma(dot(yo0, float4(q1o0)), 1.0f / 256.0f, dot(ye0, float4(q1e0))),
-                                             dv1.y * fma(dot(yo1, float4(q1o1)), 1.0f / 256.0f, dot(ye1, float4(q1e1))));
-                        acc1[b] = fma(d1.x, p1, fma(-d1.y, fma(sy0, mv1.x, sy1 * mv1.y), acc1[b]));
+                    if (SPLIT_REGS) {
+                        float a0, sy0, a1 = 0.0f;
+                        {
+                            const float4 la = *(device const float4 *)(y4 + 0u), lb = *(device const float4 *)(y4 + 4u);
+                            sy0 = (la.x + la.y) + (la.z + la.w) + (lb.x + lb.y) + (lb.z + lb.w);
+                            const float4 ye0 = float4(la.x, la.z, lb.x, lb.z), yo0 = float4(la.y, la.w, lb.y, lb.w);
+                            a0 = fma(dot(yo0, float4(q0o0)), 1.0f / 256.0f, dot(ye0, float4(q0e0)));
+                            if (has_r1) a1 = fma(dot(yo0, float4(q1o0)), 1.0f / 256.0f, dot(ye0, float4(q1e0)));
+                        }
+                        {
+                            const float4 lc = *(device const float4 *)(y4 + 32u), ld = *(device const float4 *)(y4 + 36u);
+                            const float sy1 = (lc.x + lc.y) + (lc.z + lc.w) + (ld.x + ld.y) + (ld.z + ld.w);
+                            const float4 ye1 = float4(lc.x, lc.z, ld.x, ld.z), yo1 = float4(lc.y, lc.w, ld.y, ld.w);
+                            const float p0 = fma(dv0.x, a0, dv0.y * fma(dot(yo1, float4(q0o1)), 1.0f / 256.0f, dot(ye1, float4(q0e1))));
+                            acc0[b] = fma(d0.x, p0, fma(-d0.y, fma(sy0, mv0.x, sy1 * mv0.y), acc0[b]));
+                            if (has_r1) {
+                                const float p1 = fma(dv1.x, a1, dv1.y * fma(dot(yo1, float4(q1o1)), 1.0f / 256.0f, dot(ye1, float4(q1e1))));
+                                acc1[b] = fma(d1.x, p1, fma(-d1.y, fma(sy0, mv1.x, sy1 * mv1.y), acc1[b]));
+                            }
+                        }
+                    } else {
+                        const float4 la = *(device const float4 *)(y4 + 0u), lb = *(device const float4 *)(y4 + 4u);
+                        const float4 lc = *(device const float4 *)(y4 + 32u), ld = *(device const float4 *)(y4 + 36u);
+                        const float sy0 = (la.x + la.y) + (la.z + la.w) + (lb.x + lb.y) + (lb.z + lb.w);
+                        const float sy1 = (lc.x + lc.y) + (lc.z + lc.w) + (ld.x + ld.y) + (ld.z + ld.w);
+                        const float4 ye0 = float4(la.x, la.z, lb.x, lb.z), yo0 = float4(la.y, la.w, lb.y, lb.w);
+                        const float4 ye1 = float4(lc.x, lc.z, ld.x, ld.z), yo1 = float4(lc.y, lc.w, ld.y, ld.w);
+                        const float p0 = fma(dv0.x, fma(dot(yo0, float4(q0o0)), 1.0f / 256.0f, dot(ye0, float4(q0e0))),
+                                             dv0.y * fma(dot(yo1, float4(q0o1)), 1.0f / 256.0f, dot(ye1, float4(q0e1))));
+                        acc0[b] = fma(d0.x, p0, fma(-d0.y, fma(sy0, mv0.x, sy1 * mv0.y), acc0[b]));
+                        if (has_r1) {
+                            const float p1 = fma(dv1.x, fma(dot(yo0, float4(q1o0)), 1.0f / 256.0f, dot(ye0, float4(q1e0))),
+                                                 dv1.y * fma(dot(yo1, float4(q1o1)), 1.0f / 256.0f, dot(ye1, float4(q1e1))));
+                            acc1[b] = fma(d1.x, p1, fma(-d1.y, fma(sy0, mv1.x, sy1 * mv1.y), acc1[b]));
+                        }
                     }
                 }
             }
@@ -3844,23 +3883,46 @@ kernel void kernel_evon_mm_q4_k_nr2h_t(
             const w4_t q0e1 = w4_t(q20 & 0x00F0u), q0o1 = w4_t(q20 & 0xF000u);
             const w4_t q1e0 = w4_t(q21 & 0x000Fu), q1o0 = w4_t(q21 & 0x0F00u);
             const w4_t q1e1 = w4_t(q21 & 0x00F0u), q1o1 = w4_t(q21 & 0xF000u);
+            constexpr bool SPLIT_REGS = (BT == 2u || BT == 6u);
             #pragma unroll
             for (uint b = 0u; b < BT; ++b) {
                 if (b < args.n_tok) {
                     device const float *y4 = x + ulong(b) * ulong(args.k) + xo;
-                    const float4 ha = *(device const float4 *)(y4 + 128u), hb = *(device const float4 *)(y4 + 132u);
-                    const float4 hc = *(device const float4 *)(y4 + 160u), hd = *(device const float4 *)(y4 + 164u);
-                    const float sy2 = (ha.x + ha.y) + (ha.z + ha.w) + (hb.x + hb.y) + (hb.z + hb.w);
-                    const float sy3 = (hc.x + hc.y) + (hc.z + hc.w) + (hd.x + hd.y) + (hd.z + hd.w);
-                    const float4 he0 = float4(ha.x, ha.z, hb.x, hb.z), ho0 = float4(ha.y, ha.w, hb.y, hb.w);
-                    const float4 he1 = float4(hc.x, hc.z, hd.x, hd.z), ho1 = float4(hc.y, hc.w, hd.y, hd.w);
-                    const float p0 = fma(dv0.x, fma(dot(ho0, float4(q0o0)), 1.0f / 256.0f, dot(he0, float4(q0e0))),
-                                         dv0.y * fma(dot(ho1, float4(q0o1)), 1.0f / 256.0f, dot(he1, float4(q0e1))));
-                    acc0[b] = fma(d0.x, p0, fma(-d0.y, fma(sy2, mv0.x, sy3 * mv0.y), acc0[b]));
-                    if (has_r1) {
-                        const float p1 = fma(dv1.x, fma(dot(ho0, float4(q1o0)), 1.0f / 256.0f, dot(he0, float4(q1e0))),
-                                             dv1.y * fma(dot(ho1, float4(q1o1)), 1.0f / 256.0f, dot(he1, float4(q1e1))));
-                        acc1[b] = fma(d1.x, p1, fma(-d1.y, fma(sy2, mv1.x, sy3 * mv1.y), acc1[b]));
+                    if (SPLIT_REGS) {
+                        float a0, sy2, a1 = 0.0f;
+                        {
+                            const float4 ha = *(device const float4 *)(y4 + 128u), hb = *(device const float4 *)(y4 + 132u);
+                            sy2 = (ha.x + ha.y) + (ha.z + ha.w) + (hb.x + hb.y) + (hb.z + hb.w);
+                            const float4 he0 = float4(ha.x, ha.z, hb.x, hb.z), ho0 = float4(ha.y, ha.w, hb.y, hb.w);
+                            a0 = fma(dot(ho0, float4(q0o0)), 1.0f / 256.0f, dot(he0, float4(q0e0)));
+                            if (has_r1) a1 = fma(dot(ho0, float4(q1o0)), 1.0f / 256.0f, dot(he0, float4(q1e0)));
+                        }
+                        {
+                            const float4 hc = *(device const float4 *)(y4 + 160u), hd = *(device const float4 *)(y4 + 164u);
+                            const float sy3 = (hc.x + hc.y) + (hc.z + hc.w) + (hd.x + hd.y) + (hd.z + hd.w);
+                            const float4 he1 = float4(hc.x, hc.z, hd.x, hd.z), ho1 = float4(hc.y, hc.w, hd.y, hd.w);
+                            const float p0 = fma(dv0.x, a0, dv0.y * fma(dot(ho1, float4(q0o1)), 1.0f / 256.0f, dot(he1, float4(q0e1))));
+                            acc0[b] = fma(d0.x, p0, fma(-d0.y, fma(sy2, mv0.x, sy3 * mv0.y), acc0[b]));
+                            if (has_r1) {
+                                const float p1 = fma(dv1.x, a1, dv1.y * fma(dot(ho1, float4(q1o1)), 1.0f / 256.0f, dot(he1, float4(q1e1))));
+                                acc1[b] = fma(d1.x, p1, fma(-d1.y, fma(sy2, mv1.x, sy3 * mv1.y), acc1[b]));
+                            }
+                        }
+                    } else {
+                        const float4 ha = *(device const float4 *)(y4 + 128u), hb = *(device const float4 *)(y4 + 132u);
+                        const float4 hc = *(device const float4 *)(y4 + 160u), hd = *(device const float4 *)(y4 + 164u);
+                        const float sy2 = (ha.x + ha.y) + (ha.z + ha.w) + (hb.x + hb.y) + (hb.z + hb.w);
+                        const float sy3 = (hc.x + hc.y) + (hc.z + hc.w) + (hd.x + hd.y) + (hd.z + hd.w);
+                        const float4 he0 = float4(ha.x, ha.z, hb.x, hb.z), ho0 = float4(ha.y, ha.w, hb.y, hb.w);
+                        const float4 he1 = float4(hc.x, hc.z, hd.x, hd.z), ho1 = float4(hc.y, hc.w, hd.y, hd.w);
+                        const float p0 = fma(dv0.x, fma(dot(ho0, float4(q0o0)), 1.0f / 256.0f, dot(he0, float4(q0e0))),
+                                             dv0.y * fma(dot(ho1, float4(q0o1)), 1.0f / 256.0f, dot(he1, float4(q0e1))));
+                        acc0[b] = fma(d0.x, p0, fma(-d0.y, fma(sy2, mv0.x, sy3 * mv0.y), acc0[b]));
+                        if (has_r1) {
+                            const float p1 = fma(dv1.x, fma(dot(ho0, float4(q1o0)), 1.0f / 256.0f, dot(he0, float4(q1e0))),
+                                                 dv1.y * fma(dot(ho1, float4(q1o1)), 1.0f / 256.0f, dot(he1, float4(q1e1))));
+                            acc1[b] = fma(d1.x, p1, fma(-d1.y, fma(sy2, mv1.x, sy3 * mv1.y), acc1[b]));
+                        }
                     }
                 }
             }

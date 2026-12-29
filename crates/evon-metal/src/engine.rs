@@ -3218,11 +3218,16 @@ mod macos {
                 })();
 
                 // Mandatory exit drain on ALL exit paths (EOS, max_tokens, max_ctx, Err; F-02).
-                if let Some(rb) = pending_rb.take() {
+                // Drain unconditionally before returning, but propagate primary loop_res first
+                // so verify/MTP errors are never masked by rollback drain errors (AUD-029-B1 FLAW-06).
+                let rb_res = if let Some(rb) = pending_rb.take() {
                     rb.wait_until_completed();
-                    ensure_cb_completed(&rb, "rollback_async_drain")?;
-                }
+                    ensure_cb_completed(&rb, "rollback_async_drain")
+                } else {
+                    Ok(())
+                };
                 loop_res?;
+                rb_res?;
             }
 
             let decode_ms = decode_start.elapsed().as_secs_f64() * 1e3;
