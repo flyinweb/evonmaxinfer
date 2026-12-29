@@ -183,6 +183,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut active_shard_bytes = args.active_shard_bytes;
     let backend: Arc<dyn InferenceBackend> = if let Some(dir) = args.model_dir {
         #[cfg(target_os = "macos")]
