@@ -2,6 +2,27 @@
 
 All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.26] - 2026-12-30
+
+### Changed & Removed (`PRIN-OCCAM` — `-1` PSO, `BatchPipelines: 77 -> 76`, Total PSOs `194 -> 193`, `diff_bits == 0`)
+- **QSA `5Q` Phase-3 Scalar Writes `my_kv[8][35]` (`EXP-036-02`, `crates/evon-metal/shaders/evon_qsa_ple.metal`, `0` new PSOs, `diff_bits == 0`)**:
+  - Replaced `my_kv[8][36]` `float4` Phase-3 write stride with `my_kv[8][35]` scalar writes (`-128 B` threadgroup SRAM: `14,432 -> 14,304 B`, `max_tg=512` preserved).
+  - Stage-1 16-pair dual-host AB/BA: **`16/16` wins on both chips (`diff_bits=0/0`)** — M2 Max `p4096: 3.0488 -> 2.8240 ms (-0.2248 ms / -7.37%)`, `p16384: -0.2236 ms (-7.36%)`; M1 Pro `p4096: 8.9907 -> 8.3251 ms (-0.6656 ms / -7.40%)`, `p16384: -0.6657 ms (-7.40%)`.
+- **Unified `hc_down Q8_0` Trunk onto Bank-Conflict-Free `sk4_8x8_pad9` (`EXP-036-03`, `crates/evon-metal/shaders/evon_batch.metal`, `crates/evon-metal/src/batch.rs`, `-1` PSO)**:
+  - Upgraded `kernel_evon_hc_down_q8_0_mma_sk_fused_t<4u>` (`sk4_8x8_pad9`, `tg_x` stride `12u -> 9u`, `9.00 KiB` SRAM, 1-way `32/32` banks, `N_SG=4` contiguous split-K). Stage-1 beat `sk4_s12` **`16/16` on both chips** (`B=32`: M2 Max `3.4209 -> 3.0023 ms [-0.4186 ms / -12.24%]`, M1 Pro `10.1939 -> 9.1273 ms [-1.0667 ms / -10.46%]`).
+  - Deleted `kernel_evon_hc_down_q8_0_sg2x2_sk8_b32` (`-1` PSO, `BatchPipelines: 77 -> 76`, total live PSOs `194 -> 193`) and `encode_hc_down_sk4_batch`, unifying all 4 trunk callers and `profile_stage2c3e` onto `encode_hc_down_batch` (`n_tok >= 9 && !is_q4k`). Note: `sg2x2_sk8_b32` (`N_SG=8` strided split-K) previously ran only inside `profile_stage2c3e` while trunk called `sk4_s12`; swapping `sg2x2_sk8_b32` into trunk caused M1 Pro concurrent Test 2 `decode_parity=2/3` (`EXP-036-04`, reverted under strict parity).
+
+### Documented Falsifications (`EXP-036-01`, `EXP-036-04`)
+- **`EXP-036-01` (`FRN-027` — MoE `5N/5O/5P` prefetch trim)**: Rejected (`0/16` across all variants/dtypes/distributions/chips: M2 Max `+5.60%..+15.79%`, M1 Pro `+4.33%..+11.93%`), extending `LAW-022` to Apple7 M1 Pro and `5N IQ2_XXS`.
+- **`EXP-036-04` (`sg2x2_sk8_b32` trunk swap)**: Rejected (`REJECT_PRECISION`) after `N_SG=8` strided split-K flipped M1 Pro `bench_stage2c4b_concurrent` Test 2 decode parity `3/3 -> 2/3`; unified onto `N_SG=4` contiguous `sk4_8x8_pad9` (`3/3` restored).
+
+### Verified (6 Local Quality Gates + Dual-Host 4-Leg AB/BA + All 7 Acceptance Suites, ALL 14 `swap_delta == 0.00 MB`)
+- **M1 Pro `14c` `16 GiB` 4-leg AB/BA (`v0.1.25-lts` vs `v0.1.26`)**: `b8_p64` **`63.790 -> 63.631 ms (-0.159 ms / -0.25%)`**, `b8_p4096` **`66.900 -> 66.595 ms (-0.305 ms / -0.46%)`** (`qsa_core -0.204 ms / -6.37%`), `b32_p64` **`163.351 -> 162.904 ms (-0.447 ms / -0.27%)`**, `b32_p4096` **`172.107 -> 170.795 ms (-1.313 ms / -0.76%)`** (`qsa_core 10.115 -> 9.393 ms / -0.722 ms / -7.14%`). *(Standalone `hc_down` column in `profile_stage2c3e` rose `+1.499 ms` only because `v0.1.25` profiled `sg2x2_sk8_b32` instead of the trunk's `sk4_s12`.)*
+- **M2 Max `38c` `96 GiB` 4-leg AB/BA (`v0.1.25-lts` vs `v0.1.26`)**: `b8_p4096` `full 34.908 -> 34.306 ms (-0.602 ms / -1.73%)` (`qsa_core -0.145 ms / -8.21%`), `b32_p64` `full 82.222 -> 78.664 ms (-3.559 ms / -4.33%)` (`qsa_core -0.069 ms / -6.61%`), `b32_p4096` `qsa_core -0.051 ms (-1.08%)`.
+- **Apple M2 Max (`38c`, `96 GiB`, Metal 3.2)**: `pi_agent_native` `12/12` avg **`110.60 tok/s`** (best `150.46`, `733/852` MTP), `e2e` `12/12` parity (`coding_lru 124.49`, `tool_call_read 126.18`, `reasoning_low 87.20`, `pre4k 401.7 tok/s`, `mtp_b1 1.524 ms`), **`64K` `PASS **91847**` (`prefill 370.06 tok/s`, `ttft 196,966.0 ms` [-4.68 s], `decode 82.64 tok/s`, `mtp=5/5`)**, `concurrent` `4/4+3/3+4/4` (`conc 79.07 / 1.53x`, `dec_agg 124.51 / 1.78x`, `starv=0`), `ttft_harnesses` `12/12` (`371.6..875.7 ms`, `db=0`), `evonwork_lts` `ALL PASS` (`#30: 143.0..302.8 ms`, `#32: 28/28`, `#34: 38/40 102.51 tok/s`), `core 10.036–11.719 GiB`, **`swap_delta = 0.00 MB`**.
+- **Apple M1 Pro (`14c`, `16 GiB`, Metal 4)**: `pi_agent_native` `12/12` avg **`56.65 tok/s`** (best `67.85`, `733/852` MTP), `e2e` `12/12` parity (`coding_lru 56.85`, `tool_call_read 62.17`, `reasoning_low 45.93`, `pre4k 184.7 tok/s`, `mtp_b1 3.672 ms`), **`64K` `PASS **91847**` (`prefill 179.15 tok/s`, `ttft 406,869.8 ms` [-3.59 s], `decode 33.86 tok/s` [+10.8%], `mtp=5/5`)**, `concurrent` `4/4+3/3+4/4` (`conc 38.41 / 1.41x`, `dec_agg 68.11 / 1.70x`, `starv=0`, Test 2 `3/3`), `ttft_harnesses` `12/12` (`795.6..1,801.7 ms`, max `34.91x`, `db=0`), `evonwork_lts` `ALL PASS` (`#30: 281.7..589.4 ms`, `#32: 28/28`, `#34: 38/40 53.68 tok/s`), `core 10.031–10.541 GiB`, **`swap_delta = 0.00 MB`**.
+- *Note: Frozen LTS branch `lts/v0.1.25` (`v0.1.25-lts`) and `lts/v0.1.24` (`v0.1.24-lts`) remain intact and immutable.*
+
 ## [0.1.25-lts] - 2026-12-30
 
 ### Added (LTS Branch `lts/v0.1.25` & Release Tag `v0.1.25-lts` — EvonWork Issues `#30..#34`)

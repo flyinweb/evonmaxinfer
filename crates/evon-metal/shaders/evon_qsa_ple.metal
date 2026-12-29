@@ -4873,16 +4873,21 @@ kernel void kernel_evon_qsa_gqa_grouped_s14k_5q_t(
             }
             #pragma unroll
             for (uint qb_i = 0u; qb_i < 2u; ++qb_i) {
-                threadgroup float4 *dv = (threadgroup float4 *)(my_kv + j * 36u + k0_q4);
+                // v0.1.26 (EXP-036-02): Phase-3 P*V my_kv[8][35] (scalar writes, 4,480 B)
+                // breaks 4-way write bank conflicts (8/32 -> 28/32 max_way=2), winning 16/16
+                // at p=4K & p=16K on both M2 Max (-0.225 ms, -7.4%) and M1 Pro (-0.666 ms, -7.4%), diff_bits==0.
                 const float d = float(qb_i == 0u ? d0 : d1);
                 const uchar4 q4 = qb_i == 0u ? q0 : q1;
-                dv[0] = (vc != nullptr) ? ((float4(q4 & uchar(0x0Fu)) - 8.0f) * d) : float4(0.0f);
-                dv[4] = (vc != nullptr) ? ((float4(q4 >> 4u) - 8.0f) * d) : float4(0.0f);
+                const float4 vlo = (vc != nullptr) ? ((float4(q4 & uchar(0x0Fu)) - 8.0f) * d) : float4(0.0f);
+                const float4 vhi = (vc != nullptr) ? ((float4(q4 >> 4u) - 8.0f) * d) : float4(0.0f);
+                threadgroup float *dv = my_kv + j * 35u + k0_q4;
+                dv[0] = vlo.x; dv[1] = vlo.y; dv[2] = vlo.z; dv[3] = vlo.w;
+                dv[16] = vhi.x; dv[17] = vhi.y; dv[18] = vhi.z; dv[19] = vhi.w;
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 #pragma unroll
                 for (uint cc = 0u; cc < 4u; ++cc) {
                     simdgroup_matrix<float, 8, 8> mv;
-                    simdgroup_load(mv, my_kv + cc * 8u, 36u);
+                    simdgroup_load(mv, my_kv + cc * 8u, 35u);
                     simdgroup_multiply_accumulate(acc_o[qb_i * 4u + cc], mp, mv, acc_o[qb_i * 4u + cc]);
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);

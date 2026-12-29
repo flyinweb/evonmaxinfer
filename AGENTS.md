@@ -62,15 +62,15 @@ crates/
 ├── evon-kv/       # Q4_0 block packing w/ HyperHadamard, PagedKvPool (PAGE_TOKENS=64), EVONSNAP v2 (F_NOCACHE)
 ├── evon-sampler/  # ReasoningBudgetSampler (8-gram loop stop), ToolCallCircuitBreaker, edit guards
 └── evon-server/   # axum OpenAI server: NativeMetalBackend, EvonTtftFramework, queue.rs, auth.rs, evonwork-v1
-    └── tests/     # lts_evonwork_contract.rs (4/4 frozen contract & EVONSNAP v2 resilience suite)
+    └── tests/     # lts_evonwork_contract.rs (5/5 frozen contract & EVONSNAP v2 resilience suite)
 docs/
 ├── TTFT_FRAMEWORK.md  # Open <2s cold-session TTFT framework design & extension guide
 └── CICD_MIGRATION.md  # Self-hosted M2 Max macOS + Linux Tart VM runner setup & security hardening
 experiments/
-├── manifest.json  # Machine-readable index of dual-host v0.1.25-lts metrics, gates, and JSON artifacts
+├── manifest.json  # Machine-readable index of dual-host v0.1.26 metrics, gates, and JSON artifacts
 ├── data/          # Sanitized reproducible benchmark & qualification JSON/JSONL records
 ├── scripts/       # Historical Wave 0–9 Python evaluation & parity scripts (preserved for archive)
-└── REPORT.md      # Pure-Rust dual-host v0.1.25-lts report + Historical Waves 0–9 M1 Max archive
+└── REPORT.md      # Pure-Rust dual-host v0.1.26 report + Historical Waves 0–9 M1 Max archive
 ```
 
 ## How to Add or Modify a Metal Kernel (Required Checklist)

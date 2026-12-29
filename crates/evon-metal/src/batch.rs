@@ -235,7 +235,6 @@ mod macos {
         pub hc_norm_batch: ComputePipelineState,
         pub hc_post_norm_batch: ComputePipelineState,
         pub hc_down_q8_0_b1: ComputePipelineState,
-        pub hc_down_q8_0_sg2x2_sk8_b32: ComputePipelineState,
         pub hc_down_q8_0_mma_sk4_fused_b32: ComputePipelineState,
         pub hc_down_q4_k_batch: ComputePipelineState,
         pub hc_up_mix_q4_k_batch: ComputePipelineState,
@@ -310,7 +309,6 @@ mod macos {
                 hc_norm_batch: p("kernel_evon_hc_norm_batch")?,
                 hc_post_norm_batch: p("kernel_evon_hc_post_norm_batch")?,
                 hc_down_q8_0_b1: p("kernel_evon_hc_down_q8_0_batch_b1")?,
-                hc_down_q8_0_sg2x2_sk8_b32: p("kernel_evon_hc_down_q8_0_sg2x2_sk8_b32")?,
                 hc_down_q8_0_mma_sk4_fused_b32: p("kernel_evon_hc_down_q8_0_mma_sk4_fused_b32")?,
                 hc_down_q4_k_batch: p("kernel_evon_hc_down_q4_k_batch")?,
                 hc_up_mix_q4_k_batch: p("kernel_evon_hc_up_mix_q4_k_batch")?,
@@ -596,48 +594,6 @@ mod macos {
         }
 
         #[allow(clippy::too_many_arguments)]
-        pub fn encode_hc_down_sk4_batch(
-            &self,
-            enc: &ComputeCommandEncoderRef,
-            is_q4k: bool,
-            args: &EvbHcDownArgs,
-            w: (&BufferRef, u64),
-            xn: (&BufferRef, u64),
-            lo_out: (&BufferRef, u64),
-            inj_out: (&BufferRef, u64),
-            _skip_barriers: bool,
-        ) {
-            if is_q4k || args.n_tok < 9 {
-                self.encode_hc_down_batch(enc, is_q4k, args, w, xn, lo_out, inj_out);
-                return;
-            }
-            let total_n = args.n_lo
-                + if args.has_inject != 0 {
-                    args.hc_mult
-                } else {
-                    0
-                };
-            enc.set_compute_pipeline_state(&self.hc_down_q8_0_mma_sk4_fused_b32);
-            enc.set_bytes(
-                0,
-                mem::size_of::<EvbHcDownArgs>() as u64,
-                (args as *const EvbHcDownArgs).cast(),
-            );
-            enc.set_buffer(1, Some(w.0), w.1);
-            enc.set_buffer(2, Some(xn.0), xn.1);
-            enc.set_buffer(3, Some(lo_out.0), lo_out.1);
-            enc.set_buffer(4, Some(inj_out.0), inj_out.1);
-            enc.dispatch_thread_groups(
-                MTLSize::new(
-                    u64::from(total_n.div_ceil(8)),
-                    u64::from(args.n_tok.div_ceil(8)),
-                    1,
-                ),
-                MTLSize::new(128, 1, 1),
-            );
-        }
-
-        #[allow(clippy::too_many_arguments)]
         pub fn encode_hc_down_batch(
             &self,
             enc: &ComputeCommandEncoderRef,
@@ -675,10 +631,10 @@ mod macos {
                         256u64,
                     ),
                     _ => (
-                        &self.hc_down_q8_0_sg2x2_sk8_b32,
+                        &self.hc_down_q8_0_mma_sk4_fused_b32,
                         u64::from(total_n.div_ceil(8)),
-                        u64::from(args.n_tok.div_ceil(16)),
-                        256u64,
+                        u64::from(args.n_tok.div_ceil(8)),
+                        128u64,
                     ),
                 }
             };
@@ -2050,7 +2006,7 @@ mod macos {
                 }
 
                 // Attn HC down (Q8_0) -> up_mix (Q4_K)
-                bt.encode_hc_down_sk4_batch(
+                bt.encode_hc_down_batch(
                     enc,
                     false,
                     &EvbHcDownArgs {
@@ -2067,7 +2023,6 @@ mod macos {
                     (&batch.xn, 0),
                     (&batch.lo, 0),
                     (&batch.inj, 0),
-                    skip_barriers,
                 );
                 b1(enc, &batch.lo);
                 bt.encode_hc_up_mix_batch(
@@ -2820,7 +2775,7 @@ mod macos {
                 );
                 b2(enc, &batch.res_hc, &batch.xn);
 
-                bt.encode_hc_down_sk4_batch(
+                bt.encode_hc_down_batch(
                     enc,
                     false,
                     &EvbHcDownArgs {
@@ -2837,7 +2792,6 @@ mod macos {
                     (&batch.xn, 0),
                     (&batch.lo, 0),
                     (&batch.inj, 0),
-                    skip_barriers,
                 );
                 b1(enc, &batch.lo);
                 bt.encode_hc_up_mix_batch(
@@ -4546,7 +4500,7 @@ mod macos {
             }
 
             // Shared Attn HC down (Q8_0) -> up_mix (Q4_K)
-            bt.encode_hc_down_sk4_batch(
+            bt.encode_hc_down_batch(
                 enc,
                 false,
                 &EvbHcDownArgs {
@@ -4563,7 +4517,6 @@ mod macos {
                 (&batch.xn, 0),
                 (&batch.lo, 0),
                 (&batch.inj, 0),
-                skip_barriers,
             );
             b1(enc, &batch.lo);
             bt.encode_hc_up_mix_batch(
@@ -5259,7 +5212,7 @@ mod macos {
             );
             b2(enc, &batch.res_hc, &batch.xn);
 
-            bt.encode_hc_down_sk4_batch(
+            bt.encode_hc_down_batch(
                 enc,
                 false,
                 &EvbHcDownArgs {
@@ -5276,7 +5229,6 @@ mod macos {
                 (&batch.xn, 0),
                 (&batch.lo, 0),
                 (&batch.inj, 0),
-                skip_barriers,
             );
             b1(enc, &batch.lo);
             bt.encode_hc_up_mix_batch(
