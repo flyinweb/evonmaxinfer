@@ -1,6 +1,6 @@
 # `EvonTtftFramework` — Open `< 2 s` Cold-Session TTFT Acceleration Framework
 
-`EvonTtftFramework` eliminates the 15–40 s+ first-turn stall when opening a brand-new session inside mainstream coding agent harnesses while strictly respecting the **16 GB Apple Silicon physical memory ceiling** (`Active Core <= 12.0 GiB`, `Swap Delta == 0.00 MB`) and maintaining **bit-exact parity (`diff_bits == 0`)** vs cold uncached prefill. Its `GET /v1/ttft/status` and `POST /v1/ttft/warmup` HTTP endpoints are frozen as part of the `evonwork-v1` LTS contract (`v0.1.23-lts+`).
+`EvonTtftFramework` eliminates the 15–40 s+ first-turn stall when opening a brand-new session inside mainstream coding agent harnesses while strictly respecting the **16 GB Apple Silicon physical memory ceiling** (`Active Core <= 12.0 GiB`, `Swap Delta == 0.00 MB`) and maintaining **bit-exact parity (`diff_bits == 0`)** vs cold uncached prefill. Its `GET /v1/ttft/status` and `POST /v1/ttft/warmup` HTTP endpoints are frozen as part of the `evonwork-v1` LTS contract (`v0.1.23-lts`, current LTS branch `lts/v0.1.24` / `v0.1.24-lts`).
 
 ## Architecture Overview
 

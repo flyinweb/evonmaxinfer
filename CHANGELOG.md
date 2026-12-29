@@ -2,6 +2,13 @@
 
 All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.24-lts] - 2026-12-30
+
+### Added (LTS Branch `lts/v0.1.24` & Release Tag `v0.1.24-lts`)
+- Cut dedicated Long-Term Support branch **`lts/v0.1.24`** and immutable release tag **`v0.1.24-lts`** from verified `v0.1.24` (`44282da` + Linux rustdoc fix `923eed9`), keeping `v0.1.23-lts` intact and immutable.
+- Synchronized all repository documentation and metadata (`README.md`, `ARCHITECTURE.md`, `AGENTS.md`, `CLAUDE.md`, `llms.txt`, `SECURITY.md`, `docs/TTFT_FRAMEWORK.md`, `experiments/REPORT.md`, `experiments/manifest.json`, and `crates/evon-server/tests/lts_evonwork_contract.rs`) to reference `lts/v0.1.24` / `v0.1.24-lts` under `PRIN-DOC-SYNC`.
+- Zero Metal kernel or PSO changes from `v0.1.24` (`EXP-034-02` `5Q` `my_kv[32][9]`, `diff_bits == 0`). `GET /health` and `--print-config-json` emit `"version": "0.1.24", "lts": true, "release_channel": "lts", "contract_version": "evonwork-v1"`; `lts_evonwork_contract` (`4/4`) passes unchanged.
+
 ## [0.1.24] - 2026-12-29
 
 ### Changed

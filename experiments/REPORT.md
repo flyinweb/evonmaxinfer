@@ -1,7 +1,7 @@
-# EvonMaxInfer Performance & Qualification Report (`v0.1.24`)
+# EvonMaxInfer Performance & Qualification Report (`v0.1.24-lts` / `lts/v0.1.24`)
 
 - **Model**: `Qwen4-35B-A3B` (`MemoryLake-Agent-IQ1`: Shard 1 `9.435 GiB` mmap + Shard 2 `10.73 GiB` disk-backed Engram/PLE via `64 MiB` bounded LRU `pread`)
-- **Engine**: Pure Rust + bare-metal Apple Metal 3.2/4 (`8` embedded `.metal` shaders, `evonmaxinfer-server` `v0.1.24`, frozen `evonwork-v1` LTS contract)
+- **Engine**: Pure Rust + bare-metal Apple Metal 3.2/4 (`8` embedded `.metal` shaders, `evonmaxinfer-server` `v0.1.24-lts` / branch `lts/v0.1.24`, frozen `evonwork-v1` LTS contract)
 - **Hard Gates (Both Hosts)**: `Active Core <= 12.0 GiB`, `Swap Delta = 0.00 MB`, `12/12` E2E greedy parity, `12/12` `pi-agent`, `64K` `PASS **91847**` (`mtp=5/5`), `4/4+3/3+4/4` concurrent (`starv=0`, CoW bit-exact), `12/12 < 2,000 ms` warm Turn-1 TTFT (`db=0`, tenant isolation `PASS`).
 
 ## 1. Current Dual-Host Certification (`v0.1.24`)
@@ -33,6 +33,7 @@
 | **`v0.1.22`** | M1 Pro `5NP>=4` + MoE dispatch fixes + `qsa_gqa_reduce_batch` `tpg=64` | M1 Pro `b8_p64` `-3.51%` (`moe_gu -12.3%`); QSA reduce `-40.0%..-52.9%` at `B=32` |
 | **`v0.1.23-lts`** | Immutable first LTS release freezing `evonwork-v1` contract + `lts_evonwork_contract` (`4/4`) | Live `evonmaxinfer-server` SSE smoke & `12/12` dual-host certification |
 | **`v0.1.24`** | `5Q` Phase-1 col-major `my_kv[32][9]` (`diff_bits == 0`) + full doc overhaul & `PRIN-DOC-SYNC` | `42/42 (16/16)` Stage-1 wins; `b32_p4096 qsa_core` `-10.08%` M1 Pro; `-1.31 s`/`-2.71 s` 64K TTFT |
+| **`v0.1.24-lts`** | Dedicated LTS branch `lts/v0.1.24` (`v0.1.24-lts`) cut from `v0.1.24` (`0` kernel/PSO changes) | Synchronized docs (`PRIN-DOC-SYNC`), `evonwork-v1` (`4/4`), dual-host `12/12` `swap_delta=0.00 MB` |
 
 ## 3. Reproduction Commands
 

@@ -4,8 +4,8 @@
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `0.1.24` (`main`) | Yes | Current release |
-| `0.1.23-lts` | Yes | Immutable LTS tag (frozen `evonwork-v1` contract) |
+| `0.1.24-lts` (`lts/v0.1.24` & `main`) | Yes | Current LTS branch & release (frozen `evonwork-v1` contract) |
+| `0.1.23-lts` | Yes | Previous immutable LTS tag (frozen `evonwork-v1` contract) |
 
 ## Reporting a Vulnerability
 

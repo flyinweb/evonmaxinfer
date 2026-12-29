@@ -17,7 +17,7 @@ Hard invariants enforced across both hosts:
 - **Kernel Rewrite Correctness**: `diff_bits == 0` vs verified baseline, `12/12` E2E greedy parity, `12/12` `pi-agent` eval, `4/4 + 3/3 + 4/4` concurrent parity with `0` starvation and bit-exact CoW
 - **Turn-1 Cold-Session Agent TTFT**: `< 2,000 ms` via `EvonTtftFramework` + `EVONSNAP` v2 NVMe prefix pool
 - **Coding Preset**: `presence_penalty == 0.0`
-- **Frozen Integration Contract**: `evonwork-v1` (established at immutable tag `v0.1.23-lts`, guarded by `crates/evon-server/tests/lts_evonwork_contract.rs`)
+- **Frozen Integration Contract**: `evonwork-v1` (established at immutable tag `v0.1.23-lts`, active LTS branch `lts/v0.1.24` / tag `v0.1.24-lts`, guarded by `crates/evon-server/tests/lts_evonwork_contract.rs`)
 
 ## 2. System Topology
 
@@ -75,4 +75,4 @@ flowchart LR
 - **Auth (`crates/evon-server/src/auth.rs`)**: `evk_` 256-bit CSPRNG keys stored as pure-Rust SHA-256 digests (`0o600` atomic rename), constant-time comparison (`subtle`), fail-closed `/admin/*`, per-key RPM & `max_inflight`, and tenant-scoped `prompt_cache_key`.
 
 ### ADR-011: Frozen `evonwork-v1` LTS Integration Contract
-- **Decision**: Tag `v0.1.23-lts` freezes the external `evonwork-v1` contract across subsequent `v0.1.x` releases: CLI flags, `GET /health` additive LTS metadata (`version`, `lts`, `release_channel`, `contract_version`), `POST /v1/chat/completions` streaming SSE, `prompt_cache_key` tenant isolation, `GET /v1/ttft/status`, `POST /v1/ttft/warmup`, and graceful `SIGTERM` drain. Enforced by `crates/evon-server/tests/lts_evonwork_contract.rs`.
+- **Decision**: Immutable tags `v0.1.23-lts` and `v0.1.24-lts` (branch `lts/v0.1.24`) freeze the external `evonwork-v1` contract across subsequent `v0.1.x` releases: CLI flags, `GET /health` additive LTS metadata (`version`, `lts`, `release_channel`, `contract_version`), `POST /v1/chat/completions` streaming SSE, `prompt_cache_key` tenant isolation, `GET /v1/ttft/status`, `POST /v1/ttft/warmup`, and graceful `SIGTERM` drain. Enforced by `crates/evon-server/tests/lts_evonwork_contract.rs`.

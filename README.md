@@ -5,8 +5,9 @@
 [![Rust](https://img.shields.io/badge/rust-1.87%2B-orange.svg)](rust-toolchain.toml)
 [![Budget](https://img.shields.io/badge/Active%20Core-%E2%89%A4%2012.0%20GiB-brightgreen.svg)](ARCHITECTURE.md)
 [![Contract](https://img.shields.io/badge/LTS%20Contract-evonwork--v1-informational.svg)](docs/TTFT_FRAMEWORK.md)
+[![LTS Branch](https://img.shields.io/badge/LTS%20Branch-lts%2Fv0.1.24-blue.svg)](https://github.com/flyinweb/evonmaxinfer/tree/lts/v0.1.24)
 
-**Pure-Rust + bare-metal Apple Metal 3.2/4 local inference engine and OpenAI-compatible HTTP server (`v0.1.24`, frozen `evonwork-v1` LTS contract)** for **Qwen4-35B-A3B (`MemoryLake-Agent-IQ1`)** — built for coding agent harnesses (`pi-agent`, `deepseek-harness`, `EvonWork`) under a hard **`<= 12.0 GiB` Active Core budget, `0.00 MB` swap, `80K` context (`64K + 16K`), and `< 2.0 s` Turn-1 cold-session TTFT**.
+**Pure-Rust + bare-metal Apple Metal 3.2/4 local inference engine and OpenAI-compatible HTTP server (`v0.1.24-lts`, LTS branch [`lts/v0.1.24`](https://github.com/flyinweb/evonmaxinfer/tree/lts/v0.1.24), frozen `evonwork-v1` LTS contract)** for **Qwen4-35B-A3B (`MemoryLake-Agent-IQ1`)** — built for coding agent harnesses (`pi-agent`, `deepseek-harness`, `EvonWork`) under a hard **`<= 12.0 GiB` Active Core budget, `0.00 MB` swap, `80K` context (`64K + 16K`), and `< 2.0 s` Turn-1 cold-session TTFT**.
 
 > **Coding Agents Start Here:** [`AGENTS.md`](AGENTS.md) · [`CLAUDE.md`](CLAUDE.md) · [`llms.txt`](llms.txt) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`experiments/manifest.json`](experiments/manifest.json)
 
@@ -28,7 +29,7 @@ Every release passes all 6 pure-Rust acceptance suites on **both** Phase-1 physi
 
 *\*Idle 4-leg AB/BA steady-state `B2` vs `A2` on M2 Max measured `b32_p4096` `77.797 -> 75.418 ms` (`qsa_core 4.871 -> 4.624 ms`, `-5.07%`); on M1 Pro `A1/A2` vs `B1/B2` measured `173.313 -> 172.131 ms` (`qsa_core 11.252 -> 10.118 ms`, `-10.08%`).*
 
-Full dual-host results, evolution milestones (`v0.1.0–v0.1.24`), and archived historical Waves 0–9 data: [`experiments/REPORT.md`](experiments/REPORT.md) · [`experiments/manifest.json`](experiments/manifest.json) · [`CHANGELOG.md`](CHANGELOG.md)
+Full dual-host results, evolution milestones (`v0.1.0–v0.1.24-lts`), and archived historical Waves 0–9 data: [`experiments/REPORT.md`](experiments/REPORT.md) · [`experiments/manifest.json`](experiments/manifest.json) · [`CHANGELOG.md`](CHANGELOG.md)
 
 ## Architecture
 
@@ -73,6 +74,9 @@ cargo run --release -p evon-server -- \
 cargo run -p evon-server -- --print-config-json
 cargo test -p evon-server --test lts_evonwork_contract --locked
 EVON_MODEL_DIR=/path/to/iq1-research-v1 cargo run --release -p evon-metal --example eval_pi_agent_native
+# 4. LTS Integration (EvonWork / downstream pinning): track branch `lts/v0.1.24` or tag `v0.1.24-lts`
+git clone --branch lts/v0.1.24 https://github.com/flyinweb/evonmaxinfer.git
+# (while `main` continues `v0.1.x` SOTA evolution)
 ```
 
 ## Documentation & Release Standards
@@ -80,7 +84,7 @@ EVON_MODEL_DIR=/path/to/iq1-research-v1 cargo run --release -p evon-metal --exam
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — Dual-host topology and `ADR-001`–`ADR-011`
 - [`docs/TTFT_FRAMEWORK.md`](docs/TTFT_FRAMEWORK.md) — Open `< 2.0 s` Turn-1 TTFT framework & `EVONSNAP` v2
 - [`docs/CICD_MIGRATION.md`](docs/CICD_MIGRATION.md) — Self-hosted Apple M2 Max macOS + Linux Tart VM CI/CD & security hardening
-- [`CHANGELOG.md`](CHANGELOG.md) — Semantic-version changelog (`v0.1.0` through `v0.1.24`, immutable `v0.1.23-lts`)
+- [`CHANGELOG.md`](CHANGELOG.md) — Semantic-version changelog (`v0.1.0` through `v0.1.24-lts` / branch `lts/v0.1.24`, immutable `v0.1.23-lts`)
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) — Includes mandatory release doc-parity rule (`PRIN-DOC-SYNC`)
 
 ## License

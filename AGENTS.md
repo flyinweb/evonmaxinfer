@@ -84,7 +84,7 @@ experiments/
 ## Forbidden Patterns
 
 - **Never** modify read-only user model directories or external sibling repos (e.g., `evonwork`).
-- **Never** modify or delete immutable LTS tag `v0.1.23-lts`, break the `evonwork-v1` contract, or weaken `environment:` (`owner-approval` / `owner-main`) gates in `.github/workflows/*.yml`.
+- **Never** modify or delete immutable LTS tags (`v0.1.23-lts`, `v0.1.24-lts`), rewrite LTS branch `lts/v0.1.24`, break the `evonwork-v1` contract, or weaken `environment:` (`owner-approval` / `owner-main`) gates in `.github/workflows/*.yml`.
 - **Never** commit personal absolute home paths, tokens, API keys, or model weights.
 - **Never** set `presence_penalty > 0` for coding-agent presets (drops diff accuracy by 15%–20%).
 - **Never** drop OpenAI native tool-calling fields (`tools`, `tool_choice`, `tool_calls`, `tool_call_id`, SSE `delta.tool_calls`) or multimodal `MessageContent::Parts` (`image_url`, `input_audio`, `video_url`, `--mmproj`).
