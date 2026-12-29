@@ -2831,7 +2831,7 @@ kernel void kernel_evon_qsa_gqa_grouped(
 }
 
 // Batched split-KV reduction + optional inverse Hadamard-256 + sigmoid gate.
-// Grid: (n_head, n_tok, 1) x (256, 1, 1)
+// Grid: (n_head, n_tok, 1) x (64, 1, 1)
 // v0.1.22 (FRN-008): tpg=64 float4 register-direct inverse Hadamard-256 (deletes tg_o[256],
 // SRAM 2,048->1,024 B, barriers 3->1, 0% idle threads, diff_bits==0 across kv_mode=0/1).
 // Requires head_dim == 256 and 16-byte alignment (q_stride % 4 == 0, part_o_stride % 4 == 0).

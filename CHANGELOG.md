@@ -8,6 +8,44 @@ All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepacha
 - Bounded concurrency control and 2:1 tool-followup priority queue (`evon-server::queue`) with fast-fail HTTP `429 queue_full` + `Retry-After`, configurable `--queue-timeout-ms` (`503 queue_timeout`), zero-leak RAII SSE stream permit guards, and graceful `Ctrl-C`/`SIGTERM` shutdown.
 - Multi-user and multi-key API authentication (`evon-server::auth`) with `evk_` 256-bit CSPRNG keys, pure-Rust SHA-256 digest-only storage, constant-time comparison (`subtle`), atomic `0o600` persistence, per-key sliding-window RPM and `max_inflight` quotas, `/admin/keys` & `/admin/usage` endpoints (fail-closed), tenant-isolated `prompt_cache_key` derivation, and Prometheus queue/auth/per-key metrics.
 
+## [0.1.23-lts] - 2026-12-29
+
+### Added (First LTS Release — Frozen `evonwork-v1` Integration Contract)
+- **Workspace Version & Additive LTS Metadata (`Cargo.toml`, `Cargo.lock`, `crates/evon-server/src/routes.rs`, `crates/evon-server/src/main.rs`)**:
+  - Bumped workspace version to `0.1.23` (git tag `v0.1.23-lts`, synced `--locked` `Cargo.lock`).
+  - Added additive LTS metadata (`"version": "0.1.23"`, `"lts": true`, `"release_channel": "lts"`, `"contract_version": "evonwork-v1"`) to both `GET /health` and `--print-config-json` without breaking any existing CLI flag, HTTP endpoint, or OpenAI SSE wire field.
+  - Frozen `evonwork-v1` contract across future `v0.1.x` SOTA iterations: CLI flags, `GET /health`, `POST /v1/chat/completions` streaming SSE (`<think>` + `tool_calls` + `data: [DONE]`), `prompt_cache_key` tenant isolation, `GET /v1/ttft/status`, `POST /v1/ttft/warmup`, and graceful `SIGTERM` drain.
+- **Automated LTS Contract & Resilience Test Suite (`crates/evon-server/tests/lts_evonwork_contract.rs`, `4/4` PASS)**:
+  - Verifies CLI flag freeze & `--print-config-json` LTS metadata.
+  - Verifies `GET /health`, `GET /v1/ttft/status`, `POST /v1/ttft/warmup`, SSE streaming wire format, and tenant `scoped_cache_key` isolation.
+  - Verifies `EVONSNAP` v2 corruption/upgrade resilience (corrupt magic, old v1, wrong fingerprint, truncated file, wrong KV mode rejected cleanly without panic or state corruption).
+  - Verifies 50× rapid SSE connect+abort cancellation leaves zero leaked permits (`active == 0`, `queued == 0`).
+
+### Changed & Merged
+- **Safe CI Security Merge (`origin/main` `d4dea679fc527ed0959d03ec40c1914a69dc3260`)**:
+  - Merged `d4dea67` preserving **all 5** `environment:` owner-review gates (`owner-approval` on `bench-gate.yml` and `release.yml`; `owner-main`/`owner-approval` expression on all 3 `ci.yml` jobs) alongside SHA-pinned actions, least-privilege `permissions:`, and `[self-hosted, Linux/macOS, ARM64, evon-local]` runner labels.
+- **Zero Metal Kernel / PSO Changes (`0` new PSOs, `diff_bits == 0`)**:
+  - Fixed stale `x (256, 1, 1)` header comment to `x (64, 1, 1)` at `crates/evon-metal/shaders/evon_qsa_ple.metal:2834` (`AUD-032-B1` watch).
+
+### Verified (6 `--locked` Gates + Dual-Host Live Server Smoke & 6-Suite LTS Certification, ALL `swap_delta == 0.00 MB`)
+- **6 Quality Gates (`v0.1.23_lts_gates.log`, `run_id=2591`)**: `8/8` `.metal` shaders (`xcrun -sdk macosx metal -std=metal3.2 -Wall -Wextra -Werror`), `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --locked`, `cargo test --workspace --locked --offline` (incl. `lts_evonwork_contract` `4/4`), hygiene (`0` `/Users/` paths, `evonwork` clean). Release binary (`evonmaxinfer-server`, `--release --locked`) built separately and exercised in live smoke on both hosts.
+- **Apple M2 Max (`38c`, `96 GB`, Metal 3.2, `run_id=2592, 2594..2599`)** *(load averages `6.92 4.51 2.89 -> 2.03 2.21 2.31`)*:
+  - Live `evonmaxinfer-server` (`--ttft-presets evonwork`): `/health` (`version=0.1.23, lts=true, contract_version=evonwork-v1`), `/v1/ttft/status` OK, live SSE `data: [DONE]` OK, clean `SIGTERM`.
+  - `bench_stage2c3b`: `12/12` workload×mode exact greedy parity, `coding_lru adaptive = 131.02 tok/s`, `tool_call_read adaptive = 144.53 tok/s`, `pos_64 mtp_b1 = 1.752 ms`, `prefill_4096 = 388.9 tok/s`, `active_core = 10.527 GiB`, `swap_delta = 0.00 MB`.
+  - `eval_pi_agent_native`: `12/12` PASS, avg **`119.78 tok/s`**, best `tool_edit_verbatim = 163.53 tok/s`, `733/852` MTP (`86.0%`), `active_core = 10.035 GiB`, `swap_delta = 0.00 MB`.
+  - `profile_stage2c3e`: `b1_p64 = 11.776 ms`, `b3_p64 = 20.870 ms`, `b8_p64 = 31.553 ms`, `b32_p64 = 76.544 ms`, `b32_p4096 = 81.564 ms`.
+  - `eval_longctx_64k`: `PASS **91847**` (`72,890` tok), `prefill = 360.8 tok/s`, `ttft = 202,044.4 ms`, `decode = 98.88 tok/s`, `mtp=5/5`, `active_core = 10.536 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_stage2c4b_concurrent`: `4/4 + 3/3 + 4/4`, `0` starvation, `conc = 77.85 tok/s (1.40x)`, **`decode_agg = 135.37 tok/s (1.76x)`**, `ITL min=66.3 med=70.2 max=74.4 ms`, `cow_fork bit_exact=true`, `active_core = 11.718 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_ttft_harnesses`: **`12/12 PASS`**, `db=0`, `warm = 383.1..935.9 ms` (`evonwork_4k_tail_edit_turn3 = 383.1 ms`, `evonwork_standard = 486.9 ms`, `dsh_23t = 486.2 ms`, `pi_turn1 = 478.4 ms`), `tenant_scope_isolation PASS`, `nvme = 1823.0 MB`, `reopen_idx = 2.26 ms`, `active_core = 10.548 GiB`, `swap_delta = 0.00 MB`.
+- **Apple M1 Pro (`14c`, `16 GB` hard ceiling, Metal 4, `run_id=2593, 2600..2605`)** *(load averages `2.59 2.70 2.23 -> 1.20 1.34 1.55`; host swap `1741.31 -> 1709.31 MB`, net `-32.00 MB`)*:
+  - Live `evonmaxinfer-server` (`--ttft-presets evonwork`): `/health` (`version=0.1.23, lts=true, contract_version=evonwork-v1`), `/v1/ttft/status` OK, live SSE `data: [DONE]` OK, clean `SIGTERM`.
+  - `bench_stage2c3b`: `12/12` workload×mode exact greedy parity, `coding_lru adaptive = 56.64 tok/s`, `tool_call_read adaptive = 61.65 tok/s`, `pos_64 mtp_b1 = 3.672 ms`, `prefill_4096 = 182.7 tok/s`, `active_core = 10.522 GiB`, `swap_delta = 0.00 MB`.
+  - `eval_pi_agent_native`: `12/12` PASS, avg `56.21 tok/s` *(matching `v0.1.22` `A1=56.18` under initial `load=2.59 2.70 2.23`; subsequent idle `profile` confirms zero kernel delta)*, best `multiturn_read_then_edit = 67.85 tok/s`, `733/852` MTP (`86.0%`), `active_core = 10.031 GiB`, `swap_delta = 0.00 MB`.
+  - `profile_stage2c3e`: `b1_p64 = 22.090 ms`, `b3_p64 = 41.188 ms`, `b8_p64 = 63.665 ms` *(vs `63.639 ms`, `+0.04%`)*, `b32_p64 = 163.550 ms`, `b32_p4096 = 173.357 ms` *(vs `173.289 ms`, `+0.04%`)*.
+  - `eval_longctx_64k`: `PASS **91847**` (`72,890` tok), `prefill = 176.4 tok/s`, `ttft = 413,180.9 ms`, `decode = 30.65 tok/s`, `mtp=5/5`, `active_core = 10.531 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_stage2c4b_concurrent`: `4/4 + 3/3 + 4/4`, `0` starvation, `conc = 38.31 tok/s (1.41x)`, `decode_agg = 67.93 tok/s (1.70x)`, `ITL min=137.2 med=140.9 max=159.3 ms`, `cow_fork bit_exact=true`, `active_core = 10.480 GiB`, `swap_delta = 0.00 MB`.
+  - `bench_ttft_harnesses`: **`12/12 PASS`**, `db=0`, `warm = 764.5..1,822.6 ms` (`evonwork_4k_tail_edit_turn3 = 764.5 ms`, `evonwork_standard = 1,063.8 ms`, `dsh_23t = 1,052.8 ms`, `pi_turn1 = 972.2 ms`), `tenant_scope_isolation PASS`, `nvme = 1823.0 MB`, `reopen_idx = 3.21 ms`, `active_core = 10.541 GiB`, `swap_delta = 0.00 MB`.
+
 ## [0.1.22] - 2026-12-29
 
 ### Changed

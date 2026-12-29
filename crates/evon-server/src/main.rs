@@ -159,6 +159,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.print_config_json {
         // Never print secret admin keys in config introspection output.
         let out = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "lts": true,
+            "release_channel": "lts",
+            "contract_version": "evonwork-v1",
             "model": args.model,
             "host": args.host,
             "port": args.port,

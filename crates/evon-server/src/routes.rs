@@ -233,6 +233,10 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     let sched = state.scheduler.stats();
     Json(json!({
         "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "lts": true,
+        "release_channel": "lts",
+        "contract_version": "evonwork-v1",
         "backend": state.backend.name(),
         "model": state.backend.model_alias(),
         "active_core_limit_gib": state.budget.max_active_core_gib,

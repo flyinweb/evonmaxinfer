@@ -15,9 +15,11 @@ on:
 permissions:
   contents: read
 
+# Require owner review before assigning a runner. Never trust commit authors.
 jobs:
   verify-manifest:
     name: Validate experiment manifest & scripts
+    environment: owner-approval
     runs-on: [self-hosted, macOS, ARM64, evon-local]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
