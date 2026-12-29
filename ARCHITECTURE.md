@@ -17,7 +17,7 @@ Hard invariants enforced across both hosts:
 - **Kernel Rewrite Correctness**: `diff_bits == 0` vs verified baseline, `12/12` E2E greedy parity, `12/12` `pi-agent` eval, `4/4 + 3/3 + 4/4` concurrent parity with `0` starvation and bit-exact CoW
 - **Turn-1 Cold-Session Agent TTFT**: `< 2,000 ms` via `EvonTtftFramework` + `EVONSNAP` v2 NVMe prefix pool
 - **Coding Preset**: `presence_penalty == 0.0`
-- **Frozen Integration Contract**: `evonwork-v1` (established at immutable tag `v0.1.23-lts`, active LTS branch `lts/v0.1.24` / tag `v0.1.24-lts`, guarded by `crates/evon-server/tests/lts_evonwork_contract.rs`)
+- **Frozen Integration Contract**: `evonwork-v1` (established at immutable tag `v0.1.23-lts`, active LTS branch `lts/v0.1.25` / tag `v0.1.25-lts`, guarded by `crates/evon-server/tests/lts_evonwork_contract.rs`)
 
 ## 2. System Topology
 
@@ -74,5 +74,6 @@ flowchart LR
 - **Queue (`crates/evon-server/src/queue.rs`)**: Bounded admission (`429 queue_full` + `Retry-After: 1`, `503 queue_timeout`), `2:1` priority fast-lane for `role == "tool"` follow-ups, RAII SSE disconnect permit guards, and graceful `Ctrl-C`/`SIGTERM` drain.
 - **Auth (`crates/evon-server/src/auth.rs`)**: `evk_` 256-bit CSPRNG keys stored as pure-Rust SHA-256 digests (`0o600` atomic rename), constant-time comparison (`subtle`), fail-closed `/admin/*`, per-key RPM & `max_inflight`, and tenant-scoped `prompt_cache_key`.
 
-### ADR-011: Frozen `evonwork-v1` LTS Integration Contract
-- **Decision**: Immutable tags `v0.1.23-lts` and `v0.1.24-lts` (branch `lts/v0.1.24`) freeze the external `evonwork-v1` contract across subsequent `v0.1.x` releases: CLI flags, `GET /health` additive LTS metadata (`version`, `lts`, `release_channel`, `contract_version`), `POST /v1/chat/completions` streaming SSE, `prompt_cache_key` tenant isolation, `GET /v1/ttft/status`, `POST /v1/ttft/warmup`, and graceful `SIGTERM` drain. Enforced by `crates/evon-server/tests/lts_evonwork_contract.rs`.
+### ADR-011: Frozen `evonwork-v1` LTS Integration Contract & Additive `v0.1.25-lts` Capabilities
+- **Decision**: Immutable tags `v0.1.23-lts`, `v0.1.24-lts`, and `v0.1.25-lts` (branch `lts/v0.1.25`) freeze the external `evonwork-v1` contract across subsequent `v0.1.x` releases: CLI flags (`--print-config-json`, `--print-weights-manifest`, `--verify-weights-sha256`), `GET /health` additive metadata (`version`, `lts`, `release_channel`, `contract_version`, `structured_output`, `weights_manifest`, `request_provenance`), `GET /v1/weights/manifest`, opt-in authenticated `GET /v1/requests/{id}/provenance` (`X-Evon-Diagnostics: 1`, `X-Evon-Decode-Mode: target_only | auto`), `POST /v1/chat/completions` streaming SSE with strict `json_object`/`json_schema` constrained decoding and independent verification, `prompt_cache_key` tenant isolation, `GET /v1/ttft/status` (`configured_cartridges = 9` for `evonwork`, `startup_warmup_ms`), `POST /v1/ttft/warmup`, and graceful `SIGTERM` drain. Enforced by `crates/evon-server/tests/lts_evonwork_contract.rs` (`5/5`).
+- **Metal PSO Inventory (`v0.1.25`)**: Deleting `gdn_conv_ssm_evdn_v4b_t512` reduced `BatchPipelines` from `78 -> 77` (total live PSOs `195 -> 194`: `Batch=77, Moe=43, QsaPle=52, Mega=11, Persistent=3, Context=8`), alongside deleting `EvbGdnEvdnArgs`, `kernel_evon_gdn_evdn_batch`, and 7 uninstantiated `evon_moe_iq.metal` `kernel void` templates.

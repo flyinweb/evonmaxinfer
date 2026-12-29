@@ -40,6 +40,11 @@ pub trait InferenceBackend: Send + Sync {
         Ok((0, "mock_noop".to_string(), 0.0, 0))
     }
 
+    /// Returns opt-in per-request decode provenance recorded for `request_id`, if available.
+    fn request_provenance(&self, _request_id: &str) -> Option<crate::protocol::RequestProvenance> {
+        None
+    }
+
     /// Handles a non-streaming OpenAI chat completion request.
     async fn chat_completion(
         &self,

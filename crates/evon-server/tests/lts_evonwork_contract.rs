@@ -342,3 +342,220 @@ async fn lts_raii_sse_cancellation_leaks_zero_permits_across_50_cycles() {
     assert_eq!(health["concurrency"]["active"], 0);
     assert_eq!(health["concurrency"]["queued"], 0);
 }
+
+#[tokio::test]
+async fn lts_v0125_evonwork_issues_30_31_33_34_contract() {
+    let app = lts_test_router(Arc::new(MockBackend::new("qwen4-35b-a3b-iq1")), 1);
+
+    // Issue #30: evonwork preset now includes 9 cartridges (browser/computer/mixed + core/session)
+    let res = app
+        .clone()
+        .oneshot(Request::get("/v1/ttft/status").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let st: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(st["registered_adapters"], json!(["evonwork"]));
+    assert_eq!(st["configured_cartridges"], 9);
+
+    // Issue #31: /health exposes structured_output capability + invalid schema/tool_choice return 400
+    let res = app
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let health: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(health["structured_output"]["enabled"], true);
+    assert_eq!(health["structured_output"]["json_object"], true);
+    assert_eq!(health["structured_output"]["json_schema"], true);
+    assert_eq!(health["structured_output"]["strict_only"], true);
+    assert_eq!(health["structured_output"]["constrained_decoding"], true);
+    assert_eq!(health["weights_manifest"]["package_id"], "iq1-research-v1");
+    assert_eq!(
+        health["weights_manifest"]["endpoint"],
+        "/v1/weights/manifest"
+    );
+    assert_eq!(health["request_provenance"]["enabled"], true);
+    assert_eq!(
+        health["request_provenance"]["lookup_speculative"],
+        "unsupported"
+    );
+    assert_eq!(
+        health["request_provenance"]["expert_routing"],
+        "unavailable_gpu_resident"
+    );
+
+    // Reject unsupported response_format schema with explicit HTTP 400 invalid_json_schema
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "qwen4-35b-a3b-iq1",
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "bad_schema",
+                                "strict": true,
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {},
+                                    "required": [],
+                                    "additionalProperties": true
+                                }
+                            }
+                        },
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let err: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err["error"]["code"], "invalid_json_schema");
+
+    // Reject response_format + tools without tool_choice: "none"
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "qwen4-35b-a3b-iq1",
+                        "response_format": {"type": "json_object"},
+                        "tools": [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}],
+                        "tool_choice": "auto",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let err: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err["error"]["code"], "unsupported_tool_choice");
+
+    // Reject unknown tool_choice mode
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "qwen4-35b-a3b-iq1",
+                        "tool_choice": "bogus",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let err: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err["error"]["code"], "unsupported_tool_choice");
+
+    // Issue #33: GET /v1/weights/manifest + --print-weights-manifest CLI
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/weights/manifest")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let wm: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(wm["package_id"], "iq1-research-v1");
+    assert_eq!(wm["revision"], "6b9bcef569dab934c21786cc4ac90adbb8a5062a");
+    assert_eq!(wm["shards"].as_array().unwrap().len(), 2);
+
+    let bin = env!("CARGO_BIN_EXE_evonmaxinfer-server");
+    let out = Command::new(bin)
+        .arg("--print-weights-manifest")
+        .output()
+        .expect("run --print-weights-manifest");
+    assert!(out.status.success());
+    let cli_wm: Value = serde_json::from_slice(&out.stdout).expect("valid manifest JSON");
+    assert_eq!(cli_wm, wm);
+
+    // Issue #34: unknown provenance returns 404; invalid x-evon-decode-mode returns 400
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-evon-decode-mode", "invalid_mode")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "qwen4-35b-a3b-iq1",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let res = app
+        .oneshot(
+            Request::get("/v1/requests/evon-missing/provenance")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // Verify RequestProvenance wire shape carries explicit null/status distinction
+    let sample_prov = evon_server::RequestProvenance {
+        request_id: "evon-0".into(),
+        decode_mode: "target_only".into(),
+        prompt_tokens: 10,
+        cached_prompt_tokens: 0,
+        completion_tokens: 3,
+        speculative_proposed: Some(0),
+        speculative_drafted: Some(0),
+        speculative_accepted: Some(0),
+        lookup_accepted: None,
+        lookup_status: "unsupported".into(),
+        expert_routing_status: "unavailable_gpu_resident".into(),
+        expert_path: None,
+        ordered_sources: vec!["target".into(), "draft".into(), "forced".into()],
+        sources_truncated: false,
+        sources_total: 3,
+        token_path: "TDF".into(),
+        mtp_draft_k: Some(0),
+        adaptive_mtp: Some(false),
+        finish_reason: "stop".into(),
+        ttft_ms: Some(12.3),
+        decode_ms: Some(45.6),
+        decode_tok_s: Some(43.8),
+    };
+    let pj = serde_json::to_value(&sample_prov).unwrap();
+    assert_eq!(pj["token_path"], "TDF");
+    assert_eq!(pj["speculative_proposed"], 0);
+    assert!(pj["lookup_accepted"].is_null());
+    assert_eq!(pj["lookup_status"], "unsupported");
+    assert!(pj["expert_path"].is_null());
+    assert_eq!(pj["expert_routing_status"], "unavailable_gpu_resident");
+}

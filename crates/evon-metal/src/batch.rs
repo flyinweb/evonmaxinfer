@@ -167,15 +167,6 @@ mod macos {
         pub _pad0: u32,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct EvbGdnEvdnArgs {
-        pub n_tok: u32,
-        pub qkvz_stride: u32,
-        pub eps: f32,
-        pub _pad: u32,
-    }
-
     #[inline]
     pub fn qsa_grouped_n_splits(n_tok: usize, max_n_sel: u32) -> u32 {
         if max_n_sel > 512 {
@@ -279,7 +270,6 @@ mod macos {
         pub mm_bf16_mma_b32: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v3_t512: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v3_t1024: ComputePipelineState,
-        pub gdn_conv_ssm_evdn_v4b_t512: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v6_bt16_t512: ComputePipelineState,
         pub gdn_conv_ssm_evdn_v6_bt16_snap_t512: ComputePipelineState,
         pub ffn_router_shexp_b1: ComputePipelineState,
@@ -375,7 +365,6 @@ mod macos {
                 mm_bf16_mma_b32: p("kernel_evon_mm_bf16_mma_b32")?,
                 gdn_conv_ssm_evdn_v3_t512: p("kernel_evon_gdn_conv_ssm_evdn_v3_t512")?,
                 gdn_conv_ssm_evdn_v3_t1024: p("kernel_evon_gdn_conv_ssm_evdn_v3_t1024")?,
-                gdn_conv_ssm_evdn_v4b_t512: p("kernel_evon_gdn_conv_ssm_evdn_v4b_t512")?,
                 gdn_conv_ssm_evdn_v6_bt16_t512: p("kernel_evon_gdn_conv_ssm_evdn_v6_bt16_t512")?,
                 gdn_conv_ssm_evdn_v6_bt16_snap_t512: p(
                     "kernel_evon_gdn_conv_ssm_evdn_v6_bt16_snap_t512",
@@ -996,15 +985,13 @@ mod macos {
         ) {
             let (pso, tpg) = if args.n_tok >= 3 && args.n_snaps == 0 {
                 (&self.gdn_conv_ssm_evdn_v6_bt16_t512, 512u64)
-            } else if args.n_tok >= 5
+            } else if args.n_tok >= 3
                 && self
                     .gdn_conv_ssm_evdn_v6_bt16_snap_t512
                     .max_total_threads_per_threadgroup()
                     >= 512
             {
                 (&self.gdn_conv_ssm_evdn_v6_bt16_snap_t512, 512u64)
-            } else if args.n_tok >= 3 {
-                (&self.gdn_conv_ssm_evdn_v4b_t512, 512u64)
             } else if use_1024
                 && self
                     .gdn_conv_ssm_evdn_v3_t1024
@@ -5715,9 +5702,9 @@ mod macos {
 pub use macos::{
     encode_full_40l_forward_multislot, encode_full_40l_forward_multislot_ex,
     encode_full_40l_forward_multislot_paged, qsa_grouped_n_splits, BatchPipelines, EvbFrSpecArgs,
-    EvbGdnConvArgs, EvbGdnConvSsmArgs, EvbGdnEvdnArgs, EvbGdnSsmArgs, EvbHcDownArgs, EvbHcNormArgs,
-    EvbHcUpArgs, EvbMmArgs, EvbMtpEhArgs, EvbRouteTop8Args, EvbRouterShexpArgs, EvbTokEmbdArgs,
-    MtpBatchScratch, Qwen4BatchScratch,
+    EvbGdnConvArgs, EvbGdnConvSsmArgs, EvbGdnSsmArgs, EvbHcDownArgs, EvbHcNormArgs, EvbHcUpArgs,
+    EvbMmArgs, EvbMtpEhArgs, EvbRouteTop8Args, EvbRouterShexpArgs, EvbTokEmbdArgs, MtpBatchScratch,
+    Qwen4BatchScratch,
 };
 
 #[cfg(all(test, target_os = "macos"))]

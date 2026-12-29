@@ -8,7 +8,7 @@ use clap::Parser;
 use evon_core::{MemoryBudget, Qwen4Config};
 use evon_server::{
     build_router, AppState, InferenceBackend, KeyStore, MockBackend, RequestScheduler,
-    SchedulerConfig, ServerMetrics, SidecarBackend, TtftConfig, TtftFramework,
+    SchedulerConfig, ServerMetrics, SidecarBackend, TtftConfig, TtftFramework, WeightsManifest,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -80,6 +80,12 @@ struct Args {
     /// Print effective JSON configuration and exit (code-agent friendly introspection).
     #[arg(long)]
     print_config_json: bool,
+    /// Print authoritative embedded `weights-manifest.json` and exit.
+    #[arg(long)]
+    print_weights_manifest: bool,
+    /// Verify local `--model-dir` GGUF shard SHA-256 digests against the approved manifest and exit.
+    #[arg(long)]
+    verify_weights_sha256: bool,
 }
 
 fn default_ttft_cache_dir() -> Option<PathBuf> {
@@ -122,6 +128,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    if args.print_weights_manifest {
+        println!("{}", evon_server::EMBEDDED_WEIGHTS_MANIFEST_JSON.trim_end());
+        return Ok(());
+    }
+    if args.verify_weights_sha256 {
+        let dir = args
+            .model_dir
+            .as_deref()
+            .ok_or("--verify-weights-sha256 requires --model-dir <PATH>")?;
+        let report = WeightsManifest::embedded().verify_model_dir(dir, true);
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report.ok {
+            return Err("weights SHA-256 verification failed".into());
+        }
+        return Ok(());
+    }
     let mut cfg = Qwen4Config::default();
     cfg.multimodal.mmproj_path.clone_from(&args.mmproj);
     let budget = MemoryBudget {

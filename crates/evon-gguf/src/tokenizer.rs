@@ -635,6 +635,10 @@ impl Qwen4Tokenizer {
 }
 
 /// Renders messages and tools using the Qwen4 chat template observed in shard 1 metadata.
+///
+/// Aligns contiguous text-only `role == "tool"` runs by matching explicit `tool_call_id` values
+/// against the preceding `assistant.tool_calls` declaration order (leaving unresolved or media
+/// runs in input order, matching the GGUF `tokenizer.chat_template`).
 #[must_use]
 pub fn render_qwen4_chat_prompt(
     messages: &[ChatTemplateMessage],
@@ -657,12 +661,60 @@ pub fn render_qwen4_chat_prompt(
     }
     out.push_str("<|im_end|>\n");
 
-    let last_user = messages
+    // Reorder contiguous text-only tool-result runs only when every explicit tool_call_id resolves.
+    let mut ordered: Vec<&ChatTemplateMessage> = Vec::with_capacity(messages.len());
+    let mut call_ids: Vec<&str> = Vec::new();
+    let mut pending: Vec<(Option<usize>, &ChatTemplateMessage)> = Vec::new();
+    let mut unresolved = false;
+    for msg in messages {
+        if msg.role != "tool" {
+            if !pending.is_empty() {
+                if !unresolved {
+                    pending.sort_by_key(|(pos, _)| pos.unwrap_or(usize::MAX));
+                }
+                for (_, item) in pending.drain(..) {
+                    ordered.push(item);
+                }
+                unresolved = false;
+            }
+            if msg.role == "assistant" {
+                call_ids.clear();
+                for tc in &msg.tool_calls {
+                    if let Some(ref id) = tc.id {
+                        call_ids.push(id.as_str());
+                    }
+                }
+            }
+            ordered.push(msg);
+        } else {
+            if msg.content.contains("<|vision_start|>") || msg.content.contains("<|audio_start|>") {
+                unresolved = true;
+            }
+            let pos = msg
+                .tool_call_id
+                .as_deref()
+                .and_then(|cid| call_ids.iter().position(|id| *id == cid));
+            if pos.is_none() {
+                unresolved = true;
+            }
+            pending.push((pos, msg));
+        }
+    }
+    if !pending.is_empty() {
+        if !unresolved {
+            pending.sort_by_key(|(pos, _)| pos.unwrap_or(usize::MAX));
+        }
+        for (_, item) in pending.drain(..) {
+            ordered.push(item);
+        }
+    }
+
+    let last_user = ordered
         .iter()
         .rposition(|m| m.role == "user")
         .map_or(-1isize, |i| i as isize);
 
-    for (idx, msg) in messages.iter().enumerate() {
+    for (idx, msg) in ordered.iter().enumerate() {
         let role = if msg.role == "developer" {
             "system"
         } else {
@@ -738,6 +790,60 @@ mod tests {
             pieces,
             vec!["I", "'m", " ", "1", "2", "3", "!\n\n", " ", " foo", "  \r\n"]
         );
+    }
+
+    #[test]
+    fn render_qwen4_sorts_resolved_tool_runs_and_preserves_xhigh_effort() {
+        let msgs = vec![
+            ChatTemplateMessage {
+                role: "user".into(),
+                content: "go".into(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            ChatTemplateMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: vec![
+                    ChatTemplateToolCall {
+                        id: Some("c1".into()),
+                        name: "a".into(),
+                        arguments: Vec::new(),
+                    },
+                    ChatTemplateToolCall {
+                        id: Some("c2".into()),
+                        name: "b".into(),
+                        arguments: Vec::new(),
+                    },
+                ],
+                tool_call_id: None,
+            },
+            ChatTemplateMessage {
+                role: "tool".into(),
+                content: "res2".into(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("c2".into()),
+            },
+            ChatTemplateMessage {
+                role: "tool".into(),
+                content: "res1".into(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("c1".into()),
+            },
+        ];
+        let p = render_qwen4_chat_prompt(&msgs, &[], "xhigh", true, true);
+        assert!(p.starts_with("<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n"));
+        assert!(p.find("res1").unwrap() < p.find("res2").unwrap());
+
+        let mut msgs_unres = msgs.clone();
+        msgs_unres[2].tool_call_id = Some("unknown".into());
+        let pu = render_qwen4_chat_prompt(&msgs_unres, &[], "off", true, true);
+        assert!(pu.find("res2").unwrap() < pu.find("res1").unwrap());
+        assert!(pu.ends_with("<|im_start|>assistant\n<think></think>"));
     }
 
     #[test]

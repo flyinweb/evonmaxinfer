@@ -12,7 +12,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use evon_core::MemoryBudget;
-use evon_sampler::{CircuitDecision, CodingAgentSamplingPreset, ToolCallCircuitBreaker};
+use evon_sampler::{
+    CircuitDecision, CodingAgentSamplingPreset, StructuredOutputSpec, ToolCallCircuitBreaker,
+    MAX_ENUM_VALUES, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, MAX_SCHEMA_SPEC_BYTES,
+};
 use futures_util::Stream;
 use serde_json::{json, Value};
 
@@ -118,14 +121,24 @@ impl IntoResponse for ServerError {
                 "not_found",
                 None,
             ),
-            Self::BadRequest(_) | Self::ContextLengthExceeded(_) => {
-                let code = if matches!(self, Self::ContextLengthExceeded(_)) {
-                    "context_length_exceeded"
-                } else {
-                    "bad_request"
+            Self::BadRequest(_)
+            | Self::ContextLengthExceeded(_)
+            | Self::InvalidJsonSchema(_)
+            | Self::UnsupportedToolChoice(_) => {
+                let code = match self {
+                    Self::ContextLengthExceeded(_) => "context_length_exceeded",
+                    Self::InvalidJsonSchema(_) => "invalid_json_schema",
+                    Self::UnsupportedToolChoice(_) => "unsupported_tool_choice",
+                    _ => "bad_request",
                 };
                 (StatusCode::BAD_REQUEST, "invalid_request_error", code, None)
             }
+            Self::StructuredOutputInvalid(_) => (
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "structured_output_invalid",
+                None,
+            ),
             Self::QueueFull(_) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -201,6 +214,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/nano/diagnostics", get(nano_diagnostics))
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(model_by_id))
+        .route("/v1/weights/manifest", get(weights_manifest))
+        .route("/v1/requests/{id}/provenance", get(request_provenance))
         .route("/v1/ttft/status", get(ttft_status))
         .route("/v1/ttft/warmup", post(ttft_warmup))
         .route("/v1/chat/completions", post(chat_completions))
@@ -231,6 +246,7 @@ fn attach_trace_headers(headers: &mut HeaderMap, request_id: &str, wait_ms: u64,
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
     let sched = state.scheduler.stats();
+    let wm = crate::weights_manifest::WeightsManifest::embedded();
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
@@ -245,6 +261,36 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "mmproj_configured": state.mmproj_path.is_some(),
         "auth_enabled": state.key_store.auth_enabled(),
         "active_keys": state.key_store.active_key_count(),
+        "structured_output": {
+            "enabled": true,
+            "json_object": true,
+            "json_schema": true,
+            "strict_only": true,
+            "constrained_decoding": true,
+            "independent_verifier": true,
+            "supported_types": ["object", "array", "string", "integer", "number", "boolean", "null"],
+            "max_depth": MAX_SCHEMA_DEPTH,
+            "max_nodes": MAX_SCHEMA_NODES,
+            "max_spec_bytes": MAX_SCHEMA_SPEC_BYTES,
+            "max_enum_values": MAX_ENUM_VALUES,
+        },
+        "weights_manifest": {
+            "package_id": wm.package_id,
+            "display_name": wm.display_name,
+            "reader": wm.reader,
+            "revision": wm.revision,
+            "manifest_sha256": crate::weights_manifest::WeightsManifest::embedded_sha256(),
+            "endpoint": "/v1/weights/manifest",
+        },
+        "request_provenance": {
+            "enabled": true,
+            "endpoint": "/v1/requests/{id}/provenance",
+            "header": "X-Evon-Diagnostics: 1",
+            "decode_mode_header": "X-Evon-Decode-Mode: target_only | auto",
+            "decode_modes": ["target_only", "target_plus_mtp"],
+            "expert_routing": "unavailable_gpu_resident",
+            "lookup_speculative": "unsupported",
+        },
         "concurrency": {
             "max_concurrent": sched.max_concurrent,
             "max_queue_depth": sched.max_queue_depth,
@@ -252,6 +298,31 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
             "queued": sched.queued,
         },
     }))
+}
+
+async fn weights_manifest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let val: Value = serde_json::from_str(crate::weights_manifest::EMBEDDED_WEIGHTS_MANIFEST_JSON)
+        .map_err(|e| ServerError::Backend(e.to_string()))?;
+    Ok(Json(val))
+}
+
+async fn request_provenance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let prov = state
+        .backend
+        .request_provenance(&id)
+        .ok_or_else(|| ServerError::NotFound(format!("provenance for request '{id}' not found")))?;
+    Ok(Json(
+        serde_json::to_value(prov).map_err(|e| ServerError::Backend(e.to_string()))?,
+    ))
 }
 
 async fn nano_diagnostics(
@@ -457,7 +528,7 @@ async fn chat_completions(
     // 1. Authenticate caller (passes as anonymous when auth is disabled).
     let caller = state.key_store.authenticate(auth_header(&headers))?;
 
-    // 2. Validate coding-agent preset before consuming a quota or queue slot.
+    // 2. Validate coding-agent preset, structured output schema, and tool_choice before admitting.
     if state.enforce_coding_preset {
         let preset = CodingAgentSamplingPreset {
             presence_penalty: req.presence_penalty.unwrap_or(0.0),
@@ -467,6 +538,59 @@ async fn chat_completions(
             .validate()
             .map_err(|e| ServerError::BadRequest(e.to_string()))?;
     }
+    let rf_spec = StructuredOutputSpec::from_response_format(req.response_format.as_ref())
+        .map_err(|e| ServerError::InvalidJsonSchema(e.to_string()))?;
+    if let Some(ref tc) = req.tool_choice {
+        match tc {
+            crate::protocol::ToolChoice::Mode(m)
+                if matches!(m.as_str(), "auto" | "none" | "required") => {}
+            crate::protocol::ToolChoice::Mode(m) => {
+                return Err(ServerError::UnsupportedToolChoice(format!(
+                    "unsupported tool_choice mode '{m}'; expected 'auto', 'none', or 'required'"
+                )));
+            }
+            crate::protocol::ToolChoice::Named { r#type, function } => {
+                if r#type != "function" {
+                    return Err(ServerError::UnsupportedToolChoice(format!(
+                        "unsupported tool_choice.type '{type}'"
+                    )));
+                }
+                let exists = req
+                    .tools
+                    .as_deref()
+                    .is_some_and(|ts| ts.iter().any(|t| t.function.name == function.name));
+                if !exists {
+                    return Err(ServerError::UnsupportedToolChoice(format!(
+                        "tool_choice references undeclared function '{}'",
+                        function.name
+                    )));
+                }
+            }
+        }
+    }
+    if rf_spec.is_json() && req.tools.as_deref().is_some_and(|t| !t.is_empty()) {
+        let is_none = req
+            .tool_choice
+            .as_ref()
+            .is_some_and(crate::protocol::ToolChoice::is_none_mode);
+        if !is_none {
+            return Err(ServerError::UnsupportedToolChoice(
+                "response_format with tools requires tool_choice: \"none\"".into(),
+            ));
+        }
+    }
+    let force_target_only = match headers
+        .get("x-evon-decode-mode")
+        .and_then(|v| v.to_str().ok())
+    {
+        None | Some("auto") => false,
+        Some("target_only") => true,
+        Some(other) => {
+            return Err(ServerError::BadRequest(format!(
+                "unsupported x-evon-decode-mode '{other}'; expected 'target_only' or 'auto'"
+            )));
+        }
+    };
 
     // 3. Enforce per-key RPM and max_inflight quotas.
     let key_slot = state.key_store.acquire_key_quota(&caller)?;
@@ -512,6 +636,13 @@ async fn chat_completions(
 
     let seq = state.metrics.request_seq.fetch_add(1, Ordering::Relaxed);
     let request_id = format!("evon-{seq}");
+    let record_provenance = headers
+        .get("x-evon-diagnostics")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    req.request_id = Some(request_id.clone());
+    req.record_provenance = record_provenance;
+    req.force_target_only = force_target_only;
 
     if req.stream == Some(true) {
         let body = match state.backend.chat_completion_stream(req).await {
@@ -579,6 +710,16 @@ async fn chat_completions(
     }
     if let Ok(v) = HeaderValue::from_str(&cached_tok.to_string()) {
         http_resp.headers_mut().insert("x-evon-cached-tokens", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&pt.to_string()) {
+        http_resp.headers_mut().insert("x-evon-prompt-tokens", v);
+    }
+    if record_provenance {
+        if let Some(prov) = state.backend.request_provenance(&request_id) {
+            if let Ok(v) = HeaderValue::from_str(&prov.decode_mode) {
+                http_resp.headers_mut().insert("x-evon-decode-mode", v);
+            }
+        }
     }
     Ok(http_resp)
 }

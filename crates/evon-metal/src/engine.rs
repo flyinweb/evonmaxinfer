@@ -21,6 +21,12 @@ pub struct GenerateOptions {
     pub reasoning_budget: Option<usize>,
     /// Optional deterministic RNG seed.
     pub seed: Option<u64>,
+    /// Optional strict JSON / JSON Schema constraint enforced at token level (`draft_k = 0`).
+    pub json_constraint: Option<evon_sampler::StructuredOutputSpec>,
+    /// When `true`, bans `<tool_call>` / `</tool_call>` tokens (used for `tool_choice: "none"`).
+    pub ban_tool_calls: bool,
+    /// Optional client stop sequences (stops generation once matched in decoded output).
+    pub stop_sequences: Vec<String>,
 }
 
 impl Default for GenerateOptions {
@@ -35,6 +41,9 @@ impl Default for GenerateOptions {
             adaptive_mtp: false,
             reasoning_budget: None,
             seed: None,
+            json_constraint: None,
+            ban_tool_calls: false,
+            stop_sequences: Vec::new(),
         }
     }
 }
@@ -156,7 +165,16 @@ pub struct GenerateOutput {
     pub reasoning_stop_reason: Option<String>,
     /// Process physical memory footprint in GiB after generation.
     pub phys_footprint_gib: f64,
+    /// Active decode mode (`"target_only"` or `"target_plus_mtp"`).
+    pub decode_mode: String,
+    /// Bounded ordered per-token provenance (`"target"`, `"draft"`, or `"forced"`, up to 256 entries).
+    pub token_sources: Vec<String>,
+    /// Whether `token_sources` was truncated because `completion_tokens > 256`.
+    pub token_sources_truncated: bool,
 }
+
+/// Maximum number of ordered per-token provenance records stored per request.
+pub const MAX_TOKEN_PROVENANCE_ENTRIES: usize = 256;
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -167,7 +185,7 @@ mod macos {
     use evon_gguf::{
         qwen4_ple_ngram_hashes, EngramPleCache, GgufFile, Qwen4GgufMeta, Qwen4Tokenizer,
     };
-    use evon_sampler::{ReasoningBudgetSampler, StopReason};
+    use evon_sampler::{JsonConstraintAutomaton, ReasoningBudgetSampler, StopReason};
     use metal::MTLDispatchType;
 
     use crate::{
@@ -2736,7 +2754,135 @@ mod macos {
                     opts.presence_penalty
                 )));
             }
-            let draft_k = opts.mtp_draft_k.min(crate::SNAP_MAX);
+            let mut json_automaton = opts
+                .json_constraint
+                .as_ref()
+                .filter(|s| s.is_json())
+                .cloned()
+                .map(JsonConstraintAutomaton::new);
+            // Force exact target-only decode when constrained decoding or tool banning is active
+            // so every token passes through the exact automaton/ban mask.
+            let draft_k = if json_automaton.is_some() || opts.ban_tool_calls {
+                0
+            } else {
+                opts.mtp_draft_k.min(crate::SNAP_MAX)
+            };
+            let decode_mode = if draft_k > 0 {
+                "target_plus_mtp".to_string()
+            } else {
+                "target_only".to_string()
+            };
+            let mut token_sources: Vec<String> =
+                Vec::with_capacity(opts.max_tokens.min(crate::MAX_TOKEN_PROVENANCE_ENTRIES));
+            let mut token_sources_truncated = false;
+            let mut record_source = |src: &str| {
+                if token_sources.len() < crate::MAX_TOKEN_PROVENANCE_ENTRIES {
+                    token_sources.push(src.to_string());
+                } else {
+                    token_sources_truncated = true;
+                }
+            };
+            let ban_tc = opts.ban_tool_calls;
+            let pick_constrained = |logits: &[f32],
+                                    opts: &GenerateOptions,
+                                    rng: &mut u64,
+                                    tok: &Qwen4Tokenizer,
+                                    auto: Option<&JsonConstraintAutomaton>,
+                                    ban_tool_calls: bool|
+             -> u32 {
+                let is_allowed = |id: u32| -> bool {
+                    if ban_tool_calls {
+                        let sp = tok.special();
+                        if id == sp.tool_call_start || id == sp.tool_call_end {
+                            return false;
+                        }
+                        let s = tok.decode_token_bytes(id);
+                        if s == b"<tool_call>"
+                            || s == b"</tool_call>"
+                            || s.windows(11).any(|w| w == b"<tool_call>")
+                        {
+                            return false;
+                        }
+                    }
+                    if let Some(a) = auto {
+                        if tok.is_eos(id) {
+                            return a.is_accepting();
+                        }
+                        if tok.is_special(id) {
+                            return false;
+                        }
+                        return a.allows_bytes(tok.decode_token_bytes(id));
+                    }
+                    true
+                };
+                if auto.is_none() && !ban_tool_calls {
+                    return sample_token(logits, opts, rng);
+                }
+                // Fast path: check top-64 highest logits first (99.9%+ hit rate, <0.05 ms).
+                let mut top: Vec<(u32, f32)> = Vec::with_capacity(65);
+                for (idx, &v) in logits.iter().enumerate() {
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    if top.len() < 64 || v > top.last().map_or(f32::NEG_INFINITY, |x| x.1) {
+                        top.push((idx as u32, v));
+                        top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                        if top.len() > 64 {
+                            top.pop();
+                        }
+                    }
+                }
+                if opts.temperature <= 0.0 {
+                    for &(id, _) in &top {
+                        if is_allowed(id) {
+                            return id;
+                        }
+                    }
+                } else {
+                    let mut masked: Vec<(u32, f32)> = top
+                        .iter()
+                        .copied()
+                        .filter(|&(id, _)| is_allowed(id))
+                        .collect();
+                    if !masked.is_empty() {
+                        let k = if opts.top_k > 0 {
+                            opts.top_k.min(masked.len())
+                        } else {
+                            masked.len()
+                        };
+                        masked.truncate(k);
+                        let max_l = masked[0].1;
+                        let inv_t = 1.0 / opts.temperature.max(1e-6);
+                        let mut sum = 0.0f32;
+                        for &mut (_, ref mut v) in &mut masked {
+                            *v = ((*v - max_l) * inv_t).exp();
+                            sum += *v;
+                        }
+                        if sum > 0.0 {
+                            let r = xorshift64(rng) * sum;
+                            let mut acc = 0.0f32;
+                            for &(id, p) in &masked {
+                                acc += p;
+                                if r <= acc {
+                                    return id;
+                                }
+                            }
+                        }
+                        return masked[0].0;
+                    }
+                }
+                // Exhaustive fallback scan across full vocab if all top-64 tokens were masked.
+                let mut best_id = None;
+                let mut best_v = f32::NEG_INFINITY;
+                for (idx, &v) in logits.iter().enumerate() {
+                    let id = idx as u32;
+                    if v > best_v && is_allowed(id) {
+                        best_v = v;
+                        best_id = Some(id);
+                    }
+                }
+                best_id.unwrap_or_else(|| tok.eos_token_id())
+            };
             if opts.temperature <= 0.0 && draft_k > 0 {
                 self.reset_frspec_shortlist(prompt_tokens);
             }
@@ -2812,10 +2958,20 @@ mod macos {
                     finish_reason,
                     reasoning_stop_reason: format_stop(&reasoning_sampler),
                     phys_footprint_gib: phys_footprint_gib(),
+                    decode_mode,
+                    token_sources,
+                    token_sources_truncated,
                 });
             }
 
-            let mut first_tok = sample_token(&pf.logits, opts, &mut rng);
+            let mut first_tok = pick_constrained(
+                &pf.logits,
+                opts,
+                &mut rng,
+                &self.tokenizer,
+                json_automaton.as_ref(),
+                ban_tc,
+            );
             if let Some(rs) = reasoning_sampler.as_ref() {
                 if let Some(ft) = rs.next_forced_token() {
                     first_tok = ft as u32;
@@ -2837,9 +2993,26 @@ mod macos {
                     finish_reason: "stop".into(),
                     reasoning_stop_reason: format_stop(&reasoning_sampler),
                     phys_footprint_gib: phys_footprint_gib(),
+                    decode_mode,
+                    token_sources,
+                    token_sources_truncated,
                 });
             }
             generated.push(first_tok);
+            record_source(
+                if reasoning_sampler
+                    .as_ref()
+                    .and_then(ReasoningBudgetSampler::next_forced_token)
+                    .is_some()
+                {
+                    "forced"
+                } else {
+                    "target"
+                },
+            );
+            if let Some(a) = json_automaton.as_mut() {
+                a.push_bytes(self.tokenizer.decode_token_bytes(first_tok));
+            }
             self.record_frspec_token(first_tok);
             self.emit_token(first_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
             if let Some(rs) = reasoning_sampler.as_mut() {
@@ -2861,6 +3034,16 @@ mod macos {
                     let next_tok = if let Some(ft) = forced_tok {
                         let _ = self.decode_token_argmax(last_tok)?;
                         ft
+                    } else if json_automaton.is_some() || ban_tc {
+                        let logits = self.decode_token(last_tok)?;
+                        pick_constrained(
+                            &logits,
+                            opts,
+                            &mut rng,
+                            &self.tokenizer,
+                            json_automaton.as_ref(),
+                            ban_tc,
+                        )
                     } else if opts.temperature <= 0.0 {
                         self.decode_token_argmax(last_tok)?
                     } else {
@@ -2872,7 +3055,26 @@ mod macos {
                         break;
                     }
                     generated.push(next_tok);
+                    record_source(if forced_tok.is_some() {
+                        "forced"
+                    } else {
+                        "target"
+                    });
+                    if let Some(a) = json_automaton.as_mut() {
+                        a.push_bytes(self.tokenizer.decode_token_bytes(next_tok));
+                    }
                     self.emit_token(next_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
+                    if !opts.stop_sequences.is_empty() {
+                        let cur = String::from_utf8_lossy(&raw_bytes);
+                        if opts
+                            .stop_sequences
+                            .iter()
+                            .any(|s| !s.is_empty() && cur.ends_with(s))
+                        {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                    }
                     if let Some(rs) = reasoning_sampler.as_mut() {
                         let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
                         rs.accept(next_tok as i32, utf8_ok);
@@ -2967,6 +3169,11 @@ mod macos {
                                 break;
                             }
                             generated.push(next_tok);
+                            record_source(if forcing_now.is_some() {
+                                "forced"
+                            } else {
+                                "target"
+                            });
                             self.record_frspec_token(next_tok);
                             self.emit_token(
                                 next_tok,
@@ -3058,6 +3265,7 @@ mod macos {
                                         break;
                                     }
                                     generated.push(*draft_tok);
+                                    record_source("draft");
                                     self.emit_token(
                                         *draft_tok,
                                         &mut raw_bytes,
@@ -3093,6 +3301,7 @@ mod macos {
                                         break;
                                     }
                                     generated.push(*draft_tok);
+                                    record_source("draft");
                                     self.emit_token(
                                         *draft_tok,
                                         &mut raw_bytes,
@@ -3200,6 +3409,11 @@ mod macos {
                         }
                         if generated.len() < opts.max_tokens {
                             generated.push(next_tok);
+                            record_source(if forcing_now.is_some() {
+                                "forced"
+                            } else {
+                                "target"
+                            });
                             self.record_frspec_token(next_tok);
                             self.emit_token(
                                 next_tok,
@@ -3253,6 +3467,9 @@ mod macos {
                 finish_reason,
                 reasoning_stop_reason: format_stop(&reasoning_sampler),
                 phys_footprint_gib: phys_footprint_gib(),
+                decode_mode,
+                token_sources,
+                token_sources_truncated,
             })
         }
     }

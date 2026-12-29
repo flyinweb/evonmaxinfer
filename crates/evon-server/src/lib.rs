@@ -17,6 +17,7 @@ pub mod protocol;
 pub mod queue;
 pub mod routes;
 pub mod ttft;
+pub mod weights_manifest;
 
 pub use auth::{
     scoped_cache_key, sha256, sha256_hex, AuthError, AuthenticatedCaller, CreateKeyRequest,
@@ -30,8 +31,8 @@ pub use native_backend::NativeMetalBackend;
 pub use protocol::{
     ChatCompletionRequest, ChatCompletionResponse, CompletionChoice, CompletionMessage,
     ContentPart, FunctionCall, FunctionDefinition, ImageUrlPart, MessageContent,
-    PromptTokensDetails, ToolCall, ToolChoice, ToolDefinition, TtftStatusResponse,
-    TtftWarmupRequest, Usage,
+    PromptTokensDetails, RequestProvenance, ToolCall, ToolChoice, ToolDefinition,
+    TtftStatusResponse, TtftWarmupRequest, Usage,
 };
 pub use queue::{
     ExecutionPermit, QueueError, QueuePriority, RequestScheduler, SchedulerConfig, SchedulerStats,
@@ -41,6 +42,10 @@ pub use ttft::{
     canonical_tool_json, canonicalize_json_value, normalize_reasoning_effort,
     AgentFrameworkAdapter, CartridgeSpec, DeepSeekHarnessAdapter, EvonWorkAdapter, PiAgentAdapter,
     TtftConfig, TtftFramework, TtftManifestFile,
+};
+pub use weights_manifest::{
+    ShardCheckResult, WeightFileEntry, WeightsManifest, WeightsVerificationReport,
+    EMBEDDED_WEIGHTS_MANIFEST_JSON,
 };
 
 /// Server error type mapped to OpenAI-compatible HTTP status codes and JSON error envelopes.
@@ -64,6 +69,15 @@ pub enum ServerError {
     /// Prompt exceeds allocated engine context window (`HTTP 400`, `code: "context_length_exceeded"`).
     #[error("context length exceeded: {0}")]
     ContextLengthExceeded(String),
+    /// Unsupported or malformed `response_format` JSON schema (`HTTP 400`, `code: "invalid_json_schema"`).
+    #[error("invalid_json_schema: {0}")]
+    InvalidJsonSchema(String),
+    /// Invalid or conflicting `tool_choice` directive (`HTTP 400`, `code: "unsupported_tool_choice"`).
+    #[error("unsupported_tool_choice: {0}")]
+    UnsupportedToolChoice(String),
+    /// Generated payload failed strict JSON/schema verification (`HTTP 502`, `code: "structured_output_invalid"`).
+    #[error("structured_output_invalid: {0}")]
+    StructuredOutputInvalid(String),
     /// Admission queue capacity saturated (`HTTP 429` + `Retry-After: 1`).
     #[error("{0}")]
     QueueFull(String),

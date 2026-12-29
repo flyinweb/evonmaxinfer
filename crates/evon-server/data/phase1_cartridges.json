@@ -4022,6 +4022,1788 @@
           "content": "You are EvonBot. Answer the user directly in their language."
         }
       ]
+    },
+    {
+      "id": "evonwork-mixed-plugins-tools-low",
+      "adapter_id": "evonwork",
+      "reasoning_effort": "low",
+      "open_last_message": false,
+      "tools": [
+        {
+          "function": {
+            "description": "ask_user_question(questions). Ask the user concise structured questions when clarification is needed before proceeding.",
+            "name": "ask_user_question",
+            "parameters": {
+              "properties": {
+                "questions": {
+                  "items": {
+                    "properties": {
+                      "question": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "question"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "questions"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "bash(description, command, timeoutMs?, workdir?, run_in_background?, sandbox_permissions?, justification?). Execute a bash command (`bash -c`) and return its stdout/stderr. Each call runs in a fresh shell; pass `workdir` instead of using `cd`. Managed `$DSH_*` variables expose current harness environment facts. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. Provide `description` before `command` in the arguments. Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked. An unset variable expands to an empty string, so guard variables in such paths with `${VAR:?}`. Commands may run under a file sandbox; a blocked file operation is reported as `[sandbox: file access denied under <mode> mode]`, a policy denial: do not retry another way.",
+            "name": "bash",
+            "parameters": {
+              "properties": {
+                "command": {
+                  "description": "The bash command to execute.",
+                  "type": "string"
+                },
+                "description": {
+                  "description": "Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI). Examples: \"ls\" → \"List files in current directory\"; \"git status\" → \"Show working tree status\"; \"npm install\" → \"Install package dependencies\".",
+                  "type": "string"
+                },
+                "justification": {
+                  "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact command needs the wider access. Use the language of the user’s current request.",
+                  "type": "string"
+                },
+                "run_in_background": {
+                  "description": "Run in the background and return a job id immediately (collect with job_output, stop with job_kill). No timeout applies.",
+                  "type": "boolean"
+                },
+                "sandbox_permissions": {
+                  "description": "The narrowest wider sandbox mode for a one-shot retry of the exact command the sandbox just denied; the retry asks the user for approval.",
+                  "enum": [
+                    "workspace-write",
+                    "danger-full-access"
+                  ],
+                  "type": "string"
+                },
+                "timeoutMs": {
+                  "description": "Timeout in milliseconds. The executor applies its configured default and cap; on expiry the command moves to the background as a job instead of being killed.",
+                  "type": "number"
+                },
+                "workdir": {
+                  "description": "Working directory for this command. Defaults to the session workspace; a relative path is resolved against it.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "description",
+                "command"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_back(). Reopen the previous URL on this site.",
+            "name": "browser_back",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_click(ref). Click once and return the updated page. Report the result directly when it answers the request. Never repeat a submission.",
+            "name": "browser_click",
+            "parameters": {
+              "properties": {
+                "ref": {
+                  "description": "Element ref from the current page, such as e12.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_close(). Close this browser and forget the approved sites.",
+            "name": "browser_close",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_open(url). Open HTTP(S) pages or a workspace HTML file (path or file://) in a private browser. Local HTML runs offline and is previewed in your answer. For a signed-in window use computer_use.",
+            "name": "browser_open",
+            "parameters": {
+              "properties": {
+                "url": {
+                  "description": "Full page URL.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_read(snapshot?, offset?). Continue with the returned offset and snapshot ID. Without either, refresh the current page. Snapshots expire when this browser closes.",
+            "name": "browser_read",
+            "parameters": {
+              "properties": {
+                "offset": {
+                  "description": "Starting character for a long snapshot.",
+                  "type": "integer"
+                },
+                "snapshot": {
+                  "description": "Saved page ID from this task.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_screenshot(). Capture the current local HTML viewport as a PNG in the workspace. Returns the file path and layout diagnostics for repairs. After editing, reopen the file to check again.",
+            "name": "browser_screenshot",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_select(ref, value). Choose an option in a referenced menu.",
+            "name": "browser_select",
+            "parameters": {
+              "properties": {
+                "ref": {
+                  "description": "Element ref from the current page, such as e12.",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "Option value.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "value"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_type(ref, text). Fill a referenced text field.",
+            "name": "browser_type",
+            "parameters": {
+              "properties": {
+                "ref": {
+                  "description": "Element ref from the current page, such as e12.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Text to enter.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "text"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "computer_use(method, params). Use a Mac app or an already signed-in browser. Check Mac permissions with getCapabilities, select the requested app with getApp, then read getState. Use identifiers from the returned state.",
+            "name": "computer_use",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "method": {
+                  "enum": [
+                    "getCapabilities",
+                    "findApps",
+                    "getApp",
+                    "listWindows",
+                    "getState",
+                    "invoke",
+                    "setValue",
+                    "typeText",
+                    "pressKey",
+                    "screenshot"
+                  ],
+                  "type": "string"
+                },
+                "params": {
+                  "description": "getCapabilities: {}. findApps: {query}. getApp: {selector}, e.g. Google Chrome. listWindows/getState: {appHandle}. invoke/setValue: {appHandle,windowId,snapshotId,elementId} plus value for setValue. typeText/pressKey: {appHandle,windowId,text or key}. screenshot: {appHandle,windowId}.",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "method",
+                "params"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "create_goal(objective, max_goal_rounds?). Create a persisted goal that keeps this session working across automatic continuation rounds. Use it when the direct human request is a long-running objective, even if the user did not say \"goal\"; not for single-turn work.",
+            "name": "create_goal",
+            "parameters": {
+              "properties": {
+                "max_goal_rounds": {
+                  "description": "Optional positive safe-integer limit on automatic continuation rounds.",
+                  "type": "number"
+                },
+                "objective": {
+                  "description": "The concrete completion objective inferred from the direct human request.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "objective"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "edit(file_path, old_string, new_string, replace_all?, sandbox_permissions?, justification?). Edit an existing UTF-8 text file by replacing literal text.",
+            "name": "edit",
+            "parameters": {
+              "properties": {
+                "file_path": {
+                  "description": "Path to edit, resolved by the filesystem backend. Provide `file_path` before `old_string` and `new_string` in the arguments.",
+                  "type": "string"
+                },
+                "justification": {
+                  "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request.",
+                  "type": "string"
+                },
+                "new_string": {
+                  "description": "Literal replacement text. Use an empty string to delete the match.",
+                  "type": "string"
+                },
+                "old_string": {
+                  "description": "Literal text to replace.",
+                  "type": "string"
+                },
+                "replace_all": {
+                  "description": "Replace all matches. Defaults to false; when false, old_string must appear exactly once.",
+                  "type": "boolean"
+                },
+                "sandbox_permissions": {
+                  "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+                  "enum": [
+                    "workspace-write",
+                    "danger-full-access"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_path",
+                "old_string",
+                "new_string"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Read the current session goal, including the id and revision that update_goal requires.",
+            "name": "get_goal",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "glob(pattern, path?). Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result keeps the first paths and reports where the complete list was saved.",
+            "name": "glob",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "description": "Directory to search in. Defaults to the session workspace; a relative path resolves against it.",
+                  "type": "string"
+                },
+                "pattern": {
+                  "description": "Glob pattern to match file paths against (e.g. \"**/*.ts\", \"src/**/*.test.js\"). A pattern with no \"/\" matches the basename at any depth, so \"*\" and \"*.ts\" both search the whole tree; include a separator to anchor the depth.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "grep(pattern, path?, include?). Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.",
+            "name": "grep",
+            "parameters": {
+              "properties": {
+                "include": {
+                  "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "File or directory to search. Defaults to the session workspace; a relative path resolves against it.",
+                  "type": "string"
+                },
+                "pattern": {
+                  "description": "Regular expression to search for (ripgrep syntax).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "job_kill(job_id, reason?). Request cancellation of a running background job.",
+            "name": "job_kill",
+            "parameters": {
+              "properties": {
+                "job_id": {
+                  "description": "Job id returned by the tool that started the background work.",
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Optional short reason, recorded in the log and forwarded to the job.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job_id"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "List your background jobs (running and finished) with their ids, kinds, and statuses.",
+            "name": "job_list",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "job_output(job_id, wait?, timeout_ms?). Read a background job: output since the previous read for stream jobs, or the result of a finished final-output job.",
+            "name": "job_output",
+            "parameters": {
+              "properties": {
+                "job_id": {
+                  "description": "Job id returned by the tool that started the background work.",
+                  "type": "string"
+                },
+                "timeout_ms": {
+                  "description": "Max wait in milliseconds with wait: true. Defaults to and is capped by configuration.",
+                  "type": "number"
+                },
+                "wait": {
+                  "description": "Block until the job finishes or the timeout expires; a timed-out wait leaves the job running. Defaults to false.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "job_id"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "List your entire subagent tree: the root agent and all reachable continuable descendants, including yourself. Rows carry names, descriptions, and status. A descendant's name is its path from the root, such as reviewer/checker. You can message any other agent in the subagent tree. running means it is working; inactive means no turn is executing; it does not indicate task completion, success, or failure. corrupt, unsupported, or unavailable means this row's own descendants could not be read; the row itself is still a member you can message. While you remain active, you will be notified when a direct child finishes; there is no need to keep checking its status. Use send_message to continue the conversation.",
+            "name": "list_agents",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "read(file_path, offset?, limit?). Read a UTF-8 text file and return line-numbered content.",
+            "name": "read",
+            "parameters": {
+              "properties": {
+                "file_path": {
+                  "description": "Path to read, resolved by the filesystem backend.",
+                  "type": "string"
+                },
+                "limit": {
+                  "description": "Maximum number of lines to return. Defaults to 2000.",
+                  "type": "number"
+                },
+                "offset": {
+                  "description": "1-based first line to return. Defaults to 1.",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "file_path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "read_image(file_path). Read a PNG/JPEG/WebP/GIF file and return the image itself. Large images are downscaled automatically; do not install image libraries or create thumbnails to inspect an image.",
+            "name": "read_image",
+            "parameters": {
+              "properties": {
+                "file_path": {
+                  "description": "Path to the image file, resolved by the filesystem backend.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "send_message(agent, message). Send a message to an agent. A working agent receives it at its next step; an idle agent starts a new turn with it. Returns delivery confirmation.",
+            "name": "send_message",
+            "parameters": {
+              "properties": {
+                "agent": {
+                  "description": "The name of another agent in your subagent tree, as shown by list_agents.",
+                  "type": "string"
+                },
+                "message": {
+                  "description": "The message to deliver to the agent.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "agent",
+                "message"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "skill(name). Load the full instructions for a skill. Call it before acting on a task that names or clearly matches a skill in the session skill catalog.",
+            "name": "skill",
+            "parameters": {
+              "properties": {
+                "name": {
+                  "description": "The exact skill name from the available skills list.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "subagent(cwd?, description, name?, prompt). Delegate a self-contained task to a subagent (a separate agent that works in its own context) to offload focused, independent work — research, a scoped implementation, an analysis — so it does not consume this conversation's context. The subagent returns its result, not its intermediate steps. This tool starts an independently managed subagent and immediately returns its name. If you are still online when it finishes, the runtime automatically delivers its completion notice. The notice includes the final answer unless the child sent you a message just before finishing. Use `send_message` to steer it while running or continue its conversation after it finishes.",
+            "name": "subagent",
+            "parameters": {
+              "properties": {
+                "cwd": {
+                  "description": "Initial child working directory. Relative paths use your current directory; omitted inherits it. Later directory changes in either agent are independent.",
+                  "type": "string"
+                },
+                "description": {
+                  "description": "A short (3-5 word) description of the delegated task, for display. Use the language of the user's current request.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Optional short name for the subagent, unique among the subagents you create: lower-case letters, digits, and hyphens, starting with a letter, at most 32 characters; lead is reserved for the root agent. Omitted names default to agent-1, agent-2, and so on.",
+                  "type": "string"
+                },
+                "prompt": {
+                  "description": "The complete, self-contained task for the subagent. It does not share this conversation's context, so include everything it needs.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "description",
+                "prompt"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "subagent_fork(cwd?, description, name?, prompt). Delegate a task to a subagent that inherits this conversation: a child agent seeded with all completed turns so far (it does not see the current in-flight turn). Use this when the subtask builds on this conversation's context — a follow-up analysis, a review, a continuation — without consuming this conversation's context for the work itself. You receive its result, not its intermediate steps. This tool starts an independently managed subagent and immediately returns its name. If you are still online when it finishes, the runtime automatically delivers its completion notice. The notice includes the final answer unless the child sent you a message just before finishing. Use `send_message` to steer it while running or continue its conversation after it finishes.",
+            "name": "subagent_fork",
+            "parameters": {
+              "properties": {
+                "cwd": {
+                  "description": "Initial child working directory. Relative paths use your current directory; omitted inherits it. Later directory changes in either agent are independent.",
+                  "type": "string"
+                },
+                "description": {
+                  "description": "A short (3-5 word) description of the delegated task, for display. Use the language of the user's current request.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Optional short name for the subagent, unique among the subagents you create: lower-case letters, digits, and hyphens, starting with a letter, at most 32 characters; lead is reserved for the root agent. Omitted names default to agent-1, agent-2, and so on.",
+                  "type": "string"
+                },
+                "prompt": {
+                  "description": "The task for the subagent. It already sees this conversation's completed turns, so build on them freely and state only what is new.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "description",
+                "prompt"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "todo_write(todos). Record and update a task list to plan multi-step work and show progress; skip it for trivial single-step tasks. Add one todo per concrete step before you start. While work remains, keep the todos being worked on `in_progress`, several only when work runs in parallel. Mark each todo `completed` as soon as it is done.",
+            "name": "todo_write",
+            "parameters": {
+              "properties": {
+                "todos": {
+                  "description": "The COMPLETE task list, replacing any previous list.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "content": {
+                        "description": "What the task is — a short imperative line.",
+                        "type": "string"
+                      },
+                      "status": {
+                        "description": "pending (not started) | in_progress (now) | completed (done).",
+                        "enum": [
+                          "pending",
+                          "in_progress",
+                          "completed"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "content",
+                      "status"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "todos"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "update_goal(goal_id, revision, action, objective?, max_goal_rounds?, blocked_reason?). Update the current goal.",
+            "name": "update_goal",
+            "parameters": {
+              "properties": {
+                "action": {
+                  "description": "edit, pause, and resume require a direct top-level human request. complete and blocked are also allowed during an automatic continuation of this goal; blocked is rejected before the configured minimum round count.",
+                  "enum": [
+                    "edit",
+                    "pause",
+                    "resume",
+                    "complete",
+                    "blocked"
+                  ],
+                  "type": "string"
+                },
+                "blocked_reason": {
+                  "description": "Required only with action blocked: the concrete condition that persisted across rounds and blocks progress.",
+                  "type": "string"
+                },
+                "goal_id": {
+                  "description": "Exact id returned by get_goal.",
+                  "type": "string"
+                },
+                "max_goal_rounds": {
+                  "description": "Replacement cap; valid only with action edit.",
+                  "type": "number"
+                },
+                "objective": {
+                  "description": "Replacement objective; valid only with action edit.",
+                  "type": "string"
+                },
+                "revision": {
+                  "description": "Exact positive revision returned by get_goal.",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "goal_id",
+                "revision",
+                "action"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "wait_agent(timeout_ms?). Wait for input at your next step, including agent messages, completion notifications, and user steering. Returns immediately if new input is pending. `timedOut: false` means new input is pending. Pending input is delivered to the model after code execution finishes.",
+            "name": "wait_agent",
+            "parameters": {
+              "properties": {
+                "timeout_ms": {
+                  "description": "Wait duration in milliseconds, from 10000 through 3600000. Defaults to 30000.",
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "web_fetch(url). Fetch the content of a specific HTTP(S) URL and return it decoded to text.",
+            "name": "web_fetch",
+            "parameters": {
+              "properties": {
+                "url": {
+                  "description": "The HTTP(S) URL to fetch.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "workflow(script, meta, args?, run_in_background?). Run a JavaScript workflow script that orchestrates subagents at scale. Use this for work that fans out across many independent pieces — an audit over many files, a migration, multi-angle research, adversarial verification of findings — where you write the orchestration as a script instead of delegating turn by turn.\n\nScript-body hooks:\n- `agent(prompt, opts?): Promise<any>` — run one subagent to completion. Without `opts.schema` it resolves to the child's final text; with `opts.schema` (an object-rooted JSON Schema using ONLY type/properties/required/additionalProperties/items/enum/const/oneOf) it resolves to the validated object. Resolves `null` when the child fails (filter with `.filter(Boolean)`). Other opts: `label` (display), `phase` (progress group), and independent `provider`/`model` LLM target overrides.\n- `pipeline(items, ...stages): Promise<any[]>` — run each item through the stages independently with NO barrier between stages (prefer this for multi-stage work). Each stage receives `(prev, item, index)`. A stage throw drops that ITEM to `null` and skips its remaining stages.\n- `parallel(thunks): Promise<any[]>` — run zero-argument functions concurrently and await ALL of them (a barrier; use only when a stage genuinely needs every prior result together). A throwing thunk resolves to `null`.\n- `phase(title)` — start a progress phase; `log(message)` — narrate progress; `args` — the tool call's `args` input, verbatim.\n\nMisused hooks (bad arguments, unknown options, unsupported schemas, tripped caps) end the whole script instead of producing `null`. The script has no filesystem, network, timer, or Node.js APIs; the agents do the work.",
+            "name": "workflow",
+            "parameters": {
+              "properties": {
+                "args": {
+                  "additionalProperties": true,
+                  "description": "Optional JSON input exposed to the script as the `args` global (wrap a bare list as a field, e.g. {\"files\": [...]}).",
+                  "type": "object"
+                },
+                "meta": {
+                  "additionalProperties": true,
+                  "description": "The workflow identity as plain JSON, not code.",
+                  "properties": {
+                    "description": {
+                      "description": "One-line description of what the workflow does.",
+                      "type": "string"
+                    },
+                    "name": {
+                      "description": "Short kebab-case workflow name.",
+                      "type": "string"
+                    },
+                    "phases": {
+                      "description": "Optional phase declarations matched by phase() calls.",
+                      "items": {
+                        "additionalProperties": true,
+                        "properties": {
+                          "detail": {
+                            "description": "Optional one-line description of the phase.",
+                            "type": "string"
+                          },
+                          "model": {
+                            "description": "Optional model override this phase is expected to use.",
+                            "type": "string"
+                          },
+                          "provider": {
+                            "description": "Optional provider override this phase is expected to use.",
+                            "type": "string"
+                          },
+                          "title": {
+                            "description": "The phase title phase() calls match by exact string.",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "title"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "whenToUse": {
+                      "description": "Optional guidance on when this workflow applies.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "description"
+                  ],
+                  "type": "object"
+                },
+                "run_in_background": {
+                  "description": "Run as a background job: return a job id immediately instead of waiting; the return value arrives with the completion notice.",
+                  "type": "boolean"
+                },
+                "script": {
+                  "description": "The plain JavaScript body, not TypeScript and without an `export const meta` statement; top-level await is allowed. End with `return <value>`; the JSON-serializable value is this tool's result.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script",
+                "meta"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "working_directory(cd?). Read the current working directory, or change it with cd. Relative paths use the current directory. Existing shells and running processes keep their own directories.",
+            "name": "working_directory",
+            "parameters": {
+              "properties": {
+                "cd": {
+                  "description": "Existing directory to enter. Omit to read the current directory.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "write(file_path, content, sandbox_permissions?, justification?). Create or fully replace a UTF-8 text file.",
+            "name": "write",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "description": "Full UTF-8 text content to write.",
+                  "type": "string"
+                },
+                "file_path": {
+                  "description": "Path to write, resolved by the filesystem backend. Provide `file_path` before `content` in the arguments.",
+                  "type": "string"
+                },
+                "justification": {
+                  "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request.",
+                  "type": "string"
+                },
+                "sandbox_permissions": {
+                  "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+                  "enum": [
+                    "workspace-write",
+                    "danger-full-access"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_path",
+                "content"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ],
+      "messages": []
+    },
+    {
+      "id": "evonwork-browser-focus-low",
+      "adapter_id": "evonwork",
+      "reasoning_effort": "low",
+      "open_last_message": false,
+      "tools": [
+        {
+          "function": {
+            "description": "ask_user_question(questions). Ask the user concise structured questions when clarification is needed before proceeding.",
+            "name": "ask_user_question",
+            "parameters": {
+              "properties": {
+                "questions": {
+                  "items": {
+                    "properties": {
+                      "question": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "question"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "questions"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_back(). Reopen the previous URL on this site.",
+            "name": "browser_back",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_click(ref). Click once and return the updated page. Report the result directly when it answers the request. Never repeat a submission.",
+            "name": "browser_click",
+            "parameters": {
+              "properties": {
+                "ref": {
+                  "description": "Element ref from the current page, such as e12.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_close(). Close this browser and forget the approved sites.",
+            "name": "browser_close",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_open(url). Open HTTP(S) pages or a workspace HTML file (path or file://) in a private browser. Local HTML runs offline and is previewed in your answer. For a signed-in window use computer_use.",
+            "name": "browser_open",
+            "parameters": {
+              "properties": {
+                "url": {
+                  "description": "Full page URL.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_read(snapshot?, offset?). Continue with the returned offset and snapshot ID. Without either, refresh the current page. Snapshots expire when this browser closes.",
+            "name": "browser_read",
+            "parameters": {
+              "properties": {
+                "offset": {
+                  "description": "Starting character for a long snapshot.",
+                  "type": "integer"
+                },
+                "snapshot": {
+                  "description": "Saved page ID from this task.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_screenshot(). Capture the current local HTML viewport as a PNG in the workspace. Returns the file path and layout diagnostics for repairs. After editing, reopen the file to check again.",
+            "name": "browser_screenshot",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_select(ref, value). Choose an option in a referenced menu.",
+            "name": "browser_select",
+            "parameters": {
+              "properties": {
+                "ref": {
+                  "description": "Element ref from the current page, such as e12.",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "Option value.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "value"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_type(ref, text). Fill a referenced text field.",
+            "name": "browser_type",
+            "parameters": {
+              "properties": {
+                "ref": {
+                  "description": "Element ref from the current page, such as e12.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Text to enter.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "text"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "edit(file_path, old_string, new_string, replace_all?, sandbox_permissions?, justification?). Edit an existing UTF-8 text file by replacing literal text.",
+            "name": "edit",
+            "parameters": {
+              "properties": {
+                "file_path": {
+                  "description": "Path to edit, resolved by the filesystem backend. Provide `file_path` before `old_string` and `new_string` in the arguments.",
+                  "type": "string"
+                },
+                "justification": {
+                  "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request.",
+                  "type": "string"
+                },
+                "new_string": {
+                  "description": "Literal replacement text. Use an empty string to delete the match.",
+                  "type": "string"
+                },
+                "old_string": {
+                  "description": "Literal text to replace.",
+                  "type": "string"
+                },
+                "replace_all": {
+                  "description": "Replace all matches. Defaults to false; when false, old_string must appear exactly once.",
+                  "type": "boolean"
+                },
+                "sandbox_permissions": {
+                  "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+                  "enum": [
+                    "workspace-write",
+                    "danger-full-access"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_path",
+                "old_string",
+                "new_string"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "glob(pattern, path?). Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result keeps the first paths and reports where the complete list was saved.",
+            "name": "glob",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "description": "Directory to search in. Defaults to the session workspace; a relative path resolves against it.",
+                  "type": "string"
+                },
+                "pattern": {
+                  "description": "Glob pattern to match file paths against (e.g. \"**/*.ts\", \"src/**/*.test.js\"). A pattern with no \"/\" matches the basename at any depth, so \"*\" and \"*.ts\" both search the whole tree; include a separator to anchor the depth.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "grep(pattern, path?, include?). Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.",
+            "name": "grep",
+            "parameters": {
+              "properties": {
+                "include": {
+                  "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "File or directory to search. Defaults to the session workspace; a relative path resolves against it.",
+                  "type": "string"
+                },
+                "pattern": {
+                  "description": "Regular expression to search for (ripgrep syntax).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "read(file_path, offset?, limit?). Read a UTF-8 text file and return line-numbered content.",
+            "name": "read",
+            "parameters": {
+              "properties": {
+                "file_path": {
+                  "description": "Path to read, resolved by the filesystem backend.",
+                  "type": "string"
+                },
+                "limit": {
+                  "description": "Maximum number of lines to return. Defaults to 2000.",
+                  "type": "number"
+                },
+                "offset": {
+                  "description": "1-based first line to return. Defaults to 1.",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "file_path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "write(file_path, content, sandbox_permissions?, justification?). Create or fully replace a UTF-8 text file.",
+            "name": "write",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "description": "Full UTF-8 text content to write.",
+                  "type": "string"
+                },
+                "file_path": {
+                  "description": "Path to write, resolved by the filesystem backend. Provide `file_path` before `content` in the arguments.",
+                  "type": "string"
+                },
+                "justification": {
+                  "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request.",
+                  "type": "string"
+                },
+                "sandbox_permissions": {
+                  "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+                  "enum": [
+                    "workspace-write",
+                    "danger-full-access"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_path",
+                "content"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ],
+      "messages": []
+    },
+    {
+      "id": "evonwork-computer-focus-low",
+      "adapter_id": "evonwork",
+      "reasoning_effort": "low",
+      "open_last_message": false,
+      "tools": [
+        {
+          "function": {
+            "description": "ask_user_question(questions). Ask the user concise structured questions when clarification is needed before proceeding.",
+            "name": "ask_user_question",
+            "parameters": {
+              "properties": {
+                "questions": {
+                  "items": {
+                    "properties": {
+                      "question": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "question"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "questions"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "computer_use(method, params). Use a Mac app or an already signed-in browser. Check Mac permissions with getCapabilities, select the requested app with getApp, then read getState. Use identifiers from the returned state.",
+            "name": "computer_use",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "method": {
+                  "enum": [
+                    "getCapabilities",
+                    "findApps",
+                    "getApp",
+                    "listWindows",
+                    "getState",
+                    "invoke",
+                    "setValue",
+                    "typeText",
+                    "pressKey",
+                    "screenshot"
+                  ],
+                  "type": "string"
+                },
+                "params": {
+                  "description": "getCapabilities: {}. findApps: {query}. getApp: {selector}, e.g. Google Chrome. listWindows/getState: {appHandle}. invoke/setValue: {appHandle,windowId,snapshotId,elementId} plus value for setValue. typeText/pressKey: {appHandle,windowId,text or key}. screenshot: {appHandle,windowId}.",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "method",
+                "params"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "edit(file_path, old_string, new_string, replace_all?, sandbox_permissions?, justification?). Edit an existing UTF-8 text file by replacing literal text.",
+            "name": "edit",
+            "parameters": {
+              "properties": {
+                "file_path": {
+                  "description": "Path to edit, resolved by the filesystem backend. Provide `file_path` before `old_string` and `new_string` in the arguments.",
+                  "type": "string"
+                },
+                "justification": {
+                  "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request.",
+                  "type": "string"
+                },
+                "new_string": {
+                  "description": "Literal replacement text. Use an empty string to delete the match.",
+                  "type": "string"
+                },
+                "old_string": {
+                  "description": "Literal text to replace.",
+                  "type": "string"
+                },
+                "replace_all": {
+                  "description": "Replace all matches. Defaults to false; when false, old_string must appear exactly once.",
+                  "type": "boolean"
+                },
+                "sandbox_permissions": {
+                  "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+                  "enum": [
+                    "workspace-write",
+                    "danger-full-access"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_path",
+                "old_string",
+                "new_string"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "glob(pattern, path?). Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result keeps the first paths and reports where the complete list was saved.",
+            "name": "glob",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "description": "Directory to search in. Defaults to the session workspace; a relative path resolves against it.",
+                  "type": "string"
+                },
+                "pattern": {
+                  "description": "Glob pattern to match file paths against (e.g. \"**/*.ts\", \"src/**/*.test.js\"). A pattern with no \"/\" matches the basename at any depth, so \"*\" and \"*.ts\" both search the whole tree; include a separator to anchor the depth.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "grep(pattern, path?, include?). Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.",
+            "name": "grep",
+            "parameters": {
+              "properties": {
+                "include": {
+                  "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "File or directory to search. Defaults to the session workspace; a relative path resolves against it.",
+                  "type": "string"
+                },
+                "pattern": {
+                  "description": "Regular expression to search for (ripgrep syntax).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "read(file_path, offset?, limit?). Read a UTF-8 text file and return line-numbered content.",
+            "name": "read",
+            "parameters": {
+              "properties": {
+                "file_path": {
+                  "description": "Path to read, resolved by the filesystem backend.",
+                  "type": "string"
+                },
+                "limit": {
+                  "description": "Maximum number of lines to return. Defaults to 2000.",
+                  "type": "number"
+                },
+                "offset": {
+                  "description": "1-based first line to return. Defaults to 1.",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "file_path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "write(file_path, content, sandbox_permissions?, justification?). Create or fully replace a UTF-8 text file.",
+            "name": "write",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "description": "Full UTF-8 text content to write.",
+                  "type": "string"
+                },
+                "file_path": {
+                  "description": "Path to write, resolved by the filesystem backend. Provide `file_path` before `content` in the arguments.",
+                  "type": "string"
+                },
+                "justification": {
+                  "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request.",
+                  "type": "string"
+                },
+                "sandbox_permissions": {
+                  "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+                  "enum": [
+                    "workspace-write",
+                    "danger-full-access"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_path",
+                "content"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ],
+      "messages": []
+    },
+    {
+      "id": "evonwork-essentials-plugins-tools-low",
+      "adapter_id": "evonwork",
+      "reasoning_effort": "low",
+      "open_last_message": false,
+      "tools": [
+        {
+          "function": {
+            "description": "browser_back(). Reopen the previous URL on this site.",
+            "name": "browser_back",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_click(ref). Click once and return the updated page. Report the result directly when it answers the request. Never repeat a submission.",
+            "name": "browser_click",
+            "parameters": {
+              "properties": {
+                "ref": {
+                  "description": "Element ref from the current page, such as e12.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_close(). Close this browser and forget the approved sites.",
+            "name": "browser_close",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_open(url). Open HTTP(S) pages or a workspace HTML file (path or file://) in a private browser. Local HTML runs offline and is previewed in your answer. For a signed-in window use computer_use.",
+            "name": "browser_open",
+            "parameters": {
+              "properties": {
+                "url": {
+                  "description": "Full page URL.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_read(snapshot?, offset?). Continue with the returned offset and snapshot ID. Without either, refresh the current page. Snapshots expire when this browser closes.",
+            "name": "browser_read",
+            "parameters": {
+              "properties": {
+                "offset": {
+                  "description": "Starting character for a long snapshot.",
+                  "type": "integer"
+                },
+                "snapshot": {
+                  "description": "Saved page ID from this task.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_screenshot(). Capture the current local HTML viewport as a PNG in the workspace. Returns the file path and layout diagnostics for repairs. After editing, reopen the file to check again.",
+            "name": "browser_screenshot",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_select(ref, value). Choose an option in a referenced menu.",
+            "name": "browser_select",
+            "parameters": {
+              "properties": {
+                "ref": {
+                  "description": "Element ref from the current page, such as e12.",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "Option value.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "value"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "browser_type(ref, text). Fill a referenced text field.",
+            "name": "browser_type",
+            "parameters": {
+              "properties": {
+                "ref": {
+                  "description": "Element ref from the current page, such as e12.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Text to enter.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ref",
+                "text"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "computer_use(method, params). Use a Mac app or an already signed-in browser. Check Mac permissions with getCapabilities, select the requested app with getApp, then read getState. Use identifiers from the returned state.",
+            "name": "computer_use",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "method": {
+                  "enum": [
+                    "getCapabilities",
+                    "findApps",
+                    "getApp",
+                    "listWindows",
+                    "getState",
+                    "invoke",
+                    "setValue",
+                    "typeText",
+                    "pressKey",
+                    "screenshot"
+                  ],
+                  "type": "string"
+                },
+                "params": {
+                  "description": "getCapabilities: {}. findApps: {query}. getApp: {selector}, e.g. Google Chrome. listWindows/getState: {appHandle}. invoke/setValue: {appHandle,windowId,snapshotId,elementId} plus value for setValue. typeText/pressKey: {appHandle,windowId,text or key}. screenshot: {appHandle,windowId}.",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "method",
+                "params"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "edit(file_path, old_string, new_string, replace_all?, sandbox_permissions?, justification?). Edit an existing UTF-8 text file by replacing literal text.",
+            "name": "edit",
+            "parameters": {
+              "properties": {
+                "file_path": {
+                  "description": "Path to edit, resolved by the filesystem backend. Provide `file_path` before `old_string` and `new_string` in the arguments.",
+                  "type": "string"
+                },
+                "justification": {
+                  "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request.",
+                  "type": "string"
+                },
+                "new_string": {
+                  "description": "Literal replacement text. Use an empty string to delete the match.",
+                  "type": "string"
+                },
+                "old_string": {
+                  "description": "Literal text to replace.",
+                  "type": "string"
+                },
+                "replace_all": {
+                  "description": "Replace all matches. Defaults to false; when false, old_string must appear exactly once.",
+                  "type": "boolean"
+                },
+                "sandbox_permissions": {
+                  "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+                  "enum": [
+                    "workspace-write",
+                    "danger-full-access"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_path",
+                "old_string",
+                "new_string"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "glob(pattern, path?). Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result keeps the first paths and reports where the complete list was saved.",
+            "name": "glob",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "description": "Directory to search in. Defaults to the session workspace; a relative path resolves against it.",
+                  "type": "string"
+                },
+                "pattern": {
+                  "description": "Glob pattern to match file paths against (e.g. \"**/*.ts\", \"src/**/*.test.js\"). A pattern with no \"/\" matches the basename at any depth, so \"*\" and \"*.ts\" both search the whole tree; include a separator to anchor the depth.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "grep(pattern, path?, include?). Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.",
+            "name": "grep",
+            "parameters": {
+              "properties": {
+                "include": {
+                  "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "File or directory to search. Defaults to the session workspace; a relative path resolves against it.",
+                  "type": "string"
+                },
+                "pattern": {
+                  "description": "Regular expression to search for (ripgrep syntax).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "read(file_path, offset?, limit?). Read a UTF-8 text file and return line-numbered content.",
+            "name": "read",
+            "parameters": {
+              "properties": {
+                "file_path": {
+                  "description": "Path to read, resolved by the filesystem backend.",
+                  "type": "string"
+                },
+                "limit": {
+                  "description": "Maximum number of lines to return. Defaults to 2000.",
+                  "type": "number"
+                },
+                "offset": {
+                  "description": "1-based first line to return. Defaults to 1.",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "file_path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "write(file_path, content, sandbox_permissions?, justification?). Create or fully replace a UTF-8 text file.",
+            "name": "write",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "description": "Full UTF-8 text content to write.",
+                  "type": "string"
+                },
+                "file_path": {
+                  "description": "Path to write, resolved by the filesystem backend. Provide `file_path` before `content` in the arguments.",
+                  "type": "string"
+                },
+                "justification": {
+                  "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request.",
+                  "type": "string"
+                },
+                "sandbox_permissions": {
+                  "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+                  "enum": [
+                    "workspace-write",
+                    "danger-full-access"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file_path",
+                "content"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ],
+      "messages": []
     }
   ]
 }

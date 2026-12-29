@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "package_id": "iq1-research-v1",
+  "display_name": "MemoryLake-Agent-IQ1",
+  "reader": "iq1-ple-v1",
+  "license": "Apache-2.0",
+  "repository": "flyinweb/evoninfer-weights",
+  "mirror_repository": "memorylake-ai/evoninfer-weights",
+  "revision": "6b9bcef569dab934c21786cc4ac90adbb8a5062a",
+  "total_shard_bytes": 21651525920,
+  "shards": [
+    {
+      "filename": "evon-00001-of-00002.gguf",
+      "bytes": 10131267680,
+      "sha256": "8bafb60f164c7da5b4e65df029e2c443fbf173764769bf9d6d43f5e8fbf6d934"
+    },
+    {
+      "filename": "evon-00002-of-00002.gguf",
+      "bytes": 11520258240,
+      "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    }
+  ],
+  "optional_deltas": [
+    {
+      "filename": "iq1.evondelta",
+      "bytes": 1610067542,
+      "sha256": "30ee30892ed3b6f7f905b5781d8e1e34bbf2ea9d8f3e9199614ff2c0aea05d3a"
+    }
+  ]
+}

@@ -383,6 +383,7 @@ fn main() {
             adaptive_mtp: eval_adaptive,
             reasoning_budget: task.reasoning_budget,
             seed: Some(42),
+            ..Default::default()
         };
         let out = engine
             .generate_with_callback(&ids, &opts, |_, _| {})
@@ -644,6 +645,7 @@ fn main() {
         adaptive_mtp: eval_adaptive,
         reasoning_budget: None,
         seed: Some(42),
+        ..Default::default()
     };
     engine.reset();
     let t1_out = engine

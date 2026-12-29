@@ -49,7 +49,7 @@ pub use scheduler::{BatchStepPlan, BatchTokenEntry, ContinuousBatchScheduler, Se
 #[cfg(target_os = "macos")]
 pub use engine::{
     GenerateOptions, GenerateOutput, PrefillStats, PrefixCacheConfig, PrefixCacheStats,
-    Qwen4NativeEngine, WarmupPrefixSpec, WarmupReport,
+    Qwen4NativeEngine, WarmupPrefixSpec, WarmupReport, MAX_TOKEN_PROVENANCE_ENTRIES,
 };
 #[cfg(target_os = "macos")]
 pub use mega::{

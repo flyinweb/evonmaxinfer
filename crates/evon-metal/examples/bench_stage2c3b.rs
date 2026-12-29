@@ -190,6 +190,7 @@ fn main() {
                 adaptive_mtp: adaptive,
                 reasoning_budget: None,
                 seed: Some(42),
+                ..Default::default()
             };
             let out = engine
                 .generate_with_callback(ids, &opts, |_, _| {})

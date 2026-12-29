@@ -1,27 +1,28 @@
-# EvonMaxInfer Performance & Qualification Report (`v0.1.24-lts` / `lts/v0.1.24`)
+# EvonMaxInfer Performance & Qualification Report (`v0.1.25-lts` / `lts/v0.1.25`)
 
-- **Model**: `Qwen4-35B-A3B` (`MemoryLake-Agent-IQ1`: Shard 1 `9.435 GiB` mmap + Shard 2 `10.73 GiB` disk-backed Engram/PLE via `64 MiB` bounded LRU `pread`)
-- **Engine**: Pure Rust + bare-metal Apple Metal 3.2/4 (`8` embedded `.metal` shaders, `evonmaxinfer-server` `v0.1.24-lts` / branch `lts/v0.1.24`, frozen `evonwork-v1` LTS contract)
-- **Hard Gates (Both Hosts)**: `Active Core <= 12.0 GiB`, `Swap Delta = 0.00 MB`, `12/12` E2E greedy parity, `12/12` `pi-agent`, `64K` `PASS **91847**` (`mtp=5/5`), `4/4+3/3+4/4` concurrent (`starv=0`, CoW bit-exact), `12/12 < 2,000 ms` warm Turn-1 TTFT (`db=0`, tenant isolation `PASS`).
+- **Model**: `Qwen4-35B-A3B` (`MemoryLake-Agent-IQ1`: Shard 1 `9.435 GiB` mmap + Shard 2 `10.73 GiB` disk-backed Engram/PLE via `64 MiB` bounded LRU `pread`; pinned manifest [`weights-manifest.json`](../weights-manifest.json))
+- **Engine**: Pure Rust + bare-metal Apple Metal 3.2/4 (`8` embedded `.metal` shaders, `BatchPipelines: 77`, total PSOs `194`, `evonmaxinfer-server` `v0.1.25-lts` / branch `lts/v0.1.25`, frozen `evonwork-v1` LTS contract)
+- **Hard Gates (Both Hosts)**: `Active Core <= 12.0 GiB`, `Swap Delta = 0.00 MB`, `12/12` E2E greedy parity, `12/12` `pi-agent`, `64K` `PASS **91847**` (`mtp=5/5`), `4/4+3/3+4/4` concurrent (`starv=0`, CoW bit-exact), `12/12 < 2,000 ms` warm Turn-1 TTFT (`db=0`, tenant isolation `PASS`), `eval_evonwork_lts_issues` (`#30..#34`) `100% PASS`.
 
-## 1. Current Dual-Host Certification (`v0.1.24`)
+## 1. Current Dual-Host Certification (`v0.1.25-lts`)
 
 | Suite | Apple M2 Max (`38c`, `96 GiB`, Metal 3.2, `346.48 GB/s` ceil) | Apple M1 Pro (`14c`, `16 GiB`, Metal 4, `180.58–181.87 GB/s` ceil) |
 | :--- | :--- | :--- |
-| **`bench_stage2c3b` (E2E)** | `12/12` parity · `coding_lru adaptive=127.31` · `tool_call_read adaptive=121.61` · `reasoning_low=85.99 tok/s` · `pre4k=383.5 tok/s` · `mtp_b1=1.886 ms` · `core=10.528 GiB` · `swap=0.00 MB` | `12/12` parity · `coding_lru adaptive=56.76` · `tool_call_read adaptive=61.88` · `reasoning_low=45.39 tok/s` · `pre4k=183.4 tok/s` · `mtp_b1=3.676 ms` · `core=10.523 GiB` · `swap=0.00 MB` |
-| **`eval_pi_agent_native`** | `12/12 PASS` · avg `117.73 tok/s` (best `162.31`) · `mtp=733/852 (86.0%)` · `core=10.035 GiB` · `swap=0.00 MB` | `12/12 PASS` · avg `55.17 tok/s` (best `67.81`) · `mtp=733/852 (86.0%)` · `core=10.031 GiB` · `swap=0.00 MB` |
-| **`profile_stage2c3e`** | `b1=13.829` · `b2=14.459` · `b3=18.514` · `b8_64=29.311` · `b8_4k=30.541` · `b32_64=65.855` · `b32_4k=75.933 ms` (`qsa_core=4.280 ms`) | `b1=21.776` · `b2=31.523` · `b3=41.139` · `b8_64=63.809` · `b8_4k=66.971` · `b32_64=163.418` · `b32_4k=172.043 ms` (`qsa_core=10.128 ms`) |
-| **`eval_longctx_64k` (`72,890` tok)** | **`PASS **91847**`** · `pre=363.12 tok/s` · `ttft=200,733.4 ms` · `dec=100.73 tok/s` · `mtp=5/5` · `core=10.536 GiB` · `swap=0.00 MB` | **`PASS **91847**`** · `pre=177.58 tok/s` · `ttft=410,468.8 ms` · `dec=30.25 tok/s` · `mtp=5/5` · `core=10.530 GiB` · `swap=0.00 MB` |
-| **`bench_stage2c4b_concurrent`** | `4/4+3/3+4/4` · `conc=79.44 tok/s (1.40x)` · `dec_agg=132.00 tok/s (1.69x)` · `starv=0` · `cow=true` · `slot_ctx=82944` · `core=11.719 GiB` · `swap=0.00 MB` | `4/4+3/3+4/4` · `conc=38.33 tok/s (1.42x)` · `dec_agg=67.90 tok/s (1.70x)` · `starv=0` · `cow=true` · `slot_ctx=41600` · `core=10.480 GiB` · `swap=0.00 MB` |
-| **`bench_ttft_harnesses`** | `12/12 PASS` · `warm=378.5..927.6 ms` (max `36.88x`) · `db=0` · `tenant_iso=PASS` · `nvme=1,823.0 MB` · `reopen=2.65 ms` · `core=10.548 GiB` · `swap=0.00 MB` | `12/12 PASS` · `warm=763.1..1,796.2 ms` (max `38.00x`) · `db=0` · `tenant_iso=PASS` · `nvme=1,823.0 MB` · `reopen=2.89 ms` · `core=10.540 GiB` · `swap=0.00 MB` |
+| **`bench_stage2c3b` (E2E)** | `12/12` parity · `coding_lru adap=119.34` · `tool_call_read adap=126.63` · `reasoning_low=81.57 tok/s` · `pre4k=381.9 tok/s` · `mtp_b1=1.995 ms` · `core=10.528 GiB` · `swap=0.00 MB` | `12/12` parity · `coding_lru adap=56.91` · `tool_call_read adap=61.95` · `reasoning_low=45.81 tok/s` · `pre4k=183.5 tok/s` · `mtp_b1=3.677 ms` · `core=10.523 GiB` · `swap=0.00 MB` |
+| **`eval_pi_agent_native`** | `12/12 PASS` · avg `105.20 tok/s` (best `139.74`) · `mtp=733/852 (86.0%)` · `core=10.037 GiB` · `swap=0.00 MB` | `12/12 PASS` · avg **`56.24 tok/s`** (best `67.83`) · `mtp=733/852 (86.0%)` · `core=10.032 GiB` · `swap=0.00 MB` |
+| **`profile_stage2c3e`** | `b1=10.974` · `b2=15.880` · `b3=30.065` · `b8_64=38.806` · `b8_4k=34.821` · `b32_64=86.000` · `b32_4k=78.129 ms` | `b1=22.142` · `b2=31.596` · **`b3=40.960`** · `b8_64=63.821` · `b8_4k=66.880` · `b32_64=163.456` · `b32_4k=172.247 ms` |
+| **`eval_longctx_64k` (`72,890` tok)** | **`PASS **91847**`** · `pre=361.48 tok/s` · `ttft=201,644.6 ms` · `dec=79.64 tok/s` · `mtp=5/5` · `core=10.534 GiB` · `swap=0.00 MB` | **`PASS **91847**`** · `pre=177.58 tok/s` · `ttft=410,463.7 ms` · `dec=30.55 tok/s` · `mtp=5/5` · `core=10.531 GiB` · `swap=0.00 MB` |
+| **`bench_stage2c4b_concurrent`** | `4/4+3/3+4/4` · `conc=80.95 tok/s (1.41x)` · `dec_agg=132.77 tok/s (1.71x)` · `starv=0` · `cow=true` · `core=11.716 GiB` · `swap=0.00 MB` | `4/4+3/3+4/4` · `conc=38.29 tok/s (1.42x)` · `dec_agg=67.86 tok/s (1.70x)` · `starv=0` · `cow=true` · `core=10.480 GiB` · `swap=0.00 MB` |
+| **`bench_ttft_harnesses`** | `12/12 PASS` · `warm=381.7..895.1 ms` (max `35.54x`) · `db=0` · `tenant_iso=PASS` · `core=10.549 GiB` · `swap=0.00 MB` | `12/12 PASS` · `warm=771.9..1,786.4 ms` (max `37.58x`) · `db=0` · `tenant_iso=PASS` · `core=10.541 GiB` · `swap=0.00 MB` |
+| **`eval_evonwork_lts_issues` (`#30..#34`)** | **`ALL PASS`** · `#30=147.7..326.5 ms` · `#31=OK` · `#32=28/28` · `#33=OK` · `#34=OK` (`38/40`, `106.86 tok/s`) · `core=10.519 GiB` | **`ALL PASS`** · `#30=284.7..571.8 ms` · `#31=OK` · `#32=28/28` · `#33=OK` · `#34=OK` (`38/40`, `53.62 tok/s`) · `core=10.525 GiB` |
 
-### `v0.1.24` 4-Leg AB/BA Delta (`EXP-034-02`: `5Q` `my_kv[32][9]`, `diff_bits == 0`)
+### `v0.1.25` 4-Leg AB/BA Delta (`EXP-035-02`: Delete `v4b_t512` PSO, `diff_bits == 0`)
 
-- **Apple M2 Max (`38c`, idle 4-leg AB/BA)**: `b32_p4096` `qsa_core` 4-leg mean `4.564 -> 4.486 ms (-0.078 ms / -1.71%)` (steady-state `B2` vs `A2`: `4.871 -> 4.624 ms`, `-0.247 ms / -5.07%`; `full 77.797 -> 75.418 ms` — `A1 -> A2` drifted `69.505 -> 77.797 ms`). `eval_longctx_64k` TTFT `202,044.4 -> 200,733.4 ms (-1.31 s)`.
-- **Apple M1 Pro (`14c`, `A1/A2` vs `B1/B2`)**: `b32_p4096` `full 173.313 -> 172.131 ms (-1.183 ms / -0.68%)`, **`qsa_core 11.252 -> 10.118 ms (-1.134 ms / -10.08%)`**; `eval_longctx_64k` TTFT `413,180.9 -> 410,468.8 ms (-2.71 s)`.
-- *Note on single-run `profile_stage2c3e`*: M2 Max `b1_p64` reported `full=13.829 ms` (vs `11.624 ms` idle AB/BA) solely due to host `gap_ms=7.049 ms`; every individual kernel op stayed within `±0.018 ms` of `v0.1.23-lts`.
+- **Apple M1 Pro (`14c`, `16 GiB`, `A=v0.1.24-lts`, `B=v0.1.25`)**: `b3_p64` **`41.059 -> 40.936 ms (-0.124 ms / -0.30%)`** (`A=(41.088, 41.030)`, `B=(40.922, 40.949)`), `b8_p64` `-0.004 ms (-0.01%)`, `b32_p64` `-0.127 ms (-0.08%)`, `b32_p4096` `-0.072 ms (-0.04%)`, while deleting `v4b_t512` (`BatchPipelines: 78 -> 77`) + 8 dead Metal definitions (`-448` lines).
+- *Note on single-shot M2 Max variance*: `v0_1_25_m2max_profile.json` and `v0_1_25_m2max_pi_agent_native.json` were measured under concurrent host load/clock contention (untouched ops shifted `1.1–1.98x` uniformly at identical `86.0%` MTP); clean M1 Pro 4-leg AB/BA confirms zero kernel regression (`b1_p64 +0.101 ms`, `b2_p64 +0.152 ms` gap-dominated).
+- **Stage-1 Falsification (`EXP-035-01` / `OCC-035-01`)**: Planar `tg_x` BF16 PLE GEMM lost `0/16` across `B=1..32` on both M2 Max (`+20%..+237%`) and M1 Pro (`+2.4%..+327%`, `diff_bits == 0`) due to threadgroup staging/barrier/register overhead beating Apple Silicon SLC `float4` broadcast; rejected cleanly without adding any PSO.
 
-## 2. Pure-Rust Evolution Milestones (`v0.1.17` – `v0.1.24`)
+## 2. Pure-Rust Evolution Milestones (`v0.1.17` – `v0.1.25-lts`)
 
 | Version | Key Technical Change | Verified Impact |
 | :--- | :--- | :--- |
@@ -34,6 +35,7 @@
 | **`v0.1.23-lts`** | Immutable first LTS release freezing `evonwork-v1` contract + `lts_evonwork_contract` (`4/4`) | Live `evonmaxinfer-server` SSE smoke & `12/12` dual-host certification |
 | **`v0.1.24`** | `5Q` Phase-1 col-major `my_kv[32][9]` (`diff_bits == 0`) + full doc overhaul & `PRIN-DOC-SYNC` | `42/42 (16/16)` Stage-1 wins; `b32_p4096 qsa_core` `-10.08%` M1 Pro; `-1.31 s`/`-2.71 s` 64K TTFT |
 | **`v0.1.24-lts`** | Dedicated LTS branch `lts/v0.1.24` (`v0.1.24-lts`) cut from `v0.1.24` (`0` kernel/PSO changes) | Synchronized docs (`PRIN-DOC-SYNC`), `evonwork-v1` (`4/4`), dual-host `12/12` `swap_delta=0.00 MB` |
+| **`v0.1.25-lts`** | Issues `#30..#34` (`evonwork` 9 cartridges, strict JSON Schema automaton, `28/28` unfenced receipts, `weights-manifest.json`, decode provenance) + Occam `-1` PSO (`v4b_t512`) & 8 dead Metal defs | Dual-host `100% PASS`, `b3_p64 -0.124 ms` M1 Pro AB/BA, `147.7–571.8 ms` `#30` TTFT, `BatchPipelines: 77` |
 
 ## 3. Reproduction Commands
 

@@ -30,9 +30,11 @@ jobs:
           PKG="evonmaxinfer-${VERSION}-aarch64-apple-darwin"
           rm -rf dist
           mkdir -p "dist/${PKG}"
-          cp target/release/evonmaxinfer-server LICENSE README.md "dist/${PKG}/"
+          cp target/release/evonmaxinfer-server LICENSE README.md weights-manifest.json "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           shasum -a 256 "dist/${PKG}.tar.gz" > "dist/${PKG}.tar.gz.sha256"
+          cp weights-manifest.json dist/weights-manifest.json
+          shasum -a 256 dist/weights-manifest.json > dist/weights-manifest.json.sha256
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -40,3 +42,4 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.sha256
+            dist/weights-manifest.json

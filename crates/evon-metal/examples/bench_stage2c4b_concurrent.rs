@@ -255,6 +255,7 @@ fn main() {
         adaptive_mtp: false,
         reasoning_budget: None,
         seed: Some(42),
+        ..Default::default()
     };
     let mut ref_ids: Vec<Vec<u32>> = Vec::with_capacity(4);
     let mut serial_total_ms = 0.0f64;
@@ -538,6 +539,7 @@ fn main() {
                     adaptive_mtp: false,
                     reasoning_budget: None,
                     seed: Some(42),
+                    ..Default::default()
                 },
                 |_, _| {},
             )

@@ -205,7 +205,8 @@ pub fn normalize_reasoning_effort(raw: Option<&str>) -> &'static str {
         Some("off" | "none" | "disabled" | "false") => "off",
         Some("low") => "low",
         Some("medium" | "med") => "medium",
-        Some("high" | "xhigh" | "max") => "high",
+        Some("xhigh") => "xhigh",
+        Some("high" | "max") => "high",
         _ => "low",
     }
 }
@@ -667,6 +668,9 @@ impl AgentFrameworkAdapter for DeepSeekHarnessAdapter {
     }
 
     fn normalize(&self, req: &mut ChatCompletionRequest) {
+        if let Some(ref mut tools) = req.tools {
+            tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+        }
         normalize_dsh_session_reminder(req);
     }
 
@@ -694,10 +698,17 @@ impl AgentFrameworkAdapter for EvonWorkAdapter {
             return true;
         }
         let sys = first_system_text(req);
-        sys.contains("You are EvonBot") || sys.contains("Match each tool signature exactly")
+        if sys.contains("You are EvonBot") || sys.contains("Match each tool signature exactly") {
+            return true;
+        }
+        let names = tool_names(req);
+        names.contains(&"browser_open") || names.contains(&"computer_use")
     }
 
     fn normalize(&self, req: &mut ChatCompletionRequest) {
+        if let Some(ref mut tools) = req.tools {
+            tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
+        }
         normalize_dsh_session_reminder(req);
     }
 
@@ -720,6 +731,7 @@ pub struct TtftFramework {
     adapter_hits: Mutex<HashMap<&'static str, u64>>,
     cache_hits_total: AtomicU64,
     cached_tokens_total: AtomicU64,
+    startup_warmup_ms_bits: AtomicU64,
 }
 
 impl TtftFramework {
@@ -754,6 +766,7 @@ impl TtftFramework {
             adapter_hits: Mutex::new(HashMap::new()),
             cache_hits_total: AtomicU64::new(0),
             cached_tokens_total: AtomicU64::new(0),
+            startup_warmup_ms_bits: AtomicU64::new(f64::NAN.to_bits()),
         })
     }
 
@@ -819,6 +832,12 @@ impl TtftFramework {
         }
     }
 
+    /// Records startup preset warmup duration (distinct from runtime `/v1/ttft/warmup` calls).
+    pub fn record_startup_warmup_ms(&self, ms: f64) {
+        self.startup_warmup_ms_bits
+            .store(ms.to_bits(), Ordering::Relaxed);
+    }
+
     /// Returns a JSON-serializable status snapshot for `GET /v1/ttft/status`.
     #[must_use]
     pub fn status_snapshot(
@@ -834,6 +853,7 @@ impl TtftFramework {
                 hits.insert(k.to_string(), v);
             }
         }
+        let warmup_raw = f64::from_bits(self.startup_warmup_ms_bits.load(Ordering::Relaxed));
         TtftStatusResponse {
             enabled: !self.adapters.is_empty() || !self.custom_cartridges.is_empty(),
             registered_adapters: self.adapters.iter().map(|a| a.id().to_string()).collect(),
@@ -845,6 +865,7 @@ impl TtftFramework {
             cache_hits_total: self.cache_hits_total.load(Ordering::Relaxed),
             cached_tokens_total: self.cached_tokens_total.load(Ordering::Relaxed),
             adapter_hits: hits,
+            startup_warmup_ms: warmup_raw.is_finite().then_some(warmup_raw),
         }
     }
 }
@@ -887,7 +908,12 @@ mod tests {
             chat_template_kwargs: None,
             user: None,
             prompt_cache_key: None,
+            response_format: None,
+            stop: None,
             fit_output_to_context: fit,
+            request_id: None,
+            record_provenance: false,
+            force_target_only: false,
         }
     }
 
@@ -895,9 +921,9 @@ mod tests {
     fn detects_all_phase1_frameworks_and_canonicalizes_keys() {
         let fw = TtftFramework::from_config(TtftConfig::default()).unwrap();
         let embedded: TtftManifestFile = serde_json::from_str(PHASE1_CARTRIDGES_JSON).unwrap();
-        assert_eq!(embedded.cartridges.len(), 10);
+        assert_eq!(embedded.cartridges.len(), 14);
         let all_specs = fw.startup_cartridges();
-        assert!(all_specs.len() >= 10);
+        assert!(all_specs.len() >= 14);
         assert!(
             !PHASE1_CARTRIDGES_JSON.contains("/Users/")
                 && !PHASE1_CARTRIDGES_JSON.contains("/opt/")

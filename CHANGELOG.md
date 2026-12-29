@@ -2,6 +2,45 @@
 
 All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.25-lts] - 2026-12-30
+
+### Added (LTS Branch `lts/v0.1.25` & Release Tag `v0.1.25-lts` — EvonWork Issues `#30..#34`)
+- Cut dedicated Long-Term Support branch **`lts/v0.1.25`** and immutable release tag **`v0.1.25-lts`** from verified `v0.1.25`, keeping `v0.1.23-lts`, `v0.1.24-lts`, and `lts/v0.1.24` intact and immutable.
+- **Issue `#30` — Browser, Computer & Mixed `EvonWork` Tool Catalogs (`crates/evon-server/data/phase1_cartridges.json`, `ttft.rs`, `protocol.rs`)**:
+  - Added 4 sanitized `<tools>`-only `evonwork` cartridges (`evonwork-mixed-plugins-tools-low` 33t, `evonwork-browser-focus-low` 14t, `evonwork-computer-focus-low` 7t, `evonwork-essentials-plugins-tools-low` 14t), bringing `--ttft-presets evonwork` from `5` to **`9`** configured cartridges (`14` embedded total across Phase-1 adapters).
+  - Sorted tool catalogs by function name in `EvonWorkAdapter::normalize` and `DeepSeekHarnessAdapter::normalize`, added `startup_warmup_ms` to `GET /v1/ttft/status` (separated from runtime `/v1/ttft/warmup`), and added `x-evon-prompt-tokens` header on non-streamed responses.
+  - Verified live post-readiness streamed Turn-1 TTFT with reversed tool order: **M2 Max `147.7–326.5 ms`** (`93.3%–99.3%` cached), **M1 Pro 16 GiB `284.7–571.8 ms`** (`93.3%–99.3%` cached), unknown-plugin fallback `200`, multi-tenant scope isolation `PASS`.
+- **Issue `#31` — Native Structured Output & Strict JSON Schema (`crates/evon-sampler/src/json_schema.rs`, `evon-metal/src/engine.rs`, `evon-server/src/{protocol,native_backend,routes}.rs`)**:
+  - Exposed additive `structured_output` capability metadata on `GET /health` (`json_object`, `json_schema`, `strict_only: true`, `constrained_decoding: true`, `independent_verifier: true`, `max_depth: 8`, `max_nodes: 128`, `max_spec_bytes: 32768`, `max_enum_values: 128`).
+  - Added byte-level `JsonConstraintAutomaton` logit masking (blocking special tokens, Markdown fences, duplicate object keys, trailing junk, handling partial UTF-8 BPE splits), explicit HTTP `400` pre-admission validation (`invalid_json_schema`, `unsupported_tool_choice`), forced `effort = "off"` with schema instruction appended after `sys_anchor_prompt`, and independent strict verification on both non-streamed and streamed SSE responses (failing closed with `structured_output_invalid` on truncation or mismatch).
+  - Verified live on both hosts (`bad_schema=400`, `bad_tc=400`, `json_object`, `json_schema` incl. `reasoning_effort="low"`, streamed SSE, tool follow-up with `tool_choice="none"`, Work TTFT cache preserved at `4480` tokens).
+- **Issue `#32` — Unfenced JSON After `read_ci_run` & GGUF Chat Template Alignment (`crates/evon-gguf/src/tokenizer.rs`, `crates/evon-server/src/native_backend.rs`)**:
+  - Aligned `render_qwen4_chat_prompt` with GGUF `tokenizer.chat_template` (contiguous text-only `tool_call_id` run sorting + literal `"xhigh"` effort).
+  - When a tool-followup request carries no caller `system` message and no `response_format`, prepend an unfenced-JSON system instruction while keeping `sys_anchor_prompt` anchored on unmodified `# Tools` and preserving caller system prompts intact.
+  - Verified **`27/27`** receipts (`aa8611dd92`, `c661eefd33`, `872f7a1180` + 24 randomized) + **`1/1`** fresh engine restart = **`28/28` unfenced exact JSON** on both M2 Max and M1 Pro 16 GiB (`caller_system_prompt_preserved=true`).
+- **Issue `#33` — Authoritative `weights-manifest.json` (`weights-manifest.json`, `crates/evon-server/src/weights_manifest.rs`, `.github/workflows/release.yml`)**:
+  - Published machine-readable `weights-manifest.json` (`iq1-research-v1` / `MemoryLake-Agent-IQ1`, revision `6b9bcef569dab934c21786cc4ac90adbb8a5062a`) both inside the release tarball and as a standalone asset with `.sha256`.
+  - Added `GET /v1/weights/manifest`, `/health` `weights_manifest`, `--print-weights-manifest`, `--verify-weights-sha256` (pure-Rust streaming FIPS 180-4 SHA-256), and `verify_model_dir` (clean-install, offline reuse, and mixed-revision rejection).
+- **Issue `#34` — Opt-In Authenticated Per-Request Decode Provenance (`crates/evon-server/src/{protocol,backend,native_backend,routes}.rs`, `evon-metal/src/engine.rs`)**:
+  - Added opt-in (`X-Evon-Diagnostics: 1`), authenticated `GET /v1/requests/{id}/provenance` backed by a 64-entry prompt-free ring buffer (`401` unauthenticated, `404` without opt-in) plus `X-Evon-Decode-Mode: target_only | auto` header (`400` on invalid value).
+  - Exposes `decode_mode` (`target_only` | `target_plus_mtp`), `ordered_sources` (`"target"` | `"draft"` | `"forced"`, bounded at `256`), compact `EvonWork`-compatible `token_path` (`"T"`/`"D"`/`"F"`), `speculative_proposed`/`speculative_drafted`/`speculative_accepted`, and explicit `null` + status (`lookup_accepted: null` / `"unsupported"`, `expert_path: null` / `"unavailable_gpu_resident"`).
+  - Verified bit-identical trajectories on both hosts: deterministic `first_edit` (`59` tok, `38/40` accepted, M2 Max `106.86 tok/s` / M1 Pro `53.62 tok/s`), `target_only` (`59` tok, `62.30` / `42.47 tok/s`), `plain_read_control` (`25` tok, `17/17` accepted, `79.64` / `55.43 tok/s`).
+
+## [0.1.25] - 2026-12-30
+
+### Changed & Removed (`PRIN-OCCAM` — `-1` PSO, `BatchPipelines: 78 -> 77`, Total PSOs `195 -> 194`)
+- **Removed Dead Metal Kernels & `v4b_t512` PSO (`EXP-035-02`, `OCC-035-02`, `crates/evon-metal/shaders/{evon_batch,evon_moe_iq}.metal`, `crates/evon-metal/src/batch.rs`, `diff_bits == 0`)**:
+  - Stage-1 16-pair dual-host AB/BA proved `kernel_evon_gdn_conv_ssm_evdn_v6_bt16_snap_t512` beat `v4b_t512` `7/7` on M2 Max (`-1.0%..-14.2%`) and `5/7` on M1 Pro (`-0.3%..-3.6%`, 2 near-ties `+0.0044`/`+0.0574 ms`) with `diff_bits == 0`.
+  - Deleted `v4b_t512` (`-1` PSO, routing `n_tok >= 3` snap to `v6_bt16_snap_t512`), `EvbGdnEvdnArgs`, `kernel_evon_gdn_evdn_batch`, and 7 uninstantiated `evon_moe_iq.metal` `kernel void` templates.
+
+### Documented Falsifications (`OCC-035-01`)
+- **`EXP-035-01` (`FRN-023` — `blk.1` `ple` `BF16` planar `tg_x` GEMM)**: Rejected (`REJECT_PERF`, `0/16` wins across `B=1..32` on both M2 Max `+20%..+237%` and M1 Pro `+2.4%..+327%`, `diff_bits == 0`). Shared-memory staging + barriers + register pressure lost to Apple Silicon SLC `float4` broadcast in `mm_bf16_f32_nr4_bt4`.
+
+### Verified (6 `--locked` Gates + Dual-Host 4-Leg AB/BA + 6 Canonical Suites + Live `eval_evonwork_lts_issues`, ALL `swap_delta == 0.00 MB`)
+- **M1 Pro `14c` `16 GiB` 4-leg AB/BA (`v0.1.24-lts` vs `v0.1.25`)**: `b3_p64` `41.059 -> 40.936 ms (-0.124 ms / -0.30%)`, `b8_p64` `-0.004 ms`, `b32_p64` `-0.127 ms (-0.08%)`, `b32_p4096` `-0.072 ms (-0.04%)`.
+- **Apple M2 Max (`38c`, `96 GiB`, Metal 3.2)**: `pi_agent_native` `12/12` avg `105.20 tok/s` (`best 139.74`), `e2e` `12/12` parity (`coding_lru 119.34`, `tool_call_read 126.63`, `pre4k 381.9 tok/s`, `ctx_64k bat_b1 12.304 / bat_b2 15.676 / bat_b3 23.194 ms`), `64K` `PASS **91847**` (`361.48 tok/s`, `79.64 tok/s`, `mtp=5/5`), `concurrent` `4/4+3/3+4/4` (`dec_agg 132.77 tok/s / 1.71x`, `starv=0`, CoW bit-exact), `ttft_harnesses` `12/12` (`381.7..895.1 ms`, max `35.54x`), `evonwork_lts` `ALL PASS` (`10.037–11.716 GiB`, `swap_delta = 0.00 MB`).
+- **Apple M1 Pro (`14c`, `16 GiB`, Metal 4)**: `pi_agent_native` `12/12` avg **`56.24 tok/s`** (`best 67.83`), `e2e` `12/12` parity (`coding_lru 56.91`, `tool_call_read 61.95`, `pre4k 183.5 tok/s`), `64K` `PASS **91847**` (`177.58 tok/s`, `ttft 410.5 s`, `30.55 tok/s`, `mtp=5/5`), `concurrent` `4/4+3/3+4/4` (`dec_agg 67.86 tok/s / 1.70x`, `starv=0`, CoW bit-exact), `ttft_harnesses` `12/12` (`771.9..1,786.4 ms`, max `37.58x`), `evonwork_lts` `ALL PASS` (`10.032–10.541 GiB`, `swap_delta = 0.00 MB`).
+
 ## [0.1.24-lts] - 2026-12-30
 
 ### Added (LTS Branch `lts/v0.1.24` & Release Tag `v0.1.24-lts`)

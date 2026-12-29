@@ -15,7 +15,7 @@ Every change **must** preserve these hard invariants on both hosts:
 | E2E & concurrent greedy parity | `100%` (`12/12` E2E, `4/4+3/3+4/4` conc, `starv=0`, CoW bit-exact) | `bench_stage2c3b`, `bench_stage2c4b_concurrent` |
 | Native `pi-agent` & 64K needle | `12/12` `pi-agent` (`733/852` MTP), `64K` `PASS **91847**` (`mtp=5/5`) | `eval_pi_agent_native`, `eval_longctx_64k` |
 | Turn-1 warm harness TTFT | `12/12 < 2,000 ms`, `diff_bits == 0`, tenant isolation `PASS` | `bench_ttft_harnesses` |
-| Frozen `evonwork-v1` contract | `4/4 PASS` (CLI, `/health`, SSE, `EVONSNAP` v2 resilience, zero permit leaks) | `cargo test -p evon-server --test lts_evonwork_contract` |
+| Frozen `evonwork-v1` contract | `5/5 PASS` (CLI, `/health`, SSE, strict JSON Schema, `weights-manifest.json`, decode provenance, `EVONSNAP` v2 resilience) | `cargo test -p evon-server --test lts_evonwork_contract` |
 | Coding sampling preset | `presence_penalty == 0.0` | `evon_sampler::CodingAgentSamplingPreset` |
 | Release doc parity (`PRIN-DOC-SYNC`) | Every release syncs all docs, manifests & links; `0` stale claims / `0` personal home paths | Global-review audit before tagging/pushing `vX.Y.Z` |
 | Zero warnings | `metal -std=metal3.2 -Wall -Wextra -Werror`, `clippy -D warnings`, `rustdoc -D warnings` | `.github/workflows/ci.yml` + `Makefile` |
@@ -67,10 +67,10 @@ docs/
 ├── TTFT_FRAMEWORK.md  # Open <2s cold-session TTFT framework design & extension guide
 └── CICD_MIGRATION.md  # Self-hosted M2 Max macOS + Linux Tart VM runner setup & security hardening
 experiments/
-├── manifest.json  # Machine-readable index of dual-host v0.1.24 metrics, gates, and JSON artifacts
+├── manifest.json  # Machine-readable index of dual-host v0.1.25-lts metrics, gates, and JSON artifacts
 ├── data/          # Sanitized reproducible benchmark & qualification JSON/JSONL records
 ├── scripts/       # Historical Wave 0–9 Python evaluation & parity scripts (preserved for archive)
-└── REPORT.md      # Pure-Rust dual-host v0.1.24 report + Historical Waves 0–9 M1 Max archive
+└── REPORT.md      # Pure-Rust dual-host v0.1.25-lts report + Historical Waves 0–9 M1 Max archive
 ```
 
 ## How to Add or Modify a Metal Kernel (Required Checklist)
@@ -84,7 +84,7 @@ experiments/
 ## Forbidden Patterns
 
 - **Never** modify read-only user model directories or external sibling repos (e.g., `evonwork`).
-- **Never** modify or delete immutable LTS tags (`v0.1.23-lts`, `v0.1.24-lts`), rewrite LTS branch `lts/v0.1.24`, break the `evonwork-v1` contract, or weaken `environment:` (`owner-approval` / `owner-main`) gates in `.github/workflows/*.yml`.
+- **Never** modify or delete immutable LTS tags (`v0.1.23-lts`, `v0.1.24-lts`, `v0.1.25-lts`), rewrite LTS branches (`lts/v0.1.24`, `lts/v0.1.25`), break the `evonwork-v1` contract, or weaken `environment:` (`owner-approval` / `owner-main`) gates in `.github/workflows/*.yml`.
 - **Never** commit personal absolute home paths, tokens, API keys, or model weights.
 - **Never** set `presence_penalty > 0` for coding-agent presets (drops diff accuracy by 15%–20%).
 - **Never** drop OpenAI native tool-calling fields (`tools`, `tool_choice`, `tool_calls`, `tool_call_id`, SSE `delta.tool_calls`) or multimodal `MessageContent::Parts` (`image_url`, `input_audio`, `video_url`, `--mmproj`).

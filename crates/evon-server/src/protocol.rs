@@ -250,9 +250,76 @@ pub struct ChatCompletionRequest {
     /// Optional prefix-cache routing key (scoped per tenant key/user before forwarding).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
+    /// Optional structured output format (`{"type":"text"|"json_object"|"json_schema",...}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<Value>,
+    /// Optional stop sequence (string or array of strings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Value>,
     /// Internal flag populated from `X-EvonInfer-Fit-Output: 1` header.
     #[serde(skip)]
     pub fit_output_to_context: bool,
+    /// Internal server-assigned correlation ID (`evon-<seq>`).
+    #[serde(skip)]
+    pub request_id: Option<String>,
+    /// Internal opt-in flag populated from `X-Evon-Diagnostics: 1` header.
+    #[serde(skip)]
+    pub record_provenance: bool,
+    /// Internal flag populated from `X-Evon-Decode-Mode: target_only` header.
+    #[serde(skip)]
+    pub force_target_only: bool,
+}
+
+/// Opt-in, authenticated, prompt-free per-request decode provenance (`evonwork-v1`).
+///
+/// Unavailable or unsupported observations are encoded explicitly as `null` plus a status
+/// field so they remain distinct from `0`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestProvenance {
+    /// Engine request correlation ID matching the `x-request-id` HTTP response header.
+    pub request_id: String,
+    /// Active decode mode (`"target_only"`, `"target_plus_mtp"`, or `"unavailable"`).
+    pub decode_mode: String,
+    /// Total prompt tokens processed.
+    pub prompt_tokens: usize,
+    /// Leading prompt tokens served from prefix cache.
+    pub cached_prompt_tokens: usize,
+    /// Total generated completion tokens.
+    pub completion_tokens: usize,
+    /// Draft tokens proposed by built-in `blk.40` MTP (`null` if backend does not report).
+    pub speculative_proposed: Option<usize>,
+    /// Draft tokens proposed by built-in `blk.40` MTP (alias of `speculative_proposed`).
+    pub speculative_drafted: Option<usize>,
+    /// Draft tokens accepted from built-in `blk.40` MTP (`null` if backend does not report).
+    pub speculative_accepted: Option<usize>,
+    /// Lookup/n-gram speculative accepted count (`null` because lookup speculation is unsupported).
+    pub lookup_accepted: Option<usize>,
+    /// Explicit status for `lookup_accepted` (`"unsupported"`).
+    pub lookup_status: String,
+    /// Explicit status for `expert_path` (`"unavailable_gpu_resident"` on Metal).
+    pub expert_routing_status: String,
+    /// Ordered MoE expert IDs (`null` when GPU-resident without host readback).
+    pub expert_path: Option<Vec<Vec<u32>>>,
+    /// Bounded ordered per-token decode sources (`"target"`, `"draft"`, or `"forced"`).
+    pub ordered_sources: Vec<String>,
+    /// Whether `ordered_sources` / `token_path` was truncated at the server bound (`256` tokens).
+    pub sources_truncated: bool,
+    /// Total completion token count corresponding to `ordered_sources`.
+    pub sources_total: usize,
+    /// Compact `EvonWork`-compatible provenance string (`"T"` target, `"D"` draft, `"F"` forced).
+    pub token_path: String,
+    /// Configured `blk.40` MTP draft width (`null` if unavailable).
+    pub mtp_draft_k: Option<usize>,
+    /// Whether AIMD adaptive MTP width was enabled (`null` if unavailable).
+    pub adaptive_mtp: Option<bool>,
+    /// Final OpenAI finish reason (`"stop"`, `"length"`, `"tool_calls"`).
+    pub finish_reason: String,
+    /// Time to first token in milliseconds (`null` if unavailable).
+    pub ttft_ms: Option<f64>,
+    /// Decode phase wall-clock duration in milliseconds (`null` if unavailable).
+    pub decode_ms: Option<f64>,
+    /// Decode throughput in tokens per second (`null` if unavailable).
+    pub decode_tok_s: Option<f64>,
 }
 
 /// Prompt prefix-cache breakdown matching OpenAI's `usage.prompt_tokens_details`.
@@ -417,4 +484,7 @@ pub struct TtftStatusResponse {
     pub cached_tokens_total: u64,
     /// Total requests matched by each registered adapter.
     pub adapter_hits: std::collections::BTreeMap<String, u64>,
+    /// Startup preset warmup duration in milliseconds (separated from runtime `/v1/ttft/warmup`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_warmup_ms: Option<f64>,
 }

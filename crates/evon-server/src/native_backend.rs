@@ -349,8 +349,8 @@ mod macos_backend {
         Qwen4NativeEngine, WarmupPrefixSpec, BATCH_MAX, MAX_LOGITS_SLOTS,
     };
     use evon_sampler::{
-        parse_qwen_tool_calls, validate_tool_call_against_schema, ReasoningBudgetSampler,
-        StopReason, ToolSchemaRef,
+        parse_qwen_tool_calls, validate_tool_call_against_schema, verify_structured_json,
+        ReasoningBudgetSampler, StopReason, StructuredOutputSpec, ToolSchemaRef,
     };
     use futures_util::stream;
     use serde_json::{json, Value};
@@ -358,7 +358,7 @@ mod macos_backend {
     use super::QwenSseFramer;
     use crate::protocol::{
         ChatCompletionRequest, ChatCompletionResponse, CompletionChoice, CompletionMessage,
-        FunctionCall, MessageContent, PromptTokensDetails, ToolCall, Usage,
+        FunctionCall, MessageContent, PromptTokensDetails, RequestProvenance, ToolCall, Usage,
     };
     use crate::ttft::{
         canonical_tool_json, normalize_reasoning_effort, CartridgeSpec, TtftFramework,
@@ -371,7 +371,7 @@ mod macos_backend {
             sys_anchor_prompt: Option<String>,
             cache_scope: Option<String>,
             fit_output_to_context: bool,
-            opts: GenerateOptions,
+            opts: Box<GenerateOptions>,
             stream_tx: Option<tokio::sync::mpsc::UnboundedSender<Result<String, String>>>,
             reply: tokio::sync::oneshot::Sender<Result<GenerateOutput, String>>,
         },
@@ -385,6 +385,9 @@ mod macos_backend {
         },
     }
 
+    /// Bounded ring buffer retaining opt-in per-request decode provenance without prompt text.
+    const MAX_PROVENANCE_RING: usize = 64;
+
     /// Native pure Rust + Metal inference backend served by a single dedicated worker thread.
     pub struct NativeMetalBackend {
         tx: Mutex<mpsc::Sender<NativeJob>>,
@@ -392,6 +395,7 @@ mod macos_backend {
         max_ctx: usize,
         active_shard_bytes: u64,
         ttft: Arc<TtftFramework>,
+        provenance: Arc<Mutex<VecDeque<RequestProvenance>>>,
     }
 
     struct ActiveRequest {
@@ -472,6 +476,15 @@ mod macos_backend {
                 finish_reason: self.finish_reason.clone(),
                 reasoning_stop_reason: self.format_stop(),
                 phys_footprint_gib: Qwen4NativeEngine::phys_footprint_gib(),
+                decode_mode: "target_only".to_string(),
+                token_sources: vec![
+                    "target".to_string();
+                    self.generated
+                        .len()
+                        .min(evon_metal::MAX_TOKEN_PROVENANCE_ENTRIES)
+                ],
+                token_sources_truncated: self.generated.len()
+                    > evon_metal::MAX_TOKEN_PROVENANCE_ENTRIES,
             };
             drop(self.stream_tx.take());
             if let Some(reply) = self.reply.take() {
@@ -585,7 +598,7 @@ mod macos_backend {
                         stream_tx,
                         reply,
                         ..
-                    } => (prompt, opts, fit_output_to_context, stream_tx, reply),
+                    } => (prompt, *opts, fit_output_to_context, stream_tx, reply),
                 };
 
                 if opts.presence_penalty != 0.0 {
@@ -642,6 +655,9 @@ mod macos_backend {
                         finish_reason: "length".to_string(),
                         reasoning_stop_reason: None,
                         phys_footprint_gib: Qwen4NativeEngine::phys_footprint_gib(),
+                        decode_mode: "target_only".to_string(),
+                        token_sources: Vec::new(),
+                        token_sources_truncated: false,
                     }));
                     continue;
                 }
@@ -666,7 +682,7 @@ mod macos_backend {
                         sys_anchor_prompt: None,
                         cache_scope: None,
                         fit_output_to_context,
-                        opts,
+                        opts: Box::new(opts),
                         stream_tx,
                         reply,
                     });
@@ -685,7 +701,7 @@ mod macos_backend {
                         sys_anchor_prompt: None,
                         cache_scope: None,
                         fit_output_to_context,
-                        opts,
+                        opts: Box::new(opts),
                         stream_tx,
                         reply,
                     });
@@ -921,10 +937,12 @@ mod macos_backend {
                                 let t0 = Instant::now();
                                 match engine.warmup_prefixes(&specs) {
                                     Ok(reports) => {
+                                        let warmup_ms = t0.elapsed().as_secs_f64() * 1e3;
+                                        ttft_worker.record_startup_warmup_ms(warmup_ms);
                                         let st = engine.prefix_cache_stats();
                                         tracing::info!(
                                             cartridges = reports.len(),
-                                            warmup_ms = format!("{:.1}", t0.elapsed().as_secs_f64() * 1e3),
+                                            warmup_ms = format!("{warmup_ms:.1}"),
                                             nvme_entries = st.nvme_entries,
                                             pinned = st.pinned_cartridges,
                                             nvme_mb = format!("{:.1}", st.nvme_bytes as f64 / (1024.0 * 1024.0)),
@@ -1003,7 +1021,7 @@ mod macos_backend {
                                         .map(|sp| engine.tokenizer.encode(sp, true).len());
                                     let res = engine.generate_with_scope_and_callback(
                                         &ids,
-                                        &opts,
+                                        opts.as_ref(),
                                         cache_scope.as_deref(),
                                         user_anchor_tokens,
                                         |_id, delta| {
@@ -1031,6 +1049,7 @@ mod macos_backend {
                     max_ctx,
                     active_shard_bytes: shard1_bytes,
                     ttft,
+                    provenance: Arc::new(Mutex::new(VecDeque::new())),
                 }),
                 Ok(Err(e)) => Err(ServerError::Backend(format!(
                     "native Metal engine load failed: {e}"
@@ -1047,10 +1066,81 @@ mod macos_backend {
             self.active_shard_bytes
         }
 
+        /// Returns a recorded opt-in provenance entry by `request_id`.
+        #[must_use]
+        pub fn get_provenance(&self, request_id: &str) -> Option<RequestProvenance> {
+            self.provenance
+                .lock()
+                .ok()
+                .and_then(|ring| ring.iter().find(|p| p.request_id == request_id).cloned())
+        }
+
+        fn store_provenance(
+            ring: &Mutex<VecDeque<RequestProvenance>>,
+            request_id: String,
+            opts: &GenerateOptions,
+            out: &GenerateOutput,
+        ) {
+            let token_path: String = out
+                .token_sources
+                .iter()
+                .map(|s| match s.as_str() {
+                    "target" => 'T',
+                    "draft" => 'D',
+                    "forced" => 'F',
+                    _ => '?',
+                })
+                .collect();
+            let entry = RequestProvenance {
+                request_id,
+                decode_mode: out.decode_mode.clone(),
+                prompt_tokens: out.prompt_tokens,
+                cached_prompt_tokens: out.cached_prompt_tokens,
+                completion_tokens: out.completion_tokens,
+                speculative_proposed: Some(out.mtp_drafted),
+                speculative_drafted: Some(out.mtp_drafted),
+                speculative_accepted: Some(out.mtp_accepted),
+                lookup_accepted: None,
+                lookup_status: "unsupported".to_string(),
+                expert_routing_status: "unavailable_gpu_resident".to_string(),
+                expert_path: None,
+                ordered_sources: out.token_sources.clone(),
+                sources_truncated: out.token_sources_truncated,
+                sources_total: out.completion_tokens,
+                token_path,
+                mtp_draft_k: Some(opts.mtp_draft_k),
+                adaptive_mtp: Some(opts.adaptive_mtp),
+                finish_reason: out.finish_reason.clone(),
+                ttft_ms: Some(out.ttft_ms),
+                decode_ms: Some(out.decode_ms),
+                decode_tok_s: Some(out.decode_tok_s),
+            };
+            if let Ok(mut g) = ring.lock() {
+                if g.len() >= MAX_PROVENANCE_RING {
+                    g.pop_front();
+                }
+                g.push_back(entry);
+            }
+        }
+
+        fn extract_stop_sequences(stop: Option<&Value>) -> Vec<String> {
+            match stop {
+                Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+
         fn build_prompt_and_opts(
             req: &ChatCompletionRequest,
+            spec: StructuredOutputSpec,
         ) -> (String, Option<String>, &'static str, GenerateOptions) {
-            let messages: Vec<ChatTemplateMessage> = req
+            let mut messages: Vec<ChatTemplateMessage> = req
                 .messages
                 .iter()
                 .map(|m| {
@@ -1109,7 +1199,11 @@ mod macos_backend {
                 })
                 .collect();
 
-            let effort = if let Some(ref raw) = req.reasoning_effort {
+            let effort = if spec.is_json() {
+                // Issue #31: force Qwen4 `<think></think>` closure so constrained JSON starts at token 0
+                // and QwenSseFramer emits directly in `Body` phase even if caller sent reasoning_effort.
+                "off"
+            } else if let Some(ref raw) = req.reasoning_effort {
                 normalize_reasoning_effort(Some(raw))
             } else {
                 req.chat_template_kwargs
@@ -1161,17 +1255,92 @@ mod macos_backend {
                 None
             };
 
+            // Issue #32 fix: when a tool-followup request carries NO caller system message and NO
+            // response_format (e.g. EvonWork startup receipt check after read_ci_run), insert an
+            // unfenced-JSON system instruction right after `# Tools` while leaving `sys_anchor_prompt`
+            // anchored on the unmodified `# Tools` block so Turn 1 and Turn 2 still share prefix cache,
+            // and leaving caller system prompts / Work sessions untouched.
+            let has_caller_system = messages
+                .iter()
+                .any(|m| m.role == "system" || m.role == "developer");
+            let has_tool_result = messages.iter().any(|m| m.role == "tool");
+            if has_tool_result && !has_caller_system && !spec.is_json() {
+                messages.insert(
+                    0,
+                    ChatTemplateMessage {
+                        role: "system".to_string(),
+                        content: "When the user asks for JSON after a tool result, return the raw JSON value directly without Markdown code fences (no ```json or ```) and without preamble.".to_string(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                    },
+                );
+            }
+
+            // Issue #31: after computing sys_anchor_prompt (preserving `# Tools` / Work prefix cache),
+            // instruct the model on the exact JSON / JSON Schema contract without Markdown or commentary.
+            if spec.is_json() {
+                let mut instruction =
+                    "Output exactly one JSON object without Markdown or commentary.".to_string();
+                if let Some(schema_val) = req
+                    .response_format
+                    .as_ref()
+                    .and_then(|rf| rf.get("json_schema"))
+                    .and_then(|js| js.get("schema"))
+                {
+                    if let Ok(compact) = serde_json::to_string(schema_val) {
+                        instruction.push_str(" Match this JSON Schema exactly: ");
+                        instruction.push_str(&compact);
+                    }
+                }
+                if let Some(first) = messages
+                    .first_mut()
+                    .filter(|m| m.role == "system" || m.role == "developer")
+                {
+                    if !first.content.is_empty() {
+                        first.content.push_str("\n\n");
+                    }
+                    first.content.push_str(&instruction);
+                } else {
+                    messages.insert(
+                        0,
+                        ChatTemplateMessage {
+                            role: "system".to_string(),
+                            content: instruction,
+                            reasoning_content: None,
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                        },
+                    );
+                }
+            }
+
+            let ban_tool_calls = spec.is_json()
+                || req
+                    .tool_choice
+                    .as_ref()
+                    .is_some_and(crate::protocol::ToolChoice::is_none_mode);
+            let target_only = req.force_target_only || spec.is_json() || ban_tool_calls;
+            let stop_sequences = Self::extract_stop_sequences(req.stop.as_ref());
             let prompt = render_qwen4_chat_prompt(&messages, &tools, effort, true, true);
+            let json_constraint = spec.is_json().then_some(spec);
             let opts = GenerateOptions {
                 max_tokens: req.max_tokens.or(req.max_completion_tokens).unwrap_or(512),
                 temperature: req.temperature.unwrap_or(0.6),
                 top_p: req.top_p.unwrap_or(0.95),
                 top_k: req.top_k.unwrap_or(20),
                 presence_penalty: req.presence_penalty.unwrap_or(0.0),
-                mtp_draft_k: 2,
-                adaptive_mtp: true,
-                reasoning_budget,
+                mtp_draft_k: if target_only { 0 } else { 2 },
+                adaptive_mtp: !target_only,
+                reasoning_budget: if json_constraint.is_some() {
+                    None
+                } else {
+                    reasoning_budget
+                },
                 seed: None,
+                json_constraint,
+                ban_tool_calls,
+                stop_sequences,
             };
             (prompt, sys_anchor_prompt, effort, opts)
         }
@@ -1199,6 +1368,10 @@ mod macos_backend {
 
         fn max_ctx(&self) -> usize {
             self.max_ctx
+        }
+
+        fn request_provenance(&self, request_id: &str) -> Option<RequestProvenance> {
+            self.get_provenance(request_id)
         }
 
         async fn prefix_cache_stats(&self) -> (usize, usize, u64, u64) {
@@ -1229,14 +1402,19 @@ mod macos_backend {
             &self,
             req: ChatCompletionRequest,
         ) -> Result<ChatCompletionResponse, ServerError> {
-            let (prompt, sys_anchor_prompt, _effort, opts) = Self::build_prompt_and_opts(&req);
+            let spec = StructuredOutputSpec::from_response_format(req.response_format.as_ref())
+                .map_err(|e| ServerError::InvalidJsonSchema(e.to_string()))?;
+            let is_json_mode = spec.is_json();
+            let (prompt, sys_anchor_prompt, _effort, opts) =
+                Self::build_prompt_and_opts(&req, spec.clone());
+            let opts_snap = opts.clone();
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             self.send_job(NativeJob::Generate {
                 prompt,
                 sys_anchor_prompt,
                 cache_scope: req.prompt_cache_key.clone(),
                 fit_output_to_context: req.fit_output_to_context,
-                opts,
+                opts: Box::new(opts),
                 stream_tx: None,
                 reply: reply_tx,
             })?;
@@ -1246,6 +1424,11 @@ mod macos_backend {
                 .map_err(map_worker_err)?;
 
             self.ttft.record_cache_reuse(out.cached_prompt_tokens);
+            if req.record_provenance {
+                if let Some(ref rid) = req.request_id {
+                    Self::store_provenance(&self.provenance, rid.clone(), &opts_snap, &out);
+                }
+            }
 
             tracing::info!(
                 prompt_tokens = out.prompt_tokens,
@@ -1256,17 +1439,37 @@ mod macos_backend {
                 decode_tok_s = out.decode_tok_s,
                 mtp_drafted = out.mtp_drafted,
                 mtp_accepted = out.mtp_accepted,
+                decode_mode = %out.decode_mode,
                 reasoning_stop_reason = ?out.reasoning_stop_reason,
                 phys_gib = out.phys_footprint_gib,
                 "native-metal generation completed"
             );
 
-            let parsed =
+            let parsed = if is_json_mode {
+                if out.finish_reason != "stop" {
+                    return Err(ServerError::StructuredOutputInvalid(
+                        "structured output truncated before stop".into(),
+                    ));
+                }
+                let raw_body = out
+                    .text
+                    .split_once("</think>")
+                    .map_or(out.text.as_str(), |(_, after)| after)
+                    .trim();
+                verify_structured_json(raw_body, &spec)
+                    .map_err(|e| ServerError::StructuredOutputInvalid(e.to_string()))?;
+                evon_sampler::ParsedAssistantOutput {
+                    reasoning: None,
+                    content: raw_body.to_string(),
+                    tool_calls: Vec::new(),
+                }
+            } else {
                 parse_qwen_tool_calls(&out.text).unwrap_or(evon_sampler::ParsedAssistantOutput {
                     reasoning: None,
                     content: out.text.clone(),
                     tool_calls: Vec::new(),
-                });
+                })
+            };
 
             let mut finish_reason = out.finish_reason;
             let tool_calls = if !parsed.tool_calls.is_empty() {
@@ -1340,23 +1543,34 @@ mod macos_backend {
             &self,
             req: ChatCompletionRequest,
         ) -> Result<Body, ServerError> {
-            let (prompt, sys_anchor_prompt, effort, opts) = Self::build_prompt_and_opts(&req);
+            let spec = StructuredOutputSpec::from_response_format(req.response_format.as_ref())
+                .map_err(|e| ServerError::InvalidJsonSchema(e.to_string()))?;
+            let is_json_mode = spec.is_json();
+            let (prompt, sys_anchor_prompt, effort, opts) =
+                Self::build_prompt_and_opts(&req, spec.clone());
+            let opts_snap = opts.clone();
+            let rec_prov = req.record_provenance;
+            let req_id_opt = req.request_id.clone();
+            let prov_ring = Arc::clone(&self.provenance);
             let include_usage = req
                 .stream_options
                 .as_ref()
                 .and_then(|so| so.get("include_usage"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let schemas: Vec<ToolSchemaRef> = req
-                .tools
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|t| ToolSchemaRef {
-                    name: t.function.name.clone(),
-                    parameters: t.function.parameters.clone().unwrap_or_else(|| json!({})),
-                })
-                .collect();
+            let schemas: Vec<ToolSchemaRef> = if is_json_mode {
+                Vec::new()
+            } else {
+                req.tools
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|t| ToolSchemaRef {
+                        name: t.function.name.clone(),
+                        parameters: t.function.parameters.clone().unwrap_or_else(|| json!({})),
+                    })
+                    .collect()
+            };
             let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             self.send_job(NativeJob::Generate {
@@ -1364,28 +1578,58 @@ mod macos_backend {
                 sys_anchor_prompt,
                 cache_scope: req.prompt_cache_key.clone(),
                 fit_output_to_context: req.fit_output_to_context,
-                opts,
+                opts: Box::new(opts),
                 stream_tx: Some(stream_tx),
                 reply: reply_tx,
             })?;
 
             let framer = QwenSseFramer::new(req.model, effort == "off", schemas, include_usage);
             let ttft = Arc::clone(&self.ttft);
-            let state = (stream_rx, Some(reply_rx), framer, false, ttft);
+            let state = (
+                stream_rx,
+                Some(reply_rx),
+                framer,
+                false,
+                ttft,
+                String::new(),
+                spec,
+                prov_ring,
+                rec_prov,
+                req_id_opt,
+                opts_snap,
+            );
             let sse_stream = stream::unfold(
                 state,
-                |(mut rx, mut rep, mut framer, mut done, ttft)| async move {
+                |(
+                    mut rx,
+                    mut rep,
+                    mut framer,
+                    mut done,
+                    ttft,
+                    mut full_text,
+                    spec,
+                    prov_ring,
+                    rec_prov,
+                    req_id_opt,
+                    opts_snap,
+                )| async move {
                     if done {
                         return None;
                     }
                     loop {
                         match rx.recv().await {
                             Some(Ok(delta)) => {
+                                if spec.is_json() {
+                                    full_text.push_str(&delta);
+                                }
                                 let sse = framer.push(&delta);
                                 if !sse.is_empty() {
                                     return Some((
                                         Ok::<String, std::io::Error>(sse),
-                                        (rx, rep, framer, done, ttft),
+                                        (
+                                            rx, rep, framer, done, ttft, full_text, spec,
+                                            prov_ring, rec_prov, req_id_opt, opts_snap,
+                                        ),
                                     ));
                                 }
                             }
@@ -1395,7 +1639,13 @@ mod macos_backend {
                                     "data: {}\n\ndata: [DONE]\n\n",
                                     json!({"error": {"message": err, "type": "server_error"}})
                                 );
-                                return Some((Ok(line), (rx, rep, framer, done, ttft)));
+                                return Some((
+                                    Ok(line),
+                                    (
+                                        rx, rep, framer, done, ttft, full_text, spec, prov_ring,
+                                        rec_prov, req_id_opt, opts_snap,
+                                    ),
+                                ));
                             }
                             None => {
                                 done = true;
@@ -1404,6 +1654,16 @@ mod macos_backend {
                                         || ("stop".to_string(), 0, 0, 0),
                                         |o| {
                                             ttft.record_cache_reuse(o.cached_prompt_tokens);
+                                            if rec_prov {
+                                                if let Some(ref rid) = req_id_opt {
+                                                    Self::store_provenance(
+                                                        &prov_ring,
+                                                        rid.clone(),
+                                                        &opts_snap,
+                                                        &o,
+                                                    );
+                                                }
+                                            }
                                             (
                                                 o.finish_reason,
                                                 o.prompt_tokens,
@@ -1415,8 +1675,46 @@ mod macos_backend {
                                 } else {
                                     ("stop".to_string(), 0, 0, 0)
                                 };
+                                if spec.is_json() {
+                                    if finish != "stop" {
+                                        let err_line = format!(
+                                            "data: {}\n\ndata: [DONE]\n\n",
+                                            json!({"error": {"message": "structured_output_invalid: structured output truncated before stop", "type": "server_error", "code": "structured_output_invalid"}})
+                                        );
+                                        return Some((
+                                            Ok(err_line),
+                                            (
+                                                rx, rep, framer, done, ttft, full_text, spec,
+                                                prov_ring, rec_prov, req_id_opt, opts_snap,
+                                            ),
+                                        ));
+                                    }
+                                    let body = full_text
+                                        .split_once("</think>")
+                                        .map_or(full_text.as_str(), |(_, after)| after)
+                                        .trim();
+                                    if let Err(e) = verify_structured_json(body, &spec) {
+                                        let err_line = format!(
+                                            "data: {}\n\ndata: [DONE]\n\n",
+                                            json!({"error": {"message": e.to_string(), "type": "server_error", "code": "structured_output_invalid"}})
+                                        );
+                                        return Some((
+                                            Ok(err_line),
+                                            (
+                                                rx, rep, framer, done, ttft, full_text, spec,
+                                                prov_ring, rec_prov, req_id_opt, opts_snap,
+                                            ),
+                                        ));
+                                    }
+                                }
                                 let line = framer.finish(&finish, pt, ct, cached);
-                                return Some((Ok(line), (rx, rep, framer, done, ttft)));
+                                return Some((
+                                    Ok(line),
+                                    (
+                                        rx, rep, framer, done, ttft, full_text, spec, prov_ring,
+                                        rec_prov, req_id_opt, opts_snap,
+                                    ),
+                                ));
                             }
                         }
                     }

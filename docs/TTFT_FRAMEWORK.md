@@ -1,6 +1,6 @@
 # `EvonTtftFramework` — Open `< 2 s` Cold-Session TTFT Acceleration Framework
 
-`EvonTtftFramework` eliminates the 15–40 s+ first-turn stall when opening a brand-new session inside mainstream coding agent harnesses while strictly respecting the **16 GB Apple Silicon physical memory ceiling** (`Active Core <= 12.0 GiB`, `Swap Delta == 0.00 MB`) and maintaining **bit-exact parity (`diff_bits == 0`)** vs cold uncached prefill. Its `GET /v1/ttft/status` and `POST /v1/ttft/warmup` HTTP endpoints are frozen as part of the `evonwork-v1` LTS contract (`v0.1.23-lts`, current LTS branch `lts/v0.1.24` / `v0.1.24-lts`).
+`EvonTtftFramework` eliminates the 15–40 s+ first-turn stall when opening a brand-new session inside mainstream coding agent harnesses while strictly respecting the **16 GB Apple Silicon physical memory ceiling** (`Active Core <= 12.0 GiB`, `Swap Delta == 0.00 MB`) and maintaining **bit-exact parity (`diff_bits == 0`)** vs cold uncached prefill. Its `GET /v1/ttft/status` and `POST /v1/ttft/warmup` HTTP endpoints are frozen as part of the `evonwork-v1` LTS contract (`v0.1.23-lts`, current LTS branch `lts/v0.1.25` / `v0.1.25-lts`).
 
 ## Architecture Overview
 
@@ -27,13 +27,13 @@
 
 ## Phase-1 Built-In Adapters
 
-Embedded verbatim (sanitized, zero local machine paths) in `crates/evon-server/data/phase1_cartridges.json`:
+Embedded verbatim (sanitized, zero local machine paths, `14` total embedded cartridges) in `crates/evon-server/data/phase1_cartridges.json`:
 
 | Adapter ID | Harness | Cartridges |
 | --- | --- | --- |
 | `pi-agent` | `@earendil-works/pi-coding-agent` | `pi-agent-off`, `pi-agent-low` (`open_last_message: true`, 4 tools), plus runtime `pi-agent-local-off` / `pi-agent-local-low` via `EVON_PI_PACKAGE_DIR` or `PATH` `<docs>` discovery |
 | `deepseek-harness` | Standalone `dsh` runtime | `dsh-tools23-low` (tools-only base), `dsh-23t-low`, `dsh-23t-off` (23 tools), `dsh-23t-session-low` (static `<system-reminder>` prefix), `dsh-core7-low` |
-| `evonwork` | `EvonWork` `Work` (`EvonBot` + `BotGateway`) | `evonwork-tools23-low` (tools-only base), `evonwork-standard-low` (23 tools), `evonwork-standard-session-low` (static `<system-reminder>` prefix), `evonwork-essentials-low` (5 tools), `evonwork-chat-off` |
+| `evonwork` | `EvonWork` `Work` (`EvonBot` + `BotGateway`) | `9` configured cartridges (`5` core + `4` browser/computer/mixed): `evonwork-tools23-low`, `evonwork-standard-low`, `evonwork-standard-session-low`, `evonwork-essentials-low`, `evonwork-chat-off`, `evonwork-mixed-plugins-tools-low` (33t), `evonwork-browser-focus-low` (14t), `evonwork-computer-focus-low` (7t), `evonwork-essentials-plugins-tools-low` (14t) |
 
 ## Open Extension Points
 
@@ -41,7 +41,7 @@ Embedded verbatim (sanitized, zero local machine paths) in `crates/evon-server/d
 2. **Declarative JSON Manifest**: Pass `--ttft-config <path.json>` (`EVON_TTFT_CONFIG`) defining custom `cartridges`.
 3. **Live HTTP Warmup & Introspection**:
    - `POST /v1/ttft/warmup` — compile and pin a dynamic workspace or MCP prefix cartridge at runtime.
-   - `GET /v1/ttft/status` — inspect registered adapters, NVMe entry count, disk usage, and cache hit counters.
+   - `GET /v1/ttft/status` — inspect registered adapters, NVMe entry count, disk usage, `startup_warmup_ms` (separated from runtime `/v1/ttft/warmup` calls), and cache hit counters.
    - `GET /nano/diagnostics` — compatibility summary consumed by `EvonWork`.
 
 ## CLI Configuration
