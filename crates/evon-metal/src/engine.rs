@@ -2763,13 +2763,16 @@ mod macos {
                 .filter(|s| s.is_json())
                 .cloned()
                 .map(JsonConstraintAutomaton::new);
-            // Force exact target-only decode when constrained decoding or tool banning is active
-            // so every token passes through the exact automaton/ban mask.
-            let draft_k = if json_automaton.is_some() || opts.ban_tool_calls {
-                0
-            } else {
-                opts.mtp_draft_k.min(crate::SNAP_MAX)
-            };
+            // Force exact target-only decode when constrained decoding or tool banning runs with
+            // stochastic sampling (`temperature > 0.0`). In greedy mode (`temperature <= 0.0`),
+            // `FRN-046` runs unified constrained `blk.40` MTP + spaced-aware FSM syntax drafts,
+            // verifying every token against exact `pick_constrained` argmax (`LAW-010`).
+            let draft_k =
+                if (json_automaton.is_some() || opts.ban_tool_calls) && opts.temperature > 0.0 {
+                    0
+                } else {
+                    opts.mtp_draft_k.min(crate::SNAP_MAX)
+                };
             let decode_mode = if draft_k > 0 {
                 "target_plus_mtp".to_string()
             } else {
@@ -2786,6 +2789,35 @@ mod macos {
                 }
             };
             let ban_tc = opts.ban_tool_calls;
+            let is_allowed_token = |id: u32,
+                                    tok: &Qwen4Tokenizer,
+                                    auto: Option<&JsonConstraintAutomaton>,
+                                    ban_tool_calls: bool|
+             -> bool {
+                if ban_tool_calls {
+                    let sp = tok.special();
+                    if id == sp.tool_call_start || id == sp.tool_call_end {
+                        return false;
+                    }
+                    let s = tok.decode_token_bytes(id);
+                    if s == b"<tool_call>"
+                        || s == b"</tool_call>"
+                        || s.windows(11).any(|w| w == b"<tool_call>")
+                    {
+                        return false;
+                    }
+                }
+                if let Some(a) = auto {
+                    if tok.is_eos(id) {
+                        return a.is_accepting();
+                    }
+                    if tok.is_special(id) {
+                        return false;
+                    }
+                    return a.allows_bytes(tok.decode_token_bytes(id));
+                }
+                true
+            };
             let pick_constrained = |logits: &[f32],
                                     opts: &GenerateOptions,
                                     rng: &mut u64,
@@ -2793,31 +2825,7 @@ mod macos {
                                     auto: Option<&JsonConstraintAutomaton>,
                                     ban_tool_calls: bool|
              -> u32 {
-                let is_allowed = |id: u32| -> bool {
-                    if ban_tool_calls {
-                        let sp = tok.special();
-                        if id == sp.tool_call_start || id == sp.tool_call_end {
-                            return false;
-                        }
-                        let s = tok.decode_token_bytes(id);
-                        if s == b"<tool_call>"
-                            || s == b"</tool_call>"
-                            || s.windows(11).any(|w| w == b"<tool_call>")
-                        {
-                            return false;
-                        }
-                    }
-                    if let Some(a) = auto {
-                        if tok.is_eos(id) {
-                            return a.is_accepting();
-                        }
-                        if tok.is_special(id) {
-                            return false;
-                        }
-                        return a.allows_bytes(tok.decode_token_bytes(id));
-                    }
-                    true
-                };
+                let is_allowed = |id: u32| is_allowed_token(id, tok, auto, ban_tool_calls);
                 if auto.is_none() && !ban_tool_calls {
                     return sample_token(logits, opts, rng);
                 }
@@ -3093,6 +3101,7 @@ mod macos {
                 let mut full_acc_streak = 0u32;
                 let mut pending_rb: Option<metal::CommandBuffer> = None;
                 let mut ver_toks: Vec<u32> = Vec::with_capacity(crate::SNAP_MAX + 1);
+                let mut hit_stop_seq = false;
 
                 let loop_res: Result<(), MetalError> = (|| {
                     while generated.len() < opts.max_tokens && self.seq_pos + 1 < self.max_ctx {
@@ -3161,6 +3170,36 @@ mod macos {
                             self.seq_pos = p + 1;
                             let next_tok = if let Some(ft) = forcing_now {
                                 ft
+                            } else if json_automaton.is_some() || ban_tc {
+                                if opts.temperature <= 0.0 {
+                                    let raw = self.batch.read_argmax_slot(0);
+                                    if is_allowed_token(
+                                        raw,
+                                        &self.tokenizer,
+                                        json_automaton.as_ref(),
+                                        ban_tc,
+                                    ) {
+                                        raw
+                                    } else {
+                                        pick_constrained(
+                                            self.batch.logits_slot_slice(0),
+                                            opts,
+                                            &mut rng,
+                                            &self.tokenizer,
+                                            json_automaton.as_ref(),
+                                            ban_tc,
+                                        )
+                                    }
+                                } else {
+                                    pick_constrained(
+                                        self.batch.logits_slot_slice(0),
+                                        opts,
+                                        &mut rng,
+                                        &self.tokenizer,
+                                        json_automaton.as_ref(),
+                                        ban_tc,
+                                    )
+                                }
                             } else if opts.temperature <= 0.0 {
                                 self.batch.read_argmax_slot(0)
                             } else {
@@ -3177,6 +3216,9 @@ mod macos {
                             } else {
                                 "target"
                             });
+                            if let Some(a) = json_automaton.as_mut() {
+                                a.push_bytes(self.tokenizer.decode_token_bytes(next_tok));
+                            }
                             self.record_frspec_token(next_tok);
                             self.emit_token(
                                 next_tok,
@@ -3184,6 +3226,17 @@ mod macos {
                                 &mut emitted_len,
                                 &mut on_token,
                             );
+                            if !opts.stop_sequences.is_empty() {
+                                let cur = String::from_utf8_lossy(&raw_bytes);
+                                if opts
+                                    .stop_sequences
+                                    .iter()
+                                    .any(|s| !s.is_empty() && cur.ends_with(s))
+                                {
+                                    finish_reason = "stop".to_string();
+                                    break;
+                                }
+                            }
                             if let Some(rs) = reasoning_sampler.as_mut() {
                                 let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
                                 rs.accept(next_tok as i32, utf8_ok);
@@ -3192,8 +3245,72 @@ mod macos {
                             continue;
                         }
 
-                        // 1. Draft `k_eff` tokens using blk.40 MTP (syncing any accepted backlog in 1 pass)
-                        let drafts = self.run_mtp_drafts(last_tok, max_k_here, opts, &mut rng);
+                        // 1. Draft via spaced-aware canonical FSM (FRN-046, 0.00 ms GPU) when
+                        //    >= 2 valid syntax tokens are available in greedy strict json_schema
+                        //    mode; otherwise draft via blk.40 MTP (syncing any deferred backlog).
+                        let mut cpu_fsm_drafts: Vec<u32> = Vec::new();
+                        if opts.temperature <= 0.0 && self.live_h_prev_valid {
+                            if let Some(a) = json_automaton.as_ref() {
+                                let max_k_json = draft_k
+                                    .min(remaining.saturating_sub(1))
+                                    .min(self.max_ctx.saturating_sub(self.seq_pos + 2));
+                                if max_k_json >= 2 {
+                                    let cand_bytes = a.propose_canonical_literal_bytes(64);
+                                    if !cand_bytes.is_empty() {
+                                        if let Ok(cand_str) = std::str::from_utf8(&cand_bytes) {
+                                            let encoded = self.tokenizer.encode(cand_str, false);
+                                            let mut probe_a = a.clone();
+                                            let mut consumed = 0usize;
+                                            for tok_id in encoded {
+                                                if cpu_fsm_drafts.len() >= max_k_json {
+                                                    break;
+                                                }
+                                                if self.tokenizer.is_special(tok_id)
+                                                    || self.tokenizer.is_eos(tok_id)
+                                                {
+                                                    break;
+                                                }
+                                                let tb = self.tokenizer.decode_token_bytes(tok_id);
+                                                if tb.is_empty()
+                                                    || consumed + tb.len() > cand_bytes.len()
+                                                    || &cand_bytes[consumed..consumed + tb.len()]
+                                                        != tb
+                                                {
+                                                    break;
+                                                }
+                                                if ban_tc
+                                                    && (tb == b"<tool_call>"
+                                                        || tb == b"</tool_call>"
+                                                        || tb
+                                                            .windows(11)
+                                                            .any(|w| w == b"<tool_call>"))
+                                                {
+                                                    break;
+                                                }
+                                                if !probe_a.allows_bytes(tb) {
+                                                    break;
+                                                }
+                                                probe_a.push_bytes(tb);
+                                                consumed += tb.len();
+                                                cpu_fsm_drafts.push(tok_id);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let (drafts, used_cpu_draft): (DraftList, bool) =
+                            if cpu_fsm_drafts.len() >= 2 {
+                                (
+                                    cpu_fsm_drafts.into_iter().map(|t| (t, None)).collect(),
+                                    true,
+                                )
+                            } else {
+                                (
+                                    self.run_mtp_drafts(last_tok, max_k_here, opts, &mut rng),
+                                    false,
+                                )
+                            };
                         let k_eff = drafts.len();
                         mtp_drafted += k_eff;
 
@@ -3259,7 +3376,28 @@ mod macos {
                         let mut rejected = false;
                         for (i, (draft_tok, q_opt)) in drafts.iter().enumerate() {
                             if opts.temperature <= 0.0 {
-                                let target_tok = self.batch.read_argmax_slot(i);
+                                let target_tok = if json_automaton.is_some() || ban_tc {
+                                    let raw = self.batch.read_argmax_slot(i);
+                                    if is_allowed_token(
+                                        raw,
+                                        &self.tokenizer,
+                                        json_automaton.as_ref(),
+                                        ban_tc,
+                                    ) {
+                                        raw
+                                    } else {
+                                        pick_constrained(
+                                            self.batch.logits_slot_slice(i),
+                                            opts,
+                                            &mut rng,
+                                            &self.tokenizer,
+                                            json_automaton.as_ref(),
+                                            ban_tc,
+                                        )
+                                    }
+                                } else {
+                                    self.batch.read_argmax_slot(i)
+                                };
                                 if *draft_tok == target_tok {
                                     n_acc += 1;
                                     mtp_accepted += 1;
@@ -3269,12 +3407,26 @@ mod macos {
                                     }
                                     generated.push(*draft_tok);
                                     record_source("draft");
+                                    if let Some(a) = json_automaton.as_mut() {
+                                        a.push_bytes(self.tokenizer.decode_token_bytes(*draft_tok));
+                                    }
                                     self.emit_token(
                                         *draft_tok,
                                         &mut raw_bytes,
                                         &mut emitted_len,
                                         &mut on_token,
                                     );
+                                    if !opts.stop_sequences.is_empty() {
+                                        let cur = String::from_utf8_lossy(&raw_bytes);
+                                        if opts
+                                            .stop_sequences
+                                            .iter()
+                                            .any(|s| !s.is_empty() && cur.ends_with(s))
+                                        {
+                                            hit_stop_seq = true;
+                                            break;
+                                        }
+                                    }
                                     if let Some(rs) = reasoning_sampler.as_mut() {
                                         let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
                                         rs.accept(*draft_tok as i32, utf8_ok);
@@ -3328,8 +3480,12 @@ mod macos {
                             }
                         }
 
-                        if hit_eos {
-                            let n_keep = n_acc.saturating_sub(1);
+                        if hit_eos || hit_stop_seq {
+                            let n_keep = if hit_eos {
+                                n_acc.saturating_sub(1)
+                            } else {
+                                n_acc
+                            };
                             if n_keep < k_eff {
                                 let cb_rb = self.ctx.queue().new_command_buffer();
                                 self.slots[0].restore_batch_snapshot(cb_rb, &self.batch, n_keep);
@@ -3339,6 +3495,12 @@ mod macos {
                             }
                             self.slot_histories[0].truncate(p + n_keep + 1);
                             self.seq_pos = p + n_keep + 1;
+                            if used_cpu_draft {
+                                self.flush_mtp_sync_chunks(BATCH_MAX - crate::SNAP_MAX - 1);
+                                self.mtp_sync_toks.push(last_tok);
+                                self.mtp_sync_h
+                                    .extend_from_slice(self.batch.h_out_slot_slice(BATCH_MAX));
+                            }
                             for (i, &(draft_tok, _)) in drafts.iter().enumerate().take(n_keep) {
                                 self.mtp_sync_toks.push(draft_tok);
                                 self.mtp_sync_h
@@ -3351,7 +3513,37 @@ mod macos {
                         }
 
                         if !rejected && n_acc == k_eff {
-                            next_tok = if opts.temperature <= 0.0 {
+                            next_tok = if json_automaton.is_some() || ban_tc {
+                                if opts.temperature <= 0.0 {
+                                    let raw = self.batch.read_argmax_slot(k_eff);
+                                    if is_allowed_token(
+                                        raw,
+                                        &self.tokenizer,
+                                        json_automaton.as_ref(),
+                                        ban_tc,
+                                    ) {
+                                        raw
+                                    } else {
+                                        pick_constrained(
+                                            self.batch.logits_slot_slice(k_eff),
+                                            opts,
+                                            &mut rng,
+                                            &self.tokenizer,
+                                            json_automaton.as_ref(),
+                                            ban_tc,
+                                        )
+                                    }
+                                } else {
+                                    pick_constrained(
+                                        self.batch.logits_slot_slice(k_eff),
+                                        opts,
+                                        &mut rng,
+                                        &self.tokenizer,
+                                        json_automaton.as_ref(),
+                                        ban_tc,
+                                    )
+                                }
+                            } else if opts.temperature <= 0.0 {
                                 self.batch.read_argmax_slot(k_eff)
                             } else {
                                 let bonus_logits = self.batch.read_logits_slot(k_eff);
@@ -3373,10 +3565,10 @@ mod macos {
                             pending_rb = Some(cb_rb.to_owned());
                         }
 
-                        // Lossless AIMD adaptive MTP draft width controller (`1..=draft_k`, exact v0.1.18 schedule):
-                        // starts at `k=2`, ramps `+1` on full acceptance (2-streak from `k=1`),
-                        // drops immediately to `1` on 0 accept or `n_acc.min(cur_k - 1)` on partial miss.
-                        if opts.adaptive_mtp && draft_k >= 2 {
+                        if !used_cpu_draft && opts.adaptive_mtp && draft_k >= 2 {
+                            // Lossless AIMD adaptive MTP draft width controller (`1..=draft_k`, exact v0.1.18 schedule):
+                            // starts at `k=2`, ramps `+1` on full acceptance (2-streak from `k=1`),
+                            // drops immediately to `1` on 0 accept or `n_acc.min(cur_k - 1)` on partial miss.
                             if n_acc == 0 {
                                 cur_k = 1;
                                 full_acc_streak = 0;
@@ -3397,7 +3589,13 @@ mod macos {
                         self.slot_histories[0].truncate(p + n_acc + 1);
                         self.seq_pos = p + n_acc + 1;
 
-                        // Record accepted drafts to sync `blk.40` MTP on the next draft call
+                        // Record deferred blk.40 sync tokens bounded <= BATCH_MAX (4.0 MiB).
+                        if used_cpu_draft {
+                            self.flush_mtp_sync_chunks(BATCH_MAX - crate::SNAP_MAX - 1);
+                            self.mtp_sync_toks.push(last_tok);
+                            self.mtp_sync_h
+                                .extend_from_slice(self.batch.h_out_slot_slice(BATCH_MAX));
+                        }
                         for (i, &(draft_tok, _)) in drafts.iter().enumerate().take(n_acc) {
                             self.mtp_sync_toks.push(draft_tok);
                             self.mtp_sync_h
@@ -3417,6 +3615,9 @@ mod macos {
                             } else {
                                 "target"
                             });
+                            if let Some(a) = json_automaton.as_mut() {
+                                a.push_bytes(self.tokenizer.decode_token_bytes(next_tok));
+                            }
                             self.record_frspec_token(next_tok);
                             self.emit_token(
                                 next_tok,
@@ -3424,6 +3625,17 @@ mod macos {
                                 &mut emitted_len,
                                 &mut on_token,
                             );
+                            if !opts.stop_sequences.is_empty() {
+                                let cur = String::from_utf8_lossy(&raw_bytes);
+                                if opts
+                                    .stop_sequences
+                                    .iter()
+                                    .any(|s| !s.is_empty() && cur.ends_with(s))
+                                {
+                                    finish_reason = "stop".to_string();
+                                    break;
+                                }
+                            }
                             if let Some(rs) = reasoning_sampler.as_mut() {
                                 let utf8_ok = std::str::from_utf8(&raw_bytes).is_ok();
                                 rs.accept(next_tok as i32, utf8_ok);

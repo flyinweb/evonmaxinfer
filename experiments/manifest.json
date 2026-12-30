@@ -968,9 +968,65 @@
     {
       "path": "experiments/data/v0_1_31_m1pro16g_evonwork_lts.json",
       "description": "v0.1.31 live EvonWork issues #30..#34 verification JSON (m1pro16g)"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m2max_e2e.json",
+      "description": "v0.1.33 pure-Rust dual-host m2max e2e suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m2max_pi_agent.json",
+      "description": "v0.1.33 pure-Rust dual-host m2max pi_agent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m2max_profile.json",
+      "description": "v0.1.33 pure-Rust dual-host m2max profile suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m2max_longctx_64k.json",
+      "description": "v0.1.33 pure-Rust dual-host m2max longctx_64k suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m2max_concurrent.json",
+      "description": "v0.1.33 pure-Rust dual-host m2max concurrent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m2max_ttft_harnesses.json",
+      "description": "v0.1.33 pure-Rust dual-host m2max ttft_harnesses suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m2max_evonwork_lts.json",
+      "description": "v0.1.33 live EvonWork issues #30..#34 verification JSON (m2max)"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m1pro16g_e2e.json",
+      "description": "v0.1.33 pure-Rust dual-host m1pro16g e2e suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m1pro16g_pi_agent.json",
+      "description": "v0.1.33 pure-Rust dual-host m1pro16g pi_agent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m1pro16g_profile.json",
+      "description": "v0.1.33 pure-Rust dual-host m1pro16g profile suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m1pro16g_longctx_64k.json",
+      "description": "v0.1.33 pure-Rust dual-host m1pro16g longctx_64k suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m1pro16g_concurrent.json",
+      "description": "v0.1.33 pure-Rust dual-host m1pro16g concurrent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m1pro16g_ttft_harnesses.json",
+      "description": "v0.1.33 pure-Rust dual-host m1pro16g ttft_harnesses suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_33_m1pro16g_evonwork_lts.json",
+      "description": "v0.1.33 live EvonWork issues #30..#34 verification JSON (m1pro16g)"
     }
   ],
-  "version": "0.1.31",
+  "version": "0.1.33",
   "lts_branch": "lts/v0.1.25",
   "lts_tag": "v0.1.25-lts",
   "lts_baseline_tag": "v0.1.23-lts",

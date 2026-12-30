@@ -1320,7 +1320,8 @@ mod macos_backend {
                     .tool_choice
                     .as_ref()
                     .is_some_and(crate::protocol::ToolChoice::is_none_mode);
-            let target_only = req.force_target_only || spec.is_json() || ban_tool_calls;
+            let target_only = req.force_target_only
+                || ((spec.is_json() || ban_tool_calls) && req.temperature.unwrap_or(0.6) > 0.0);
             let stop_sequences = Self::extract_stop_sequences(req.stop.as_ref());
             let prompt = render_qwen4_chat_prompt(&messages, &tools, effort, true, true);
             let json_constraint = spec.is_json().then_some(spec);
@@ -1330,7 +1331,7 @@ mod macos_backend {
                 top_p: req.top_p.unwrap_or(0.95),
                 top_k: req.top_k.unwrap_or(20),
                 presence_penalty: req.presence_penalty.unwrap_or(0.0),
-                mtp_draft_k: if target_only { 0 } else { 2 },
+                mtp_draft_k: if target_only { 0 } else { 5 },
                 adaptive_mtp: !target_only,
                 reasoning_budget: if json_constraint.is_some() {
                     None

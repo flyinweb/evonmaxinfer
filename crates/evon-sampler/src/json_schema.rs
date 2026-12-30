@@ -805,6 +805,397 @@ impl JsonConstraintAutomaton {
     pub fn spec(&self) -> &StructuredOutputSpec {
         &self.spec
     }
+
+    /// Proposes up to `max_bytes` of compact canonical JSON syntax bytes for speculative
+    /// `B=k+1` verification in greedy mode (`FRN-046`, `PAP-038`).
+    ///
+    /// Never bypasses verification: callers MUST validate every tokenized draft against exact
+    /// `pick_constrained` argmax (`LAW-010`) so optional whitespace (`skip_ws`) and arbitrary
+    /// `BTreeMap` key order remain 100% greedy-equivalent.
+    #[must_use]
+    pub fn propose_canonical_literal_bytes(&self, max_bytes: usize) -> Vec<u8> {
+        if !self.spec.is_json() || max_bytes == 0 || self.is_accepting() {
+            return Vec::new();
+        }
+        let schema = match &self.spec {
+            StructuredOutputSpec::Text => return Vec::new(),
+            StructuredOutputSpec::JsonObject => None,
+            StructuredOutputSpec::JsonSchema { schema, .. } => Some(schema),
+        };
+        let mut out = Vec::new();
+        if let Some(root) = schema {
+            // Learn delimiter spacing from accumulated prefix; default to Qwen4's observed
+            // spaced JSON (`": "` / `", "`) as seen on EvonWork #31 strict json_schema.
+            let has_compact_colon = self.accumulated.windows(2).any(|w| {
+                matches!(w, b":\"" | b":{" | b":[" | b":t" | b":f" | b":n")
+                    || (w[0] == b':' && (w[1].is_ascii_digit() || w[1] == b'-'))
+            });
+            let has_spaced_colon = self.accumulated.windows(2).any(|w| w == b": ");
+            let colon_str = if has_compact_colon && !has_spaced_colon {
+                ":"
+            } else {
+                ": "
+            };
+            let has_compact_comma = self.accumulated.windows(2).any(|w| w == b",\"");
+            let has_spaced_comma = self.accumulated.windows(2).any(|w| w == b", ");
+            let comma_str = if has_compact_comma && !has_spaced_comma {
+                ","
+            } else {
+                ", "
+            };
+            let mut pw = CanonicalProposalWalker {
+                bytes: &self.accumulated,
+                pos: 0,
+                out: &mut out,
+                max_bytes,
+                colon_str,
+                comma_str,
+            };
+            pw.skip_ws();
+            let _ = pw.walk_value(root);
+        } else if self
+            .accumulated
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            out.push(b'{');
+        }
+        out.truncate(max_bytes);
+        out
+    }
+}
+
+struct CanonicalProposalWalker<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    out: &'a mut Vec<u8>,
+    max_bytes: usize,
+    colon_str: &'a str,
+    comma_str: &'a str,
+}
+
+impl<'a> CanonicalProposalWalker<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn push_str(&mut self, s: &str) {
+        let rem = self.max_bytes.saturating_sub(self.out.len());
+        let take = rem.min(s.len());
+        self.out.extend_from_slice(&s.as_bytes()[..take]);
+    }
+
+    fn push_byte(&mut self, b: u8) {
+        if self.out.len() < self.max_bytes {
+            self.out.push(b);
+        }
+    }
+
+    fn expect_or_propose_lit(&mut self, lit: &[u8]) -> bool {
+        let mut i = 0;
+        while i < lit.len() {
+            if self.pos < self.bytes.len() {
+                if self.bytes[self.pos] != lit[i] {
+                    return false;
+                }
+                self.pos += 1;
+                i += 1;
+            } else {
+                let rem = self.max_bytes.saturating_sub(self.out.len());
+                let take = rem.min(lit.len() - i);
+                self.out.extend_from_slice(&lit[i..i + take]);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn walk_string(&mut self) -> (bool, Vec<u8>) {
+        let mut raw = Vec::new();
+        if self.peek() != Some(b'"') {
+            return (false, raw);
+        }
+        raw.push(b'"');
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            raw.push(b);
+            self.pos += 1;
+            if b == b'\\' {
+                if self.pos >= self.bytes.len() {
+                    return (false, raw);
+                }
+                let esc = self.bytes[self.pos];
+                raw.push(esc);
+                self.pos += 1;
+                if esc == b'u' {
+                    for _ in 0..4 {
+                        if self.pos >= self.bytes.len() {
+                            return (false, raw);
+                        }
+                        raw.push(self.bytes[self.pos]);
+                        self.pos += 1;
+                    }
+                }
+            } else if b == b'"' {
+                return (true, raw);
+            }
+        }
+        (false, raw)
+    }
+
+    fn walk_value(&mut self, schema: &SchemaNode) -> bool {
+        if self.out.len() >= self.max_bytes {
+            return false;
+        }
+        if self.pos >= self.bytes.len() {
+            self.propose_value_open(schema);
+            return false;
+        }
+
+        match schema {
+            SchemaNode::Null => self.expect_or_propose_lit(b"null"),
+            SchemaNode::Boolean => {
+                if self.peek() == Some(b't') {
+                    self.expect_or_propose_lit(b"true")
+                } else if self.peek() == Some(b'f') {
+                    self.expect_or_propose_lit(b"false")
+                } else {
+                    false
+                }
+            }
+            SchemaNode::Integer | SchemaNode::Number => {
+                let start = self.pos;
+                while self.pos < self.bytes.len()
+                    && matches!(
+                        self.bytes[self.pos],
+                        b'-' | b'+' | b'0'..=b'9' | b'.' | b'e' | b'E'
+                    )
+                {
+                    self.pos += 1;
+                }
+                self.pos > start && self.pos < self.bytes.len()
+            }
+            SchemaNode::String { enum_values } => {
+                let (done, raw) = self.walk_string();
+                if done {
+                    return true;
+                }
+                if let Some(vs) = enum_values {
+                    let matching: Vec<&String> = vs
+                        .iter()
+                        .filter(|v| {
+                            serde_json::to_string(v)
+                                .unwrap_or_default()
+                                .as_bytes()
+                                .starts_with(&raw)
+                        })
+                        .collect();
+                    if matching.len() == 1 {
+                        let enc = serde_json::to_string(matching[0]).unwrap_or_default();
+                        if raw.len() < enc.len() {
+                            self.push_str(&enc[raw.len()..]);
+                        }
+                    }
+                }
+                false
+            }
+            SchemaNode::Array { items } => {
+                if self.peek() != Some(b'[') {
+                    return false;
+                }
+                self.pos += 1;
+                self.skip_ws();
+                if self.pos >= self.bytes.len() {
+                    return false;
+                }
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return true;
+                }
+                loop {
+                    if !self.walk_value(items) {
+                        return false;
+                    }
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            self.skip_ws();
+                            if self.pos >= self.bytes.len() {
+                                return false;
+                            }
+                        }
+                        Some(b']') => {
+                            self.pos += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            SchemaNode::Object {
+                properties,
+                required,
+            } => {
+                if self.peek() != Some(b'{') {
+                    return false;
+                }
+                self.pos += 1;
+                self.skip_ws();
+                if properties.is_empty() {
+                    return self.expect_or_propose_lit(b"}");
+                }
+                let mut seen = BTreeSet::new();
+                if self.pos >= self.bytes.len() {
+                    if let Some(k) = required.first() {
+                        let enc = serde_json::to_string(k).unwrap_or_default();
+                        self.push_str(&enc);
+                        self.push_str(self.colon_str);
+                        if let Some(child) = properties.get(k) {
+                            self.propose_value_open(child);
+                        }
+                    }
+                    return false;
+                }
+                if self.peek() == Some(b'}') {
+                    return false;
+                }
+                loop {
+                    let (kdone, raw_key) = self.walk_string();
+                    if !kdone {
+                        let matching: Vec<&String> = required
+                            .iter()
+                            .filter(|cand| {
+                                !seen.contains(cand.as_str())
+                                    && serde_json::to_string(cand)
+                                        .unwrap_or_default()
+                                        .as_bytes()
+                                        .starts_with(&raw_key)
+                            })
+                            .collect();
+                        if matching.len() == 1 {
+                            let k = matching[0];
+                            let enc = serde_json::to_string(k).unwrap_or_default();
+                            if raw_key.len() < enc.len() {
+                                self.push_str(&enc[raw_key.len()..]);
+                                self.push_str(self.colon_str);
+                                if let Some(child) = properties.get(k) {
+                                    self.propose_value_open(child);
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    let Ok(key_str) = std::str::from_utf8(&raw_key)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<String>(s).ok())
+                        .ok_or(())
+                    else {
+                        return false;
+                    };
+                    if seen.contains(key_str.as_str()) {
+                        return false;
+                    }
+                    let Some(child) = properties.get(&key_str) else {
+                        return false;
+                    };
+                    seen.insert(key_str);
+                    self.skip_ws();
+                    if self.pos >= self.bytes.len() {
+                        self.push_str(self.colon_str);
+                        self.propose_value_open(child);
+                        return false;
+                    }
+                    if self.peek() != Some(b':') {
+                        return false;
+                    }
+                    self.pos += 1;
+                    self.skip_ws();
+                    if !self.walk_value(child) {
+                        return false;
+                    }
+                    self.skip_ws();
+                    if self.pos >= self.bytes.len() {
+                        if let Some(nk) = required.iter().find(|k| !seen.contains(k.as_str())) {
+                            let enc = serde_json::to_string(nk).unwrap_or_default();
+                            self.push_str(self.comma_str);
+                            self.push_str(&enc);
+                            self.push_str(self.colon_str);
+                            if let Some(nc) = properties.get(nk) {
+                                self.propose_value_open(nc);
+                            }
+                        } else {
+                            self.push_byte(b'}');
+                        }
+                        return false;
+                    }
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            self.skip_ws();
+                            if self.pos >= self.bytes.len() {
+                                if let Some(nk) =
+                                    required.iter().find(|k| !seen.contains(k.as_str()))
+                                {
+                                    let enc = serde_json::to_string(nk).unwrap_or_default();
+                                    self.push_str(&enc);
+                                    self.push_str(self.colon_str);
+                                    if let Some(nc) = properties.get(nk) {
+                                        self.propose_value_open(nc);
+                                    }
+                                }
+                                return false;
+                            }
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return seen.len() == properties.len();
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+    }
+
+    fn propose_value_open(&mut self, schema: &SchemaNode) {
+        match schema {
+            SchemaNode::Null => self.push_str("null"),
+            SchemaNode::String {
+                enum_values: Some(vs),
+            } if vs.len() == 1 => {
+                let enc = serde_json::to_string(&vs[0]).unwrap_or_default();
+                self.push_str(&enc);
+            }
+            SchemaNode::String { .. } => self.push_byte(b'"'),
+            SchemaNode::Object {
+                properties,
+                required,
+            } => {
+                if properties.is_empty() {
+                    self.push_str("{}");
+                } else if let Some(k) = required.first() {
+                    let enc = serde_json::to_string(k).unwrap_or_default();
+                    self.push_byte(b'{');
+                    self.push_str(&enc);
+                    self.push_str(self.colon_str);
+                    if let Some(child) = properties.get(k) {
+                        self.propose_value_open(child);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn check_json_prefix(bytes: &[u8], spec: &StructuredOutputSpec) -> bool {
@@ -1304,5 +1695,80 @@ mod tests {
         a.push_bytes(b"pha\"}");
         assert!(a.is_accepting());
         assert!(!a.allows_bytes(b" trailing"));
+    }
+
+    #[test]
+    fn canonical_literal_proposal_covers_nested_object_enum_utf8_and_dup() {
+        let rf = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "receipt_v1",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "status": {"type": "string", "enum": ["ok", "fail"]},
+                        "meta": {
+                            "type": "object",
+                            "properties": {
+                                "flag": {"type": "boolean"},
+                                "note": {"type": "string"}
+                            },
+                            "required": ["flag", "note"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "required": ["status", "meta"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let spec = StructuredOutputSpec::from_response_format(Some(&rf)).expect("valid spec");
+        // Default spaced style matches Qwen4 output (`": "` / `", "`).
+        let mut spaced = JsonConstraintAutomaton::new(spec.clone());
+        assert_eq!(
+            String::from_utf8(spaced.propose_canonical_literal_bytes(64)).unwrap(),
+            "{\"status\": \""
+        );
+        spaced.push_bytes(b"{\"status\": \"ok\"");
+        assert_eq!(
+            String::from_utf8(spaced.propose_canonical_literal_bytes(64)).unwrap(),
+            ", \"meta\": {\"flag\": "
+        );
+
+        let mut auto = JsonConstraintAutomaton::new(spec);
+        auto.push_bytes(b"{\"sta");
+        assert_eq!(
+            String::from_utf8(auto.propose_canonical_literal_bytes(64)).unwrap(),
+            "tus\": \""
+        );
+        auto.push_bytes(b"tus\":\"o");
+        assert_eq!(
+            String::from_utf8(auto.propose_canonical_literal_bytes(64)).unwrap(),
+            "k\""
+        );
+        auto.push_bytes(b"k\"");
+        assert_eq!(
+            String::from_utf8(auto.propose_canonical_literal_bytes(64)).unwrap(),
+            ", \"meta\":{\"flag\":"
+        );
+        // Duplicate key stops proposing instead of emitting invalid JSON.
+        let mut dup_auto = auto.clone();
+        dup_auto.push_bytes(b",\"status\"");
+        assert!(dup_auto.propose_canonical_literal_bytes(64).is_empty());
+        // Partial boolean + UTF-8 note + closing braces (compact colon/comma adapted).
+        auto.push_bytes(b",\"meta\":{\"flag\":t");
+        assert_eq!(
+            String::from_utf8(auto.propose_canonical_literal_bytes(64)).unwrap(),
+            "rue"
+        );
+        auto.push_bytes("rue,\"note\":\"中文\"".as_bytes());
+        assert_eq!(
+            String::from_utf8(auto.propose_canonical_literal_bytes(64)).unwrap(),
+            "}"
+        );
+        auto.push_bytes(b"}}");
+        assert!(auto.is_accepting());
+        assert!(auto.propose_canonical_literal_bytes(64).is_empty());
     }
 }

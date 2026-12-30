@@ -1531,6 +1531,12 @@ mod macos {
         /// Reads logits slot `slot` (`0..MAX_LOGITS_SLOTS`) of length `n_vocab`.
         #[must_use]
         pub fn read_logits_slot(&self, slot: usize) -> Vec<f32> {
+            self.logits_slot_slice(slot).to_vec()
+        }
+
+        /// Zero-copy slice view of logits slot `slot` (`0..MAX_LOGITS_SLOTS`) of length `n_vocab`.
+        #[must_use]
+        pub fn logits_slot_slice(&self, slot: usize) -> &[f32] {
             assert!(slot < MAX_LOGITS_SLOTS);
             unsafe {
                 let ptr = self
@@ -1538,7 +1544,7 @@ mod macos {
                     .contents()
                     .cast::<f32>()
                     .add(slot * self.n_vocab);
-                std::slice::from_raw_parts(ptr, self.n_vocab).to_vec()
+                std::slice::from_raw_parts(ptr, self.n_vocab)
             }
         }
 
