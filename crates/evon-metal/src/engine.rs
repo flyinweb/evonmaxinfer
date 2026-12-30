@@ -1625,7 +1625,7 @@ mod macos {
             Ok(reports)
         }
 
-        /// Runs double-buffered async `B=32` prefill chunks over `tokens[start_off..tokens.len()]`.
+        /// Runs double-buffered async `B=64` prefill chunks over `tokens[start_off..tokens.len()]`.
         fn prefill_chunks_range(
             &mut self,
             tokens: &[u32],
@@ -2085,7 +2085,7 @@ mod macos {
             self.prefill_tokens_ex(tokens, true)
         }
 
-        /// Batched `prefill_tokens_ex` (`BATCH_MAX = 32`) with optional `blk.40` MTP KV sync.
+        /// Batched `prefill_tokens_ex` (`BATCH_MAX = 64`) with optional `blk.40` MTP KV sync.
         pub fn prefill_tokens_ex(
             &mut self,
             tokens: &[u32],
@@ -2167,7 +2167,7 @@ mod macos {
             self.ensure_slot_writable_pages(0, cached_tokens, tokens.len())?;
             self.slot_histories[0].reserve(extra + 64);
 
-            // Capture checkpoints strictly on 64-token (`2 * BATCH_MAX`) phase boundaries so
+            // Capture checkpoints strictly on 64-token (`1 * BATCH_MAX`) phase boundaries so
             // resumed prefill executes the exact same B=32 chunk sequence (diff_bits == 0).
             let c_end = (tokens.len() - 1) & !63;
             let capture_enabled = self.paged_kv.is_none() && self.nvme_index.is_some();

@@ -276,15 +276,15 @@ fn main() {
         max_ctx,
         meta.n_vocab,
     );
-    let toks: Vec<u32> = (0..32u32).map(|i| 100 + i * 37).collect();
+    let toks: Vec<u32> = (0..64u32).map(|i| 100 + i * 37).collect();
     batch.write_token_ids(&toks);
 
-    // Populate diverse expert IDs across all 32 batch slots
+    // Populate diverse expert IDs across all 64 batch slots
     unsafe {
         let ep = batch.exp_ids.contents().cast::<u32>();
         let wp = batch.exp_w.contents().cast::<f32>();
         let mut seen = HashSet::new();
-        for b in 0..32usize {
+        for b in 0..64usize {
             for e in 0..8usize {
                 let id = ((b * 7 + e * 31 + (b / 2)) % 256) as u32;
                 *ep.add(b * 16 + e) = id;
@@ -348,6 +348,8 @@ fn main() {
         (8, 4096, BatchLogitsMode::None),
         (32, 64, BatchLogitsMode::None),
         (32, 4096, BatchLogitsMode::None),
+        (64, 64, BatchLogitsMode::None),
+        (64, 4096, BatchLogitsMode::None),
     ] {
         let nt = n_tok as u32;
         let full_ms = {
@@ -1032,7 +1034,7 @@ fn main() {
                         dtype: desc.moe_gate_dtype,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    if (evon_metal::moe::moe_5np_min_n_tok(ctx.chip_profile())..=32)
+                    if (evon_metal::moe::moe_5np_min_n_tok(ctx.chip_profile())..=64)
                         .contains(&(nt as usize))
                         && top_k_exp == 8
                         && n_expert <= 256
@@ -1109,7 +1111,7 @@ fn main() {
                     nt as usize,
                     desc.moe_down_dtype,
                 );
-                if (evon_metal::moe::moe_5np_min_n_tok(ctx.chip_profile())..=32)
+                if (evon_metal::moe::moe_5np_min_n_tok(ctx.chip_profile())..=64)
                     .contains(&(nt as usize))
                     && top_k_exp == 8
                     && n_expert <= 256

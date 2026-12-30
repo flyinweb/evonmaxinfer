@@ -1443,7 +1443,7 @@ impl QsaPlePipelines {
                 MTLSize::new(u64::from(args.hc_mult), u64::from(args.n_tok), 1),
                 MTLSize::new(256, 1, 1),
             );
-            enc.memory_barrier_with_resources(&[key_batch.0]);
+            enc.memory_barrier_with_resources(&[key_batch.0, res_hc_batch.0]);
 
             enc.set_compute_pipeline_state(&self.ple_conv_only_32tg);
             enc.set_bytes(
@@ -6135,12 +6135,12 @@ mod tests {
         let opts = MTLResourceOptions::StorageModeShared;
         let seq_pos0 = 4096u32;
         let max_pools = 1040u32;
-        let n_pages = ((seq_pos0 + 32) / 64 + 1) as usize;
-        let b_iq = dev.new_buffer((32 * 512 * 4) as u64, opts);
+        let n_pages = ((seq_pos0 + 64) / 64 + 1) as usize;
+        let b_iq = dev.new_buffer((64 * 512 * 4) as u64, opts);
         let b_kp = dev.new_buffer((max_pools as u64) * 128 * 2, opts);
         let b_pt = dev.new_buffer((n_pages * 4) as u64, opts);
-        let sc_ref = dev.new_buffer((32 * max_pools as u64) * 4, opts);
-        let sc_tst = dev.new_buffer((32 * max_pools as u64) * 4, opts);
+        let sc_ref = dev.new_buffer((64 * max_pools as u64) * 4, opts);
+        let sc_tst = dev.new_buffer((64 * max_pools as u64) * 4, opts);
         let mut seed = 0x52C5_1280_CAFE_BABEu64;
         let mut rng = || {
             seed ^= seed << 13;
@@ -6150,7 +6150,7 @@ mod tests {
         };
         unsafe {
             let iq = b_iq.contents().cast::<f32>();
-            for i in 0..(32 * 512) {
+            for i in 0..(64 * 512) {
                 *iq.add(i) = rng() * 2.0;
             }
             let kp = b_kp.contents().cast::<u16>();
@@ -6198,10 +6198,11 @@ mod tests {
             "EXP-034-02: 5Q static SRAM must stay 14,432 B"
         );
         for nt in [
-            1u32, 7u32, 9u32, 15u32, 16u32, 17u32, 23u32, 24u32, 25u32, 31u32, 32u32,
+            1u32, 7u32, 9u32, 15u32, 16u32, 17u32, 23u32, 24u32, 25u32, 31u32, 32u32, 33u32, 45u32,
+            63u32, 64u32,
         ] {
             for paged in [false, true] {
-                let sc_scalar = dev.new_buffer((32 * max_pools as u64) * 4, opts);
+                let sc_scalar = dev.new_buffer((64 * max_pools as u64) * 4, opts);
                 unsafe {
                     std::ptr::write_bytes(
                         sc_scalar.contents().cast::<u8>(),
@@ -6221,7 +6222,7 @@ mod tests {
                 }
                 let args_ref = QsaIdxScoreBatchArgs {
                     seq_pos0,
-                    n_tok: 32,
+                    n_tok: 64,
                     kpool: 4,
                     n_top_pool: 512,
                     n_idx_head: 4,
@@ -6323,6 +6324,93 @@ mod tests {
                         "5R k128 nt={nt} paged={paged} tail rows max_abs={max_abs:.3e} >= 1e-6"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn v0127_selvec_1tg_tie_determinism() {
+        let ctx = EvonMetalContext::new().expect("Metal context");
+        let dev = ctx.device();
+        let qp = ctx.qsa_ple();
+        let opts = MTLResourceOptions::StorageModeShared;
+
+        let n_tok = 64u32;
+        let seq_pos0 = 5120u32;
+        let kpool = 4u32;
+        let n_top_pool = 512u32;
+        let score_stride = 1300u32; // n_pool = 1280..1296
+        let sel_stride = 2080u32;
+        let b_scores = dev.new_buffer((n_tok as u64) * (score_stride as u64) * 4, opts);
+        let b_out = dev.new_buffer((n_tok as u64) * (sel_stride as u64) * 4, opts);
+
+        // Heavy threshold ties around 0.5 to stress sg==0 vs sg==1 emit ownership across 20 runs.
+        unsafe {
+            let sp = b_scores.contents().cast::<f32>();
+            for b in 0..n_tok as usize {
+                let np = ((seq_pos0 + b as u32 + 1) / kpool) as usize;
+                for p in 0..score_stride as usize {
+                    let v = if p >= np {
+                        -10.0
+                    } else if (p + b) % 7 == 0 {
+                        1.0
+                    } else if (p + b) % 3 == 0 {
+                        0.5
+                    } else {
+                        0.0
+                    };
+                    *sp.add(b * score_stride as usize + p) = v;
+                }
+            }
+        }
+
+        let args = QsaSelBatchArgs {
+            seq_pos0,
+            kpool,
+            n_top_pool,
+            n_tok,
+            score_stride,
+            sel_stride,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let total = n_tok as usize * sel_stride as usize;
+        let mut ref_out = Vec::new();
+        for it in 0..20 {
+            unsafe {
+                let op = b_out.contents().cast::<i32>();
+                for i in 0..total {
+                    *op.add(i) = 0xDEAD;
+                }
+            }
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            qp.encode_qsa_selvec_1tg(enc, &args, (&b_scores, 0), (&b_out, 0));
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let cur = unsafe {
+                std::slice::from_raw_parts(b_out.contents().cast::<i32>(), total).to_vec()
+            };
+            for b in 0..n_tok as usize {
+                let n_kv = (seq_pos0 + b as u32 + 1) as usize;
+                let n_pool = n_kv / kpool as usize;
+                let tail_len = n_kv - n_pool * kpool as usize;
+                let n_sel_padded =
+                    (n_top_pool as usize * kpool as usize + tail_len).div_ceil(32) * 32;
+                let row = &cur[b * sel_stride as usize..b * sel_stride as usize + n_sel_padded];
+                assert!(
+                    !row.contains(&0xDEAD),
+                    "iter {it} tok {b} left sentinel 0xDEAD in sel_idxs!"
+                );
+            }
+            if it == 0 {
+                ref_out = cur;
+            } else {
+                assert_eq!(
+                    cur, ref_out,
+                    "iter {it} selvec_1tg diverged from run 0 under heavy ties!"
+                );
             }
         }
     }

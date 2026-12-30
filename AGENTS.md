@@ -67,16 +67,16 @@ docs/
 ├── TTFT_FRAMEWORK.md  # Open <2s cold-session TTFT framework design & extension guide
 └── CICD_MIGRATION.md  # Self-hosted M2 Max macOS + Linux Tart VM runner setup & security hardening
 experiments/
-├── manifest.json  # Machine-readable index of dual-host v0.1.26 metrics, gates, and JSON artifacts
+├── manifest.json  # Machine-readable index of dual-host v0.1.27 metrics, gates, and JSON artifacts
 ├── data/          # Sanitized reproducible benchmark & qualification JSON/JSONL records
 ├── scripts/       # Historical Wave 0–9 Python evaluation & parity scripts (preserved for archive)
-└── REPORT.md      # Pure-Rust dual-host v0.1.26 report + Historical Waves 0–9 M1 Max archive
+└── REPORT.md      # Pure-Rust dual-host v0.1.27 report + Historical Waves 0–9 M1 Max archive
 ```
 
 ## How to Add or Modify a Metal Kernel (Required Checklist)
 
 1. Keep exact CPU reference math in `crates/evon-core/src/ops.rs` (or `iq.rs`/`qwen4.rs`).
-2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/` (`0` new PSOs preferred; preserve `ChipProfile::{M2Max38c, M1Pro14c}` specialization).
+2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/` (`BATCH_MAX=64`, `195` live PSOs as of `v0.1.27`; preserve `ChipProfile::{M2Max38c, M1Pro14c}` specialization).
 3. Update the Rust launcher in `crates/evon-metal/src/` keeping non-macOS Linux CI compilation clean via `#[cfg(target_os = "macos")]`.
 4. Prove **`diff_bits == 0`** (for bit-exact rewrites) or `max_abs_err < 1e-5` (for new ops) on both M2 Max and M1 Pro, and add GPU parity + `max_tg` occupancy unit tests.
 5. Run `make metal-check && make fmt && make clippy && make doc && make test` and verify all 6 official acceptance suites on both hosts (`swap_delta == 0.00 MB`, `Active Core <= 12.0 GiB`).
