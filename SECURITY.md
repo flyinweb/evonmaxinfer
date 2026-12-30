@@ -4,7 +4,8 @@
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `0.1.25-lts` (`lts/v0.1.25` & `main`) | Yes | Current LTS branch & release (`evonwork-v1`, Issues `#30..#34` fixed, `weights-manifest.json`, strict JSON Schema, decode provenance) |
+| `0.1.37-lts` (`lts/v0.1.37` & `main`) | Yes | Current LTS branch & release (`evonwork-v1`, Issues `#30..#34`, `#37..#39` resolved, `<= 86.0 s` M1 Pro / `<= 44.0 s` M2 Max cold-32K guardrails, `189/200` BFCL V4 multiple, `1:1` stream/non-stream parity) |
+| `0.1.25-lts` (`lts/v0.1.25`) | Yes | Previous immutable LTS tag & branch (frozen `evonwork-v1` contract) |
 | `0.1.24-lts` (`lts/v0.1.24`) | Yes | Previous immutable LTS tag & branch (frozen `evonwork-v1` contract) |
 | `0.1.23-lts` | Yes | First immutable LTS tag (frozen `evonwork-v1` contract) |
 

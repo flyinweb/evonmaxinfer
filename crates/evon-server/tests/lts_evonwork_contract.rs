@@ -1,4 +1,4 @@
-//! LTS `evonwork-v1` external contract & reliability certification tests (`v0.1.23-lts`, `v0.1.24-lts` / `lts/v0.1.24`).
+//! LTS `evonwork-v1` external contract & reliability certification tests (`v0.1.23-lts`, `v0.1.24-lts` / `lts/v0.1.24`, `v0.1.25-lts` / `lts/v0.1.25`, `v0.1.37-lts` / `lts/v0.1.37`).
 //!
 //! Freezes CLI flags, `/health` & `--print-config-json` LTS metadata, OpenAI SSE streaming
 //! wire format (`<think>` + `tool_calls` + `[DONE]`), tenant-isolated `prompt_cache_key`,

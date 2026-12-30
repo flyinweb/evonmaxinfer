@@ -48,6 +48,7 @@ pub struct QwenSseFramer {
     tool_buf: String,
     schemas: Vec<ToolSchemaRef>,
     include_usage: bool,
+    single_tool_only: bool,
     sent_role: bool,
     stripped_leading_nl: bool,
 }
@@ -73,9 +74,17 @@ impl QwenSseFramer {
             tool_buf: String::new(),
             schemas,
             include_usage,
+            single_tool_only: false,
             sent_role: false,
             stripped_leading_nl: effort_is_off,
         }
+    }
+
+    /// Rejects multi-call responses when `parallel_tool_calls == false` (Issue `#39`).
+    #[must_use]
+    pub fn with_single_tool_only(mut self, single_tool_only: bool) -> Self {
+        self.single_tool_only = single_tool_only;
+        self
     }
 
     fn take_role(&mut self) -> Option<String> {
@@ -222,11 +231,12 @@ impl QwenSseFramer {
                 let raw_tc = std::mem::take(&mut self.tool_buf);
                 let parsed = parse_qwen_tool_calls_for_schemas(&raw_tc, &self.schemas).ok();
                 if let Some(parsed) = parsed.filter(|p| !p.tool_calls.is_empty()) {
-                    let valid = self.schemas.is_empty()
-                        || parsed
-                            .tool_calls
-                            .iter()
-                            .all(|c| validate_tool_call_against_schema(c, &self.schemas).is_ok());
+                    let single_ok = !self.single_tool_only || parsed.tool_calls.len() <= 1;
+                    let valid = single_ok
+                        && (self.schemas.is_empty()
+                            || parsed.tool_calls.iter().all(|c| {
+                                validate_tool_call_against_schema(c, &self.schemas).is_ok()
+                            }));
                     if valid {
                         let deltas: Vec<ToolCallDelta> = parsed
                             .tool_calls
@@ -282,6 +292,143 @@ impl QwenSseFramer {
     }
 }
 
+/// Finalizes non-streaming tool output with 1:1 parity against [`QwenSseFramer::finish`]:
+/// emits validated `tool_calls` with `finish_reason = "tool_calls"`, or falls back to raw
+/// post-`</think>` assistant text with `tool_calls = None` and original `finish_reason`
+/// (zero empty-argument stubs, zero HTTP 500 on malformed/disallowed calls).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn finalize_non_streaming_tool_output(
+    raw_text: &str,
+    raw_finish_reason: &str,
+    schemas: &[ToolSchemaRef],
+    single_tool_only: bool,
+) -> (
+    Option<String>,
+    String,
+    Option<Vec<evon_sampler::ParsedToolCall>>,
+    String,
+) {
+    let raw_body = raw_text
+        .split_once("</think>")
+        .map_or(raw_text, |(_, after)| after)
+        .trim_start_matches('\n');
+    let parsed_opt = parse_qwen_tool_calls_for_schemas(raw_text, schemas).ok();
+    if let Some(parsed) = parsed_opt {
+        if !parsed.tool_calls.is_empty() {
+            let single_ok = !single_tool_only || parsed.tool_calls.len() <= 1;
+            let valid = single_ok
+                && (schemas.is_empty()
+                    || parsed
+                        .tool_calls
+                        .iter()
+                        .all(|c| validate_tool_call_against_schema(c, schemas).is_ok()));
+            if valid {
+                return (
+                    parsed.reasoning,
+                    parsed.content,
+                    Some(parsed.tool_calls),
+                    "tool_calls".to_string(),
+                );
+            }
+            return (
+                parsed.reasoning,
+                raw_body.to_string(),
+                None,
+                raw_finish_reason.to_string(),
+            );
+        }
+        return (
+            parsed.reasoning,
+            parsed.content,
+            None,
+            raw_finish_reason.to_string(),
+        );
+    }
+    (
+        None,
+        raw_body.to_string(),
+        None,
+        raw_finish_reason.to_string(),
+    )
+}
+
+/// Returns `true` if `s` contains an algebraic power like `x^2` or `)^3`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn has_algebraic_power(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b'^' {
+            continue;
+        }
+        let mut l = i;
+        while l > 0 && bytes[l - 1].is_ascii_whitespace() {
+            l -= 1;
+        }
+        let mut r = i + 1;
+        while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+            r += 1;
+        }
+        if r < bytes.len() && matches!(bytes[r], b'+' | b'-') {
+            r += 1;
+        }
+        let left_ok = l > 0 && (bytes[l - 1].is_ascii_alphanumeric() || bytes[l - 1] == b')');
+        let right_ok = r < bytes.len() && bytes[r].is_ascii_digit();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds the general-purpose unprompted single-turn auto-tool grounding policy, appending
+/// mathematical expression syntax clarification only when the prompt and tool schema warrant it.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn build_unprompted_auto_tool_policy(user_text: &str, tool_jsons: &[&str]) -> String {
+    const BASE: &str = "Select the most specific function whose purpose and return value directly answer the exact quantity or action requested by the user. Use one call for one objective; treat background details as context, not extra tasks, and do not run preparatory or follow-up calls. Before calling, verify every argument against the user's words and parameter descriptions: include required fields and only optional fields requested or implied by the user; omit unspecified optional fields; preserve proper nouns, entity names, quoted text, and casing verbatim without expanding or abbreviating them; use exact schema types, units, formats, and enum values. Never invent unstated facts, measurements, or constants. If no provided function directly answers the exact request or essential input values are missing from the user's message, do not call any function—reply directly in one short sentence (under 25 words) without lists or explanations.";
+    const MATH: &str = " For mathematical expression string arguments, rewrite ^ to ** for exponentiation and put spaces around binary + and - while preserving variable names, unless the parameter description explicitly requires another format.";
+    let mut policy = BASE.to_string();
+    if has_algebraic_power(user_text) && tool_jsons.iter().any(|j| schema_has_math_string_param(j))
+    {
+        policy.push_str(MATH);
+    }
+    policy
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn schema_has_math_string_param(tool_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(tool_json) else {
+        return false;
+    };
+    let Some(props) = val
+        .get("function")
+        .and_then(|f| f.get("parameters"))
+        .and_then(|p| p.get("properties"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    props.values().any(|spec| {
+        let is_str = spec.get("type").and_then(serde_json::Value::as_str) == Some("string");
+        if !is_str {
+            return false;
+        }
+        let desc = spec
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        [
+            "function",
+            "expression",
+            "polynomial",
+            "equation",
+            "formula",
+        ]
+        .iter()
+        .any(|kw| desc.contains(kw))
+    })
+}
+
 #[cfg(target_os = "macos")]
 mod macos_backend {
     use std::collections::VecDeque;
@@ -300,9 +447,8 @@ mod macos_backend {
         Qwen4NativeEngine, WarmupPrefixSpec, BATCH_MAX, MAX_LOGITS_SLOTS,
     };
     use evon_sampler::{
-        parse_json_object_ordered, parse_qwen_tool_calls_for_schemas,
-        validate_tool_call_against_schema, verify_structured_json, ReasoningBudgetSampler,
-        StopReason, StructuredOutputSpec, ToolSchemaRef,
+        parse_json_object_ordered, verify_structured_json, ReasoningBudgetSampler, StopReason,
+        StructuredOutputSpec, ToolSchemaRef,
     };
     use futures_util::stream;
     use serde_json::{json, Value};
@@ -1269,6 +1415,67 @@ mod macos_backend {
                     .tool_choice
                     .as_ref()
                     .is_some_and(crate::protocol::ToolChoice::is_none_mode);
+
+            // Issue #39: for unprompted single-turn user auto-tool requests (no caller system
+            // message, no tool results, not JSON mode, no forced tool_choice), inject a concise
+            // general-purpose tool-grounding & non-call abstention policy AFTER sys_anchor_prompt
+            // so `# Tools` prefix caching stays untouched. Multi-turn / caller-system prompts
+            // (including 32K Agent/Code, pi-agent, deepseek-harness, and EvonWork Work) are
+            // completely untouched.
+            let is_unprompted_first_user_auto_tool = !tools.is_empty()
+                && !has_caller_system
+                && !has_tool_result
+                && !spec.is_json()
+                && !ban_tool_calls
+                && req
+                    .tool_choice
+                    .as_ref()
+                    .and_then(crate::protocol::ToolChoice::forced_name)
+                    .is_none()
+                && messages.len() == 1
+                && messages[0].role == "user";
+            if is_unprompted_first_user_auto_tool {
+                let tool_jsons: Vec<&str> = tools.iter().map(|t| t.json.as_str()).collect();
+                let policy =
+                    super::build_unprompted_auto_tool_policy(&messages[0].content, &tool_jsons);
+                messages.insert(
+                    0,
+                    ChatTemplateMessage {
+                        role: "system".to_string(),
+                        content: policy,
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                    },
+                );
+            } else if req.parallel_tool_calls == Some(false)
+                && !tools.is_empty()
+                && !ban_tool_calls
+                && !spec.is_json()
+            {
+                const SINGLE: &str = "Emit at most one tool call in this turn.";
+                if let Some(first) = messages
+                    .first_mut()
+                    .filter(|m| m.role == "system" || m.role == "developer")
+                {
+                    if !first.content.is_empty() {
+                        first.content.push_str("\n\n");
+                    }
+                    first.content.push_str(SINGLE);
+                } else {
+                    messages.insert(
+                        0,
+                        ChatTemplateMessage {
+                            role: "system".to_string(),
+                            content: SINGLE.to_string(),
+                            reasoning_content: None,
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                        },
+                    );
+                }
+            }
+
             let target_only = req.force_target_only
                 || ((spec.is_json() || ban_tool_calls) && req.temperature.unwrap_or(0.6) > 0.0);
             let stop_sequences = Self::extract_stop_sequences(req.stop.as_ref());
@@ -1395,7 +1602,21 @@ mod macos_backend {
                 "native-metal generation completed"
             );
 
-            let parsed = if is_json_mode {
+            let single_tool_only = req.parallel_tool_calls == Some(false);
+            let schemas: Vec<ToolSchemaRef> = if is_json_mode {
+                Vec::new()
+            } else {
+                req.tools
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|t| ToolSchemaRef {
+                        name: t.function.name.clone(),
+                        parameters: t.function.parameters.clone().unwrap_or_else(|| json!({})),
+                    })
+                    .collect()
+            };
+            let (reasoning, parsed_content, validated_calls, finish_reason) = if is_json_mode {
                 if out.finish_reason != "stop" {
                     return Err(ServerError::StructuredOutputInvalid(
                         "structured output truncated before stop".into(),
@@ -1408,73 +1629,38 @@ mod macos_backend {
                     .trim();
                 verify_structured_json(raw_body, &spec)
                     .map_err(|e| ServerError::StructuredOutputInvalid(e.to_string()))?;
-                evon_sampler::ParsedAssistantOutput {
-                    reasoning: None,
-                    content: raw_body.to_string(),
-                    tool_calls: Vec::new(),
-                }
+                (None, raw_body.to_string(), None, out.finish_reason)
             } else {
-                parse_qwen_tool_calls_for_schemas(
+                super::finalize_non_streaming_tool_output(
                     &out.text,
-                    &req.tools
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|t| ToolSchemaRef {
-                            name: t.function.name.clone(),
-                            parameters: t.function.parameters.clone().unwrap_or_else(|| json!({})),
-                        })
-                        .collect::<Vec<_>>(),
+                    &out.finish_reason,
+                    &schemas,
+                    single_tool_only,
                 )
-                .unwrap_or(evon_sampler::ParsedAssistantOutput {
-                    reasoning: None,
-                    content: out.text.clone(),
-                    tool_calls: Vec::new(),
-                })
             };
 
-            let mut finish_reason = out.finish_reason;
-            let tool_calls = if !parsed.tool_calls.is_empty() {
-                if let Some(tools) = req.tools.as_deref().filter(|t| !t.is_empty()) {
-                    let schemas: Vec<ToolSchemaRef> = tools
-                        .iter()
-                        .map(|t| ToolSchemaRef {
-                            name: t.function.name.clone(),
-                            parameters: t.function.parameters.clone().unwrap_or_else(|| json!({})),
-                        })
-                        .collect();
-                    for call in &parsed.tool_calls {
-                        validate_tool_call_against_schema(call, &schemas)
-                            .map_err(|e| ServerError::Backend(e.to_string()))?;
-                    }
-                }
-                finish_reason = "tool_calls".into();
-                Some(
-                    parsed
-                        .tool_calls
-                        .into_iter()
-                        .enumerate()
-                        .map(|(idx, call)| {
-                            let args_json = call.arguments_json_ordered();
-                            ToolCall {
-                                id: format!("call_evon_native_{idx}"),
-                                r#type: "function".into(),
-                                function: FunctionCall {
-                                    name: call.name,
-                                    arguments: args_json,
-                                },
-                            }
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
+            let tool_calls = validated_calls.map(|calls| {
+                calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, call)| {
+                        let args_json = call.arguments_json_ordered();
+                        ToolCall {
+                            id: format!("call_evon_native_{idx}"),
+                            r#type: "function".into(),
+                            function: FunctionCall {
+                                name: call.name,
+                                arguments: args_json,
+                            },
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
 
-            let content = if parsed.content.is_empty() && tool_calls.is_some() {
+            let content = if parsed_content.is_empty() && tool_calls.is_some() {
                 None
             } else {
-                Some(MessageContent::Text(parsed.content))
+                Some(MessageContent::Text(parsed_content))
             };
 
             Ok(ChatCompletionResponse {
@@ -1486,7 +1672,7 @@ mod macos_backend {
                     message: CompletionMessage {
                         role: "assistant".into(),
                         content,
-                        reasoning_content: parsed.reasoning,
+                        reasoning_content: reasoning,
                         tool_calls,
                         tool_call_id: None,
                         name: None,
@@ -1548,7 +1734,9 @@ mod macos_backend {
                 reply: reply_tx,
             })?;
 
-            let framer = QwenSseFramer::new(req.model, effort == "off", schemas, include_usage);
+            let single_tool_only = req.parallel_tool_calls == Some(false);
+            let framer = QwenSseFramer::new(req.model, effort == "off", schemas, include_usage)
+                .with_single_tool_only(single_tool_only);
             let ttft = Arc::clone(&self.ttft);
             let state = (
                 stream_rx,
@@ -1834,5 +2022,69 @@ mod tests {
                 .find_map(|e| e["choices"][0]["finish_reason"].as_str()),
             Some("stop")
         );
+    }
+
+    #[test]
+    fn stream_and_non_stream_tool_parity_and_single_tool_limit() {
+        let schemas = vec![ToolSchemaRef {
+            name: "lookup".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["flag", "count"],
+                "properties": {
+                    "flag": {"type": "boolean"},
+                    "count": {"type": ["integer", "null"]}
+                }
+            }),
+        }];
+
+        // Valid Python bool XML
+        let ok_raw = "<tool_call>\n<function=lookup>\n<parameter=flag>\nTrue\n</parameter>\n<parameter=count>\n3\n</parameter>\n</function>\n</tool_call>";
+        let (_r, c_ok, tc_ok, fin_ok) =
+            finalize_non_streaming_tool_output(ok_raw, "stop", &schemas, true);
+        assert_eq!(fin_ok, "tool_calls");
+        assert!(c_ok.is_empty());
+        assert_eq!(tc_ok.as_ref().unwrap().len(), 1);
+        let mut f_ok = QwenSseFramer::new("m".into(), true, schemas.clone(), false)
+            .with_single_tool_only(true);
+        let sse_ok = format!("{}{}", f_ok.push(ok_raw), f_ok.finish("stop", 1, 1, 0));
+        assert!(sse_ok.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(sse_ok.contains(r#"\"flag\":true,\"count\":3"#));
+
+        // Invalid schema type -> parity: no tool_calls, original stop, raw text kept
+        let bad_raw = "<tool_call>\n<function=lookup>\n<parameter=flag>\nTrue\n</parameter>\n<parameter=count>\nbad\n</parameter>\n</function>\n</tool_call>";
+        let (_r, c_bad, tc_bad, fin_bad) =
+            finalize_non_streaming_tool_output(bad_raw, "stop", &schemas, false);
+        assert_eq!(fin_bad, "stop");
+        assert!(tc_bad.is_none());
+        assert_eq!(c_bad, bad_raw);
+        let mut f_bad = QwenSseFramer::new("m".into(), true, schemas.clone(), false);
+        let sse_bad = format!("{}{}", f_bad.push(bad_raw), f_bad.finish("stop", 1, 1, 0));
+        assert!(!sse_bad.contains("\"tool_calls\""));
+        assert!(sse_bad.contains("\"finish_reason\":\"stop\""));
+
+        // Two calls when parallel_tool_calls == false -> parity rejection
+        let two_raw = format!("{ok_raw}{ok_raw}");
+        let (_r, _c2, tc2, fin2) =
+            finalize_non_streaming_tool_output(&two_raw, "stop", &schemas, true);
+        assert_eq!(fin2, "stop");
+        assert!(tc2.is_none());
+        let mut f2 =
+            QwenSseFramer::new("m".into(), true, schemas, false).with_single_tool_only(true);
+        let sse2 = format!("{}{}", f2.push(&two_raw), f2.finish("stop", 1, 1, 0));
+        assert!(!sse2.contains("\"tool_calls\""));
+        assert!(sse2.contains("\"finish_reason\":\"stop\""));
+    }
+
+    #[test]
+    fn unprompted_auto_tool_policy_math_detection() {
+        let math_tool = r#"{"type":"function","function":{"name":"solve","parameters":{"type":"object","properties":{"expr":{"type":"string","description":"Math expression to evaluate"}}}}}"#;
+        let plain_tool = r#"{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City name"}}}}}"#;
+        assert!(has_algebraic_power("f(x) = 3x^2"));
+        assert!(!has_algebraic_power("hello world"));
+        let p_math = build_unprompted_auto_tool_policy("Find derivative of 2x^2", &[math_tool]);
+        assert!(p_math.contains("rewrite ^ to ** for exponentiation"));
+        let p_plain = build_unprompted_auto_tool_policy("Find weather in Tokyo", &[plain_tool]);
+        assert!(!p_plain.contains("rewrite ^ to ** for exponentiation"));
     }
 }

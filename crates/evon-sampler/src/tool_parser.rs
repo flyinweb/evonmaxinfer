@@ -170,12 +170,29 @@ pub fn validate_tool_call_against_schema(
     {
         for (key, val) in obj {
             if let Some(prop_schema) = props.get(key) {
-                if let Some(expected_type) = prop_schema.get("type").and_then(Value::as_str) {
-                    if !matches_json_type(val, expected_type) {
-                        return Err(SamplerError::ToolSchemaViolation(format!(
-                            "tool `{}` parameter `{key}` expected `{expected_type}`, got {val}",
-                            call.name
-                        )));
+                if let Some(type_val) = prop_schema.get("type") {
+                    match type_val {
+                        Value::String(expected_type) => {
+                            if !matches_json_type(val, expected_type) {
+                                return Err(SamplerError::ToolSchemaViolation(format!(
+                                    "tool `{}` parameter `{key}` expected `{expected_type}`, got {val}",
+                                    call.name
+                                )));
+                            }
+                        }
+                        Value::Array(arr) => {
+                            let ok = arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .any(|t| matches_json_type(val, t));
+                            if !ok {
+                                return Err(SamplerError::ToolSchemaViolation(format!(
+                                    "tool `{}` parameter `{key}` expected one of {type_val}, got {val}",
+                                    call.name
+                                )));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -367,7 +384,7 @@ fn parse_xml_param_value(raw: &str, expected_type: Option<&str>) -> Value {
     if matches!(trimmed, "false" | "False") {
         return Value::Bool(false);
     }
-    if trimmed == "null" {
+    if matches!(trimmed, "null" | "None") {
         return Value::Null;
     }
     if !trimmed.is_empty()
@@ -375,16 +392,121 @@ fn parse_xml_param_value(raw: &str, expected_type: Option<&str>) -> Value {
             || trimmed.starts_with('[')
             || trimmed
                 .chars()
-                .all(|c| c.is_ascii_digit() || c == '-' || c == '.'))
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
     {
         if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
             if !parsed.is_string() {
                 return parsed;
             }
         }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if let Some(norm) = normalize_python_json_container(trimmed) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&norm) {
+                    if parsed.is_array() || parsed.is_object() {
+                        return parsed;
+                    }
+                }
+            }
+        }
     }
     // Preserve exact indentation for multiline code patches (`oldText` / `newText`).
     Value::String(raw.to_string())
+}
+
+/// Pure quote-aware converter for Python-style container literals inside XML tool parameters
+/// (e.g., `['a', 'b']`, `[True, False, None]`, `{'k': 'v'}` -> valid JSON).
+/// Returns `None` if no valid container structure is detected.
+fn normalize_python_json_container(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        let ch = s[i..].chars().next()?;
+        match ch {
+            '"' => {
+                out.push('"');
+                i += 1;
+                while i < bytes.len() {
+                    let c = s[i..].chars().next()?;
+                    out.push(c);
+                    i += c.len_utf8();
+                    if c == '\\' && i < bytes.len() {
+                        let esc = s[i..].chars().next()?;
+                        out.push(esc);
+                        i += esc.len_utf8();
+                    } else if c == '"' {
+                        break;
+                    }
+                }
+            }
+            '\'' => {
+                changed = true;
+                out.push('"');
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    let c = s[i..].chars().next()?;
+                    i += c.len_utf8();
+                    if c == '\\' && i < bytes.len() {
+                        let esc = s[i..].chars().next()?;
+                        i += esc.len_utf8();
+                        match esc {
+                            '\'' => out.push('\''),
+                            '"' => out.push_str("\\\""),
+                            other => {
+                                out.push('\\');
+                                out.push(other);
+                            }
+                        }
+                    } else if c == '"' {
+                        out.push_str("\\\"");
+                    } else if c == '\'' {
+                        out.push('"');
+                        closed = true;
+                        break;
+                    } else {
+                        out.push(c);
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            'a'..='z' | 'A'..='Z' | '_' => {
+                let start = i;
+                while i < bytes.len() {
+                    let c = s[i..].chars().next()?;
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        i += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let word = &s[start..i];
+                match word {
+                    "True" => {
+                        changed = true;
+                        out.push_str("true");
+                    }
+                    "False" => {
+                        changed = true;
+                        out.push_str("false");
+                    }
+                    "None" => {
+                        changed = true;
+                        out.push_str("null");
+                    }
+                    other => out.push_str(other),
+                }
+            }
+            other => {
+                out.push(other);
+                i += other.len_utf8();
+            }
+        }
+    }
+    changed.then_some(out)
 }
 
 fn parse_hermes_json_call(body: &str) -> Result<ParsedToolCall, SamplerError> {
@@ -637,17 +759,45 @@ mod tests {
                 "properties": {
                     "query": {"type": ["string", "null"]},
                     "flag": {"type": ["boolean", "null"]},
-                    "code": {"type": ["string", "null"]}
+                    "code": {"type": ["string", "null"]},
+                    "limit": {"type": ["integer", "null"]},
+                    "tol": {"type": "number"},
+                    "tags": {"type": "array"},
+                    "opts": {"type": "object"}
                 }
             }),
         }];
-        let raw = "<tool_call>\n<function=search_notes>\n<parameter=query>\nTrue\n</parameter>\n<parameter=flag>\nfalse\n</parameter>\n<parameter=code>\n123\n</parameter>\n</function>\n</tool_call>";
+        let raw = concat!(
+            "<tool_call>\n<function=search_notes>\n",
+            "<parameter=query>\nTrue\n</parameter>\n",
+            "<parameter=flag>\nfalse\n</parameter>\n",
+            "<parameter=code>\n123\n</parameter>\n",
+            "<parameter=limit>\nNone\n</parameter>\n",
+            "<parameter=tol>\n1e-5\n</parameter>\n",
+            "<parameter=tags>\n['a', 'it\\'s \"ok\"', True, None]\n</parameter>\n",
+            "<parameter=opts>\n{'enabled': False, 'empty': None}\n</parameter>\n",
+            "</function>\n</tool_call>"
+        );
         let parsed = parse_qwen_tool_calls_for_schemas(raw, &schemas).unwrap();
         let c = &parsed.tool_calls[0];
         assert!(validate_tool_call_against_schema(c, &schemas).is_ok());
         assert_eq!(c.arguments["query"], json!("True"));
         assert_eq!(c.arguments["flag"], json!(false));
         assert_eq!(c.arguments["code"], json!("123"));
+        assert_eq!(c.arguments["limit"], json!(null));
+        assert_eq!(c.arguments["tol"], json!(1e-5));
+        assert_eq!(c.arguments["tags"], json!(["a", "it's \"ok\"", true, null]));
+        assert_eq!(
+            c.arguments["opts"],
+            json!({"enabled": false, "empty": null})
+        );
+
+        let bad_union = ParsedToolCall {
+            name: "search_notes".into(),
+            arguments: json!({"limit": "abc"}),
+            arguments_ordered: Vec::new(),
+        };
+        assert!(validate_tool_call_against_schema(&bad_union, &schemas).is_err());
     }
 
     #[test]

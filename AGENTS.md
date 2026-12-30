@@ -16,6 +16,7 @@ Every change **must** preserve these hard invariants on both hosts:
 | Native `pi-agent` & 64K needle | `12/12` `pi-agent` (`730/851` MTP, `prefix_cache parity=true`), `64K` `PASS 91847` (`mtp=4/4`) | `eval_pi_agent_native`, `eval_longctx_64k` |
 | Batch-max MMA tail invariant (`LAW-056`) | Gate MoE MMA strictly on `n_tok == BATCH_MAX` (`128`), never `n_tok >= 64` | `eval_pi_agent_native` (`prefix_cache_multiturn`) |
 | Turn-1 warm harness TTFT | `12/12 < 2,000 ms`, `diff_bits == 0`, tenant isolation `PASS` | `bench_ttft_harnesses` |
+| True-cold 32K guardrail | `<= 86.0 s` M1 Pro (`83.88 / 84.38 s`), `<= 44.0 s` M2 Max (`37.30 / 40.30 s`), `grade=True` | `bench_cold_32k.py` |
 | Frozen `evonwork-v1` contract | `5/5 PASS` (CLI, `/health`, SSE, strict JSON Schema, `weights-manifest.json`, decode provenance, `EVONSNAP` v2 resilience) | `cargo test -p evon-server --test lts_evonwork_contract` |
 | Coding sampling preset | `presence_penalty == 0.0` | `evon_sampler::CodingAgentSamplingPreset` |
 | Release doc parity (`PRIN-DOC-SYNC`) | Every release syncs all docs, manifests & links; `0` stale claims / `0` personal home paths | Global-review audit before tagging/pushing `vX.Y.Z` |
@@ -90,7 +91,7 @@ experiments/
 ## Forbidden Patterns
 
 - **Never** modify read-only user model directories or external sibling repos (e.g., `evonwork`).
-- **Never** modify or delete immutable LTS tags (`v0.1.23-lts`, `v0.1.24-lts`, `v0.1.25-lts`), rewrite LTS branches (`lts/v0.1.24`, `lts/v0.1.25`), break the `evonwork-v1` contract, or weaken `environment:` (`owner-approval` / `owner-main`) gates in `.github/workflows/*.yml`.
+- **Never** modify or delete immutable LTS tags (`v0.1.23-lts`, `v0.1.24-lts`, `v0.1.25-lts`, `v0.1.37-lts`), rewrite LTS branches (`lts/v0.1.24`, `lts/v0.1.25`, `lts/v0.1.37`), break the `evonwork-v1` contract, or weaken `environment:` (`owner-approval` / `owner-main`) gates in `.github/workflows/*.yml`.
 - **Never** commit personal absolute home paths, tokens, API keys, or model weights.
 - **Never** set `presence_penalty > 0` for coding-agent presets (drops diff accuracy by 15%–20%).
 - **Never** drop OpenAI native tool-calling fields (`tools`, `tool_choice`, `tool_calls`, `tool_call_id`, SSE `delta.tool_calls`) or multimodal `MessageContent::Parts` (`image_url`, `input_audio`, `video_url`, `--mmproj`).

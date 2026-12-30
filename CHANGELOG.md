@@ -2,6 +2,26 @@
 
 All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.37-lts] - 2026-12-31
+
+### Added & Fixed (LTS Branch `lts/v0.1.37` & Release Tag `v0.1.37-lts` — Resolves `#37`, `#38`, `#39`; Zero Metal Kernel Changes vs `v0.1.37`)
+- **Dedicated LTS Cut (`lts/v0.1.37` / `v0.1.37-lts`)**: Cut from verified `v0.1.37` (`6741238`) with **zero `.metal` shader or `evon-metal` kernel changes** (`234` live PSOs unchanged; `Cargo.toml` stays `0.1.37` so `GET /health` emits `"version": "0.1.37", "lts": true, "release_channel": "lts", "contract_version": "evonwork-v1"`). Previous immutable LTS tags/branches (`v0.1.23-lts`, `v0.1.24-lts` / `lts/v0.1.24`, `v0.1.25-lts` / `lts/v0.1.25`) remain untouched.
+- **True-Cold 32K Guardrails (`#37`, `cached=0`, no warmup, excluding server startup)**:
+  - **Apple M1 Pro (`14c`, `16 GiB`)**: **`<= 86.0 s` guardrail** — Agent **`83.882 s`** (`330.08 tok/s`), Code **`84.380 s`** (`328.73 tok/s`), `core 10.681 GiB`, `swap_delta 0.00 MB`, `grade=True` (`-13.27 / -14.23 s` vs legacy `v0.11.1`).
+  - **Apple M2 Max (`38c`, `96 GiB`)**: **`<= 44.0 s` guardrail** — Agent **`37.297 s`** (`742.37 tok/s`), Code **`40.297 s`** (`688.33 tok/s`), `core 10.645 GiB`, `swap_delta 0.00 MB`, `grade=True`.
+- **Issue `#38` (Exact Multi-Turn Receipt Prefix Reuse Verified on Both Macs)**:
+  - Preserved exact declaration order via `arguments_ordered` / `arguments_json_ordered()` across both streaming and non-streaming responses (`diff_bits == 0` live slot-0 reuse on `27,502`-token continuation fixtures):
+    - **M2 Max**: Agent `27,502/0 -> receipt 27,567/cached=27,534 (0.342 s) -> delta 28,611/cached=27,587 (+1,024, 62.43 tok/s)`; Code `27,502/0 -> receipt 27,605/cached=27,569 (0.431 s) -> delta 28,652/cached=27,628 (+1,024, 58.83 tok/s)`.
+    - **M1 Pro (`16 GiB`, `swap_delta = 0.00 MB`)**: Code `27,502/0 (84.556 s unprimed) -> receipt 27,605/cached=27,569 (0.644 s) -> delta 28,652/cached=27,628 (+1,024, 38.65 tok/s)` — resolves `v0.1.25-lts`'s `27,456` receipt cache miss.
+- **Issue `#39` (BFCL V4 Tool Calling, Schema Typing & Stream/Non-Stream Parity)**:
+  - **`crates/evon-sampler/src/tool_parser.rs`**: Added union-type array validation (`Value::Array`) in `validate_tool_call_against_schema`, Python `"None"` -> `null`, scientific notation numeric literals (`1e-5`), and quote-aware `normalize_python_json_container` for Python-style XML list/dict parameters (`['a', 'b']`, `{'k': False, 'empty': None}`) while preserving `"string"` schema fields verbatim.
+  - **`crates/evon-server/src/native_backend.rs`**: Added `finalize_non_streaming_tool_output` giving `1:1` parity with `QwenSseFramer::finish` (no empty-arg stubs, no HTTP 500 on malformed/disallowed calls), `with_single_tool_only` enforcing `parallel_tool_calls == false` across both `stream=true` and `stream=false`, and general-purpose unprompted single-turn auto-tool grounding & concise (`< 25 words`) refusal policy inserted strictly *after* `sys_anchor_prompt` (zero modification to caller `system` prompts, `# Tools` prefix cache, `pi-agent`, `deepseek-harness`, `EvonWork Work`, or `32K Agent/Code`).
+  - **Verified Live (Policy v3, zero dataset/case-specific rules)**:
+    - **M2 Max**: **`BFCL V4 multiple = 189/200 (94.5%)`** (`+23` vs `v0.1.25-lts` `166/200`; `0` XML boolean stub failures; beats historical `llama.cpp` `187/200`); **`irrelevance (offset=3) = 26/30 (86.7%)`** (`+7` vs `v0.1.25-lts` `19/30`, `+5` vs `llama.cpp` `21/30`; remaining: `irrelevance_27`, `59`, `91` unwanted & `43` length — honestly disclosed as IQ1 single-turn `reasoning_effort=off, max_tokens=160` boundary); **`stream=True` vs `stream=False` parity = `5/5`**.
+    - **M1 Pro**: Spot-check `5/7` (`multiple_112/160/24/33/193` passed; `29/74` failed), `stream=True` vs `stream=False` parity = `2/2`.
+- **EvonWork `#30..#34` & Contract Tests**: `eval_evonwork_lts_issues` `ALL PASS` on **both** Macs (M2 Max `188.3..551.7 ms`, `core 10.949 GiB`; M1 Pro `340.8..851.8 ms`, `core 11.048 GiB`, `warmup 48.58 s`, `swap_delta 0.00 MB`). Workspace tests: **`139` passed (`2` ignored, `lts_evonwork_contract 5/5`)**.
+- **Full `PRIN-DOC-SYNC`**: Updated `README.md`, `ARCHITECTURE.md`, `AGENTS.md`, `SECURITY.md`, `docs/TTFT_FRAMEWORK.md` (incl. `128`-token `BATCH_MAX` phase alignment & `12 MiB` M1 Pro SLC fix), `llms.txt`, `experiments/REPORT.md`, `experiments/manifest.json`, and `crates/evon-server/tests/lts_evonwork_contract.rs`.
+
 ## [0.1.37] - 2026-12-31
 
 ### Added & Changed (`FRN-051`, `PRIN-FIRST` / `PRIN-PARETO` / `PRIN-PERF-SPECIALIZE` — `+5` PSOs -> `234`, `0 B` Added on 4-Slot Concurrent)

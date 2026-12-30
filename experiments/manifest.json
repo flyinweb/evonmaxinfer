@@ -36,7 +36,9 @@
     "swap_delta_mb": 0.0,
     "greedy_parity_pct": 100.0,
     "kld_64k_max": 0.04,
-    "coding_presence_penalty": 0.0
+    "coding_presence_penalty": 0.0,
+    "m1pro_cold32k_guardrail_s": 86.0,
+    "m2max_cold32k_guardrail_s": 44.0
   },
   "headline_results": {
     "v0_1_24_m2max_pi_agent_pass": "12/12",
@@ -653,7 +655,24 @@
     "v0_1_37_m1pro16g_active_core_max_gib": 11.049,
     "v0_1_37_m1pro16g_swap_delta_mb": 0.0,
     "v0_1_36_pso_total": 229,
-    "v0_1_36_workspace_tests_passed": 135
+    "v0_1_36_workspace_tests_passed": 135,
+    "v0_1_37_lts_workspace_tests_passed": 139,
+    "v0_1_37_lts_pso_total": 234,
+    "v0_1_37_lts_issue38_m2max_agent_receipt_cached": 27534,
+    "v0_1_37_lts_issue38_m2max_code_receipt_cached": 27569,
+    "v0_1_37_lts_issue38_m2max_delta_out_tps": [
+      62.43,
+      58.83
+    ],
+    "v0_1_37_lts_issue38_m1pro_code_receipt_cached": 27569,
+    "v0_1_37_lts_issue38_m1pro_code_delta_out_tps": 38.65,
+    "v0_1_37_lts_issue39_m2max_bfcl_multiple": "189/200",
+    "v0_1_37_lts_issue39_m2max_bfcl_irrelevance_offset3": "26/30",
+    "v0_1_37_lts_issue39_m2max_stream_parity": "5/5",
+    "v0_1_37_lts_issue39_m1pro_spot": "5/7",
+    "v0_1_37_lts_issue39_m1pro_stream_parity": "2/2",
+    "v0_1_37_lts_m2max_evonwork_lts_pass": true,
+    "v0_1_37_lts_m1pro_evonwork_lts_pass": true
   },
   "artifacts": [
     {
@@ -1442,8 +1461,8 @@
     }
   ],
   "version": "0.1.37",
-  "lts_branch": "lts/v0.1.25",
-  "lts_tag": "v0.1.25-lts",
+  "lts_branch": "lts/v0.1.37",
+  "lts_tag": "v0.1.37-lts",
   "lts_baseline_tag": "v0.1.23-lts",
   "contract_version": "evonwork-v1"
 }

@@ -1,6 +1,6 @@
 # `EvonTtftFramework` — Open `< 2 s` Cold-Session TTFT Acceleration Framework
 
-`EvonTtftFramework` eliminates the 15–40 s+ first-turn stall when opening a brand-new session inside mainstream coding agent harnesses while strictly respecting the **16 GB Apple Silicon physical memory ceiling** (`Active Core <= 12.0 GiB`, `Swap Delta == 0.00 MB`) and maintaining **bit-exact parity (`diff_bits == 0`)** vs cold uncached prefill. Its `GET /v1/ttft/status` and `POST /v1/ttft/warmup` HTTP endpoints are frozen as part of the `evonwork-v1` LTS contract (`v0.1.23-lts`, current LTS branch `lts/v0.1.25` / `v0.1.25-lts`).
+`EvonTtftFramework` eliminates the 15–40 s+ first-turn stall when opening a brand-new session inside mainstream coding agent harnesses while strictly respecting the **16 GB Apple Silicon physical memory ceiling** (`Active Core <= 12.0 GiB`, `Swap Delta == 0.00 MB`) and maintaining **bit-exact parity (`diff_bits == 0`)** vs cold uncached prefill. Its `GET /v1/ttft/status` and `POST /v1/ttft/warmup` HTTP endpoints are frozen as part of the `evonwork-v1` LTS contract (`v0.1.23-lts`, current LTS branch `lts/v0.1.37` / `v0.1.37-lts`).
 
 ## Architecture Overview
 
@@ -14,16 +14,16 @@
    - Hardened format: `0o700` directory creation, `0o600` temp file creation from birth, symlink rejection, pre-allocation size validation, CRC32 checksum verification (auto-rollback + purge on failure), and a 32-byte model/tokenizer/quant/kv_mode compatibility fingerprint.
    - Default disk quota is `20 GiB` (`--ttft-ssd-gb 20`), with LRU eviction of unpinned entries when full; pinned startup cartridges remain resident.
 
-3. **`64`-Token (`2 * BATCH_MAX`) Chunk-Phase Law (`diff_bits == 0`)**:
-   - All checkpoints align strictly to multiples of `64` (`PAGE_TOKENS = 2 * BATCH_MAX`), ensuring resumed prefill runs the exact same `B=32` chunk boundaries and kernels as cold prefill.
+3. **`128`-Token (`BATCH_MAX = 128`) Chunk-Phase Law (`diff_bits == 0`)**:
+   - All `EVONSNAP` v2 checkpoints align strictly to multiples of `128` (`BATCH_MAX = 128`; `PAGE_TOKENS = 64` remains the underlying paged-KV block alignment, and pre-existing odd-64 snapshots are filtered at LCP lookup), ensuring resumed prefill runs the exact same chunk boundaries and kernels as cold prefill.
    - At boundary `C`, `mtp_pos == C - 1`; `mtp_state.idx_k_pooled`, the 3 unpooled raw tail keys in `mtp_state.idx_k_ring`, and `h_target[C - 1]` are saved and restored atomically.
 
 4. **Pre-`<think>` Multi-Turn Checkpoint & Auto-Cartridge Promotion**:
-   - Clients strip prior `<think>...</think>` traces on Turn 2..N. Capturing checkpoints at `c_end = (tokens.len() - 1) & !63` **before** `<think>` decode gives `95–99%` reuse across multi-turn tool loops and `/tree` branches.
-   - Unseen custom `<tools> + leading system` prefixes (`AGENTS.md`, extra MCP tools) automatically promote a global `auto-sys` anchor at `c_sys = user_anchor_tokens & !63`, while private user/tool turns stay isolated per `prompt_cache_key` (scoped by API key/user).
+   - Clients strip prior `<think>...</think>` traces on Turn 2..N. Capturing checkpoints at `c_end = (tokens.len() - 1) & !127` **before** `<think>` decode gives `95–99%` reuse across multi-turn tool loops and `/tree` branches.
+   - Unseen custom `<tools> + leading system` prefixes (`AGENTS.md`, extra MCP tools) automatically promote a global `auto-sys` anchor at `c_sys = user_anchor_tokens & !127`, while private user/tool turns stay isolated per `prompt_cache_key` (scoped by API key/user).
 
 5. **Bare-Metal Per-Chip Specialization (`ChipProfile`)**:
-   - Phase 1 targets strictly two physical Apple Silicon specs with zero generic fallback overhead: **`M2Max38c`** (`38` GPU cores, `48 MiB` SLC, `96 GiB` UMA) and **`M1Pro14c`** (`14` GPU cores, `24 MiB` SLC, `16 GiB` physical RAM), overridable via `EVON_CHIP_PROFILE=m2max|m1pro` for controlled A/B benchmarking (`0` new PSOs, `diff_bits == 0`).
+   - Phase 1 targets strictly two physical Apple Silicon specs with zero generic fallback overhead: **`M2Max38c`** (`38` GPU cores, `48 MiB` SLC, `96 GiB` UMA) and **`M1Pro14c`** (`14` GPU cores, `12 MiB` SLC, `16 GiB` physical RAM), overridable via `EVON_CHIP_PROFILE=m2max|m1pro` for controlled A/B benchmarking (`diff_bits == 0`).
 
 ## Phase-1 Built-In Adapters
 
