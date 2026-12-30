@@ -2,6 +2,39 @@
 
 All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.30] - 2026-12-30
+
+### Changed (`FRN-040`, EvonWork `#37` Cold Prefill Phase 4 — `BATCH_MAX: 64 -> 128`, `0` New PSOs -> Stays `199`, `+0.04 GiB` Core via `2×64` QSA Chunking)
+- **In-Place `B=128` MoE Route-Sort (`crates/evon-metal/shaders/evon_moe_iq.metal`, `crates/evon-metal/src/moe.rs`)**:
+  - Upgraded `kernel_evon_moe_route_sort_5np` in place for `1 <= n_tok <= 128` (`top_k = 8`, `n_total <= 1,024`, `MMA_CMIN = 6u`, `CAP_5P = 3u`, `22,784 B = 22.25 KiB` SRAM, `max_tg = 1,024`, **`0` new PSOs**): aliased `tg_pk[1024]`, 4-pass zero-atomic deterministic SIMD stable scatter (`ushort sg_cnt[32][256]`), and exact `48 KiB` (`49,152 B`) disjoint 256B-aligned `moe_grp` layout (`5N +0..12,320`, `5P +12,544..26,912`, `MMA +27,136..35,360`).
+  - Caps unique expert reads at `<= 256/layer` vs `~336–442` across `2×B=64` (**`-35%` zipf / `-43%` uniform**).
+- **2D `uint2 tg` Dense `b64` Kernels (`crates/evon-metal/shaders/evon_batch.metal`, `crates/evon-metal/src/batch.rs`)**:
+  - Upgraded `kernel_evon_mm_k_mma32_32x8_k64_b64_t<false/true>`, `kernel_evon_hc_up_mix_q4_k_32x8_k64_reg_b64`, and `kernel_evon_ffn_shexp_down_q8_0_32x64_k64_b64` to 2D `uint2 tg` (`gy = ceil(n_tok / 64)`), preserving **`diff_bits == 0`** across `nt = 65, 97, 127, 128`.
+  - Fixed `evon_batch.metal:5099` barrier comment (`560` barriers `hc_up_mix` / `640` combined).
+- **QSA `QSA_CHUNK_MAX = 64` Wave Chunking & `BATCH_MAX = 128` Engine Alignment (`crates/evon-metal/src/batch.rs`, `crates/evon-metal/src/lib.rs`, `crates/evon-metal/src/engine.rs`)**:
+  - Kept `part_o`, `part_ml`, `idx_scores`, `sel_idxs` (plus MTP `moe_mid`, `moe_dn_part`, `attn_gated`) strictly capped at `64` tokens via `2×64` wave chunking (saves `~21.6 MiB`, zero extra barriers for `n_tok <= 64`).
+  - Updated `warmup_prefixes`, `c_end`, and `c_sys` alignment from `& !63` to `& !127` (keeping `pool.capacity_tokens() & !63` aligned with `PAGE_TOKENS = 64`), and filtered `find_lcp_key` by `ent.tokens.len().is_multiple_of(BATCH_MAX)` so legacy odd-64 `.evonsnap` files never phase-shift `B=128` prefill.
+  - Added GPU unit tests `v0130_b128_dense_2d_bit_exact` (`diff_bits == 0`) and `v0130_b128_route_sort_5np_mma_parity_and_boundaries` (`nt = 65, 97, 127, 128`, `c=1024` degenerate `tot_mma == 128`, scalar `db == 0`, `50x` determinism).
+
+### Fixed (`LAW-056`, Corollary of `LAW-054` — Partial-Tail MMA Parity Gate)
+- Tightened all 8 `split_gu_mma`/`split_dn_mma`/`use_mma` guards (`crates/evon-metal/src/batch.rs` [6], `crates/evon-metal/src/moe.rs` [2]) from `n_tok >= 64` to **`n_tok == BATCH_MAX` (`128`)**.
+- Resolved `eval_pi_agent_native` attempt-1 `prefix_cache_multiturn` (`cached=212/237`) mismatch where partial tail chunks `84` vs `109` drifted hot-expert membership (`11/12 -> 12/12 PASS, parity=true`), with zero cost on full `B=128` prefill chunks (*disclosure*: M1 Pro synthetic partial-tail `b64_p4096` shifted `306.027 -> 316.254 ms` when scalar-gated).
+
+### Pruned (`PRIN-OCCAM`, `EXP-040-02/03`, `OCC-040-01`)
+- Rejected `MMA_CMIN = 4` (half-empty 8-col tiles regressed M1 Pro uniform **`+1.437 ms`, `0/16` wins**; lost `6–10 ms` on zipf) and `CAP_5P = 6` (tied `CAP_5P = 3` within `0.125 ms`).
+- Rejected unchunked `128`-token QSA scratch (`~21.6 MiB` saved by `2×64` wave chunking).
+
+### Verified (`122` Workspace Tests Passed + `2` Ignored, `0` Warnings, Dual-Host 4-Leg AB/BA & `14/14` Acceptance Suites, `swap_delta == 0.00 MB`)
+- **M2 Max `38c` `96 GiB` 4-leg AB/BA (`v0.1.29` vs `v0.1.30`)**:
+  - `bench_stage2c3b` real-token E2E: `pre2048` **`4,395.1 -> 4,065.8 ms` (`466.5 -> 503.9 tok/s`, `-329.3 ms / -7.49%`, `+8.02%` tok/s)**; `pre4096` **`9,027.3 -> 8,391.9 ms` (`453.9 -> 488.2 tok/s`, `-635.5 ms / -7.04%`, `+7.56%` tok/s, peak `494.5 tok/s`)**; `core 10.572 -> 10.613 GiB`, `swap_delta = 0.00 MB`.
+  - `profile_stage2c3e`: `2×b64_p4096 -> b128_p4096` **`263.256 -> 247.968 ms (-15.288 ms / -5.81%, 486.2 -> 516.2 tok/s)`**; `2×b64_p64 -> b128_p64` **`239.388 -> 237.245 ms (-2.143 ms / -0.90%, 534.7 -> 539.5 tok/s)`**.
+- **M1 Pro `14c` `16 GiB` zero-jitter 4-leg AB/BA (`v0.1.29` vs `v0.1.30`)**:
+  - `bench_stage2c3b` real-token E2E: `pre512` **`2,443.5 -> 2,334.9 ms` (`209.6 -> 219.3 tok/s`, `-108.7 ms / -4.45%`)**; `pre2048` **`9,775.0 -> 9,328.9 ms` (`209.5 -> 219.6 tok/s`, `-446.2 ms / -4.56%`)**; `pre4096` **`19,762.6 -> 18,869.0 ms` (`207.3 -> 217.1 tok/s`, `-893.6 ms / -4.52%`, `+4.74%` tok/s)**; `core 10.566 -> 10.606 GiB`, `swap_delta = 0.00 MB`.
+  - `profile_stage2c3e`: `2×b64_p4096 -> b128_p4096` **`611.601 -> 583.975 ms (-27.625 ms / -4.52%, 209.3 -> 219.2 tok/s)`**; `2×b64_p64 -> b128_p64` **`582.821 -> 557.327 ms (-25.494 ms / -4.37%, 219.6 -> 229.7 tok/s)`**.
+- **Apple M2 Max (`38c`, `96 GiB`, Metal 3.2)**: `profile` `b128_p64 234.247 ms (546.4 tok/s)` / `b128_p4096 250.003 ms (512.0 tok/s)`, `e2e` **`pre2048 503.7 tok/s (4,066.2 ms)` / `pre4096 486.6 tok/s (8,417.8 ms)`**, `coding_lru 110.99`, `tool_call_read 123.89`, `reasoning_low 89.63`, `pos_64 mtp_b1 1.918 ms`, **`64K` `PASS 91847` (`466.08 tok/s`, `156.39 s` [-13.83 s vs `v0.1.29`], `dec 71.90 tok/s`, `mtp=4/4`)**, **`pi_agent_native` `12/12` avg `128.73 tok/s` (best `164.33`, `730/851 [85.8%]`, `prefix_cache 77.2 ms / 7.14x / parity=true`)**, `concurrent` `4/4+3/3+4/4` (`conc 80.54 / 1.41x`, `dec_agg 136.94 / 1.81x`, `starv=0`, CoW `true`, `core 11.803 GiB`), `ttft_harnesses` `12/12` (`175.4..690.6 ms`, max `34.13x`, `db=0`, tenant iso `PASS`), `evonwork_lts` `ALL PASS` (`#30: 156.9..414.3 ms`, `pinned=8`, `#31..#34 OK`), `core 10.117–11.803 GiB`, **`swap_delta = 0.00 MB`**.
+- **Apple M1 Pro (`14c`, `16 GiB`, Metal 4)**: `profile` `b128_p64 557.164 ms (229.7 tok/s)` / `b128_p4096 583.081 ms (219.5 tok/s)`, `e2e` **`pre512 219.2 tok/s (2,335.8 ms)` / `pre2048 219.4 tok/s (9,333.2 ms)` / `pre4096 216.9 tok/s (18,882.9 ms)`**, `coding_lru 56.50`, `tool_call_read 61.78`, `reasoning_low 45.37`, `pos_64 mtp_b1 3.679 ms`, **`64K` `PASS 91847` (`209.52 tok/s`, `347.88 s` [-17.41 s vs `v0.1.29`], `dec 22.09 tok/s`, `mtp=4/4`)**, `pi_agent_native` `12/12` avg `55.89 tok/s` (`730/851 [85.8%]`), `concurrent` `4/4+3/3+4/4` (`conc 38.46 / 1.47x`, `dec_agg 67.81 / 1.71x`, `starv=0`, CoW `true`, `core 10.562 GiB`), **`ttft_harnesses` `12/12` (`337.4..1,490.2 ms`, max `37.13x`, `db=0`, tenant iso `PASS`)**, `evonwork_lts` `ALL PASS` (`#30: 369.8..847.6 ms`, `pinned=8`, `#31..#34 OK`), `core 10.111–10.618 GiB`, **`swap_delta = 0.00 MB`**.
+- *Note: Frozen LTS branch `lts/v0.1.25` (`v0.1.25-lts`) and `lts/v0.1.24` (`v0.1.24-lts`) remain intact and immutable.*
+
 ## [0.1.29] - 2026-12-30
 
 ### Added (`FRN-037`, `FRN-038`, EvonWork `#37` Cold Prefill Phase 3 — `+1` PSO: `BatchPipelines: 79 -> 80`, Total PSOs `198 -> 199`, `0` Extra GPU Scratch Bytes)

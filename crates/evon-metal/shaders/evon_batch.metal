@@ -4932,12 +4932,13 @@ kernel void kernel_evon_mm_k_mma32_32x8_k64_b64_t(
         device const uchar *w    [[buffer(1)]],
         device const float *x    [[buffer(2)]],
         device float *y          [[buffer(3)]],
-        uint tg   [[threadgroup_position_in_grid]],
+        uint2 tg  [[threadgroup_position_in_grid]],
         uint tid  [[thread_index_in_threadgroup]],
         uint sg   [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    const uint row_base = tg * 32u;
-    if (row_base >= args.n || args.n_tok < 33u) return;
+    const uint row_base = tg.x * 32u;
+    const uint b_base = tg.y * 64u;
+    if (row_base >= args.n || b_base >= args.n_tok || args.n_tok < 33u) return;
     const uint nb = args.k >> 8u;
     const ulong bb_sz = IS_Q5K ? 176ul : 144ul;
     const ulong rb = ulong(nb) * bb_sz;
@@ -4958,9 +4959,10 @@ kernel void kernel_evon_mm_k_mma32_32x8_k64_b64_t(
     const bool valid_r = (row_base + wr) < args.n;
     device const uchar *w_row = w + ulong(row) * rb;
     const uint max_b0 = args.n_tok - 8u;
+    const uint b_end = min(b_base + 64u, args.n_tok);
     const uint b_id0 = sg, b_id1 = sg + 4u;
-    const uint xs0 = min(b_id0 * 8u, max_b0);
-    const uint xs1 = min(b_id1 * 8u, max_b0);
+    const uint xs0 = min(b_base + b_id0 * 8u, max_b0);
+    const uint xs1 = min(b_base + b_id1 * 8u, max_b0);
     device const float *x_base0 = x + ulong(xs0) * ulong(args.k);
     device const float *x_base1 = x + ulong(xs1) * ulong(args.k);
 
@@ -5039,10 +5041,10 @@ kernel void kernel_evon_mm_k_mma32_32x8_k64_b64_t(
     const uint sg_c = ((lane >> 1u) & 4u) | ((lane & 1u) << 1u);
     const uint a_b0 = xs0 + sg_c, a_b1 = a_b0 + 1u;
     const uint b_b0 = xs1 + sg_c, b_b1 = b_b0 + 1u;
-    const bool a_ok0 = (a_b0 >= b_id0 * 8u) && (a_b0 < args.n_tok);
-    const bool a_ok1 = (a_b1 >= b_id0 * 8u) && (a_b1 < args.n_tok);
-    const bool b_ok0 = (b_b0 >= b_id1 * 8u) && (b_b0 < args.n_tok);
-    const bool b_ok1 = (b_b1 >= b_id1 * 8u) && (b_b1 < args.n_tok);
+    const bool a_ok0 = (a_b0 >= b_base + b_id0 * 8u) && (a_b0 < b_end);
+    const bool a_ok1 = (a_b1 >= b_base + b_id0 * 8u) && (a_b1 < b_end);
+    const bool b_ok0 = (b_b0 >= b_base + b_id1 * 8u) && (b_b0 < b_end);
+    const bool b_ok1 = (b_b1 >= b_base + b_id1 * 8u) && (b_b1 < b_end);
     const uint gr0 = row_base +  0u + sg_r;
     const uint gr1 = row_base +  8u + sg_r;
     const uint gr2 = row_base + 16u + sg_r;
@@ -5080,8 +5082,8 @@ kernel void kernel_evon_mm_k_mma32_32x8_k64_b64_t(
         if (b_ok1) y[ulong(b_b1) * ulong(args.n) + gr3] = u3[1];
     }
 }
-template [[host_name("kernel_evon_mm_q4_k_mma32_32x8_k64_b64")]] kernel void kernel_evon_mm_k_mma32_32x8_k64_b64_t<false>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint, uint, uint, uint);
-template [[host_name("kernel_evon_mm_q5_k_mma32_32x8_k64_b64")]] kernel void kernel_evon_mm_k_mma32_32x8_k64_b64_t<true>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint, uint, uint, uint);
+template [[host_name("kernel_evon_mm_q4_k_mma32_32x8_k64_b64")]] kernel void kernel_evon_mm_k_mma32_32x8_k64_b64_t<false>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint, uint);
+template [[host_name("kernel_evon_mm_q5_k_mma32_32x8_k64_b64")]] kernel void kernel_evon_mm_k_mma32_32x8_k64_b64_t<true>(constant EvbMmArgs&, device const uchar*, device const float*, device float*, uint2, uint, uint, uint);
 
 kernel void kernel_evon_hc_up_mix_q4_k_32x8_k64_reg_b64(
         constant EvbHcUpArgs &args [[buffer(0)]],
@@ -5089,14 +5091,15 @@ kernel void kernel_evon_hc_up_mix_q4_k_32x8_k64_reg_b64(
         device const float *lo     [[buffer(2)]],
         device const float *xn     [[buffer(3)]],
         device float *mixed_out    [[buffer(4)]],
-        uint tg   [[threadgroup_position_in_grid]],
+        uint2 tg  [[threadgroup_position_in_grid]],
         uint tid  [[thread_index_in_threadgroup]],
         uint sg   [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    const uint row_base = tg * 32u;
-    if (row_base >= args.n_embd || args.hc_mult != 4u || args.hc_lr != 256u || args.n_tok < 33u) return;
+    const uint row_base = tg.x * 32u;
+    const uint b_base = tg.y * 64u;
+    if (row_base >= args.n_embd || b_base >= args.n_tok || args.hc_mult != 4u || args.hc_lr != 256u || args.n_tok < 33u) return;
     threadgroup float tg_w[32u * 68u]; // 8,704 B (8.50 KiB)
-    // v0.1.29 (LAW-027): direct register accumulation — eliminates 640 barriers & 2,560 simdgroup_stores across 80L.
+    // v0.1.29 (LAW-027): direct register accumulation — eliminates 560 barriers & 2,560 simdgroup_stores across 80L (640 barriers / 3,200 stores combined with mm_k_mma32).
     float acc_out[2][4][2];
     #pragma unroll
     for (uint s_i = 0u; s_i < 2u; ++s_i)
@@ -5106,19 +5109,20 @@ kernel void kernel_evon_hc_up_mix_q4_k_32x8_k64_reg_b64(
     const bool valid_r = (row_base + wr) < args.n_embd;
     const uint r_clamped = min(row_base + wr, args.n_embd - 1u);
     const uint max_b0 = args.n_tok - 8u, hc_dim = args.n_embd * 4u;
+    const uint b_end = min(b_base + 64u, args.n_tok);
     const uint b_id0 = sg, b_id1 = sg + 4u;
-    const uint xs0 = min(b_id0 * 8u, max_b0);
-    const uint xs1 = min(b_id1 * 8u, max_b0);
+    const uint xs0 = min(b_base + b_id0 * 8u, max_b0);
+    const uint xs1 = min(b_base + b_id1 * 8u, max_b0);
     device const float *x_base0 = lo + ulong(xs0) * 256ul;
     device const float *x_base1 = lo + ulong(xs1) * 256ul;
     const uint sg_r = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);
     const uint sg_c = ((lane >> 1u) & 4u) | ((lane & 1u) << 1u);
     const uint a_b0 = xs0 + sg_c, a_b1 = a_b0 + 1u;
     const uint b_b0 = xs1 + sg_c, b_b1 = b_b0 + 1u;
-    const bool a_ok0 = (a_b0 >= b_id0 * 8u) && (a_b0 < args.n_tok);
-    const bool a_ok1 = (a_b1 >= b_id0 * 8u) && (a_b1 < args.n_tok);
-    const bool b_ok0 = (b_b0 >= b_id1 * 8u) && (b_b0 < args.n_tok);
-    const bool b_ok1 = (b_b1 >= b_id1 * 8u) && (b_b1 < args.n_tok);
+    const bool a_ok0 = (a_b0 >= b_base + b_id0 * 8u) && (a_b0 < b_end);
+    const bool a_ok1 = (a_b1 >= b_base + b_id0 * 8u) && (a_b1 < b_end);
+    const bool b_ok0 = (b_b0 >= b_base + b_id1 * 8u) && (b_b0 < b_end);
+    const bool b_ok1 = (b_b1 >= b_base + b_id1 * 8u) && (b_b1 < b_end);
     threadgroup float4 *dst0 = (threadgroup float4 *)(tg_w + wr * 68u + wc);
     threadgroup float4 *dst1 = dst0 + 8u;
 
@@ -5213,15 +5217,17 @@ kernel void kernel_evon_ffn_shexp_down_q8_0_32x64_k64_b64(
         device const float *shexp_mid     [[buffer(2)]],
         device const float *shexp_gate    [[buffer(3)]],
         device float *blk_out             [[buffer(4)]],
-        uint tg   [[threadgroup_position_in_grid]],
+        uint2 tg  [[threadgroup_position_in_grid]],
         uint tid  [[thread_index_in_threadgroup]],
         uint sg   [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    const uint row_base = tg * 32u;
-    if (row_base >= args.n_embd || args.n_tok < 33u) return;
+    const uint row_base = tg.x * 32u;
+    const uint b_base = tg.y * 64u;
+    if (row_base >= args.n_embd || b_base >= args.n_tok || args.n_tok < 33u) return;
     const uint k = args.n_ff_shexp, nb = k >> 5u;
     const ulong rb = ulong(nb) * 34ul;
     const uint max_b0 = args.n_tok - 8u;
+    const uint b_end = min(b_base + 64u, args.n_tok);
     const uint wr = tid >> 2u, wc = (tid & 3u) << 3u;
     const bool valid_r = (row_base + wr) < args.n_embd;
     device const uchar *w_row = wd_shexp + ulong(min(row_base + wr, args.n_embd - 1u)) * rb;
@@ -5256,7 +5262,7 @@ kernel void kernel_evon_ffn_shexp_down_q8_0_32x64_k64_b64(
             simdgroup_load(mw1, tg_w + (sg_m * 16u + 8u) * 68u + ks, 68u);
             #pragma unroll
             for (uint c = 0u; c < 4u; ++c) {
-                device const float *xb = shexp_mid + ulong(min(sg_n * 32u + c * 8u, max_b0)) * ulong(k);
+                device const float *xb = shexp_mid + ulong(min(b_base + (sg_n * 4u + c) * 8u, max_b0)) * ulong(k);
                 simdgroup_matrix<float, 8, 8> mx;
                 simdgroup_load(mx, xb + k_base + ks, ulong(k), ulong2(0), true);
                 simdgroup_multiply_accumulate(acc0[c], mw0, mx, acc0[c]);
@@ -5272,10 +5278,10 @@ kernel void kernel_evon_ffn_shexp_down_q8_0_32x64_k64_b64(
     #pragma unroll
     for (uint c = 0u; c < 4u; ++c) {
         const uint b_id = sg_n * 4u + c;
-        const uint xs = min(b_id * 8u, max_b0);
+        const uint xs = min(b_base + b_id * 8u, max_b0);
         const uint b0_o = xs + sg_c, b1_o = b0_o + 1u;
-        const bool ok0 = (b0_o >= b_id * 8u) && (b0_o < args.n_tok);
-        const bool ok1 = (b1_o >= b_id * 8u) && (b1_o < args.n_tok);
+        const bool ok0 = (b0_o >= b_base + b_id * 8u) && (b0_o < b_end);
+        const bool ok1 = (b1_o >= b_base + b_id * 8u) && (b1_o < b_end);
         const float g0 = ok0 ? shexp_gate[b0_o] : 0.0f;
         const float g1 = ok1 ? shexp_gate[b1_o] : 0.0f;
         if (gr0 < args.n_embd) {

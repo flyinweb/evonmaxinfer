@@ -1572,7 +1572,7 @@ mod macos {
 
             for spec in specs {
                 let t0 = Instant::now();
-                let aligned = (spec.tokens.len().min(self.max_ctx.saturating_sub(1))) & !63;
+                let aligned = (spec.tokens.len().min(self.max_ctx.saturating_sub(1))) & !127;
                 if aligned < evon_kv::PAGE_TOKENS {
                     reports.push(WarmupReport {
                         name: spec.name.clone(),
@@ -1599,11 +1599,12 @@ mod macos {
                     continue;
                 }
 
-                // Compile from longest available matching prefix (saves startup GPU time!).
+                // Compile from longest available matching prefix aligned to BATCH_MAX (saves startup GPU time!).
                 let start_off = if let Some(lcp) = self
                     .nvme_index
                     .as_mut()
                     .and_then(|idx| idx.find_lcp_key(prefix, None, true, true))
+                    .filter(|ent| ent.tokens.len().is_multiple_of(BATCH_MAX))
                 {
                     self.restore_slot0_checkpoint_nvme(&lcp).unwrap_or(0)
                 } else {
@@ -2137,11 +2138,13 @@ mod macos {
                 self.prefix_stats.cached_tokens_total += self.seq_pos as u64;
                 self.seq_pos
             } else {
-                // Attempt LCP restore from bounded NVMe EVONSNAP v2 index (strictly C < tokens.len()).
+                // Attempt LCP restore from bounded NVMe EVONSNAP v2 index (strictly C < tokens.len(),
+                // and aligned to BATCH_MAX=128 so pre-existing odd-64 snapshots never phase-shift B=128).
                 let lcp_opt = if self.paged_kv.is_none() {
                     self.nvme_index
                         .as_mut()
                         .and_then(|idx| idx.find_lcp_key(tokens, cache_scope, sync_mtp, true))
+                        .filter(|ent| ent.tokens.len().is_multiple_of(BATCH_MAX))
                 } else {
                     None
                 };
@@ -2167,13 +2170,13 @@ mod macos {
             self.ensure_slot_writable_pages(0, cached_tokens, tokens.len())?;
             self.slot_histories[0].reserve(extra + 64);
 
-            // Capture checkpoints strictly on 64-token (`1 * BATCH_MAX`) phase boundaries so
-            // resumed prefill executes the exact same B=64 chunk sequence (diff_bits == 0).
-            let c_end = (tokens.len() - 1) & !63;
+            // Capture checkpoints strictly on 128-token (`1 * BATCH_MAX`) phase boundaries so
+            // resumed prefill executes the exact same B=128 chunk sequence (diff_bits == 0).
+            let c_end = (tokens.len() - 1) & !127;
             let capture_enabled = self.paged_kv.is_none() && self.nvme_index.is_some();
             let c_sys = if capture_enabled {
                 user_anchor_tokens
-                    .map(|u| (u & !63).min(c_end))
+                    .map(|u| (u & !127).min(c_end))
                     .filter(|&c| c >= evon_kv::PAGE_TOKENS && c > cached_tokens)
             } else {
                 None

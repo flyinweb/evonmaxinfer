@@ -7,30 +7,30 @@
 [![Contract](https://img.shields.io/badge/LTS%20Contract-evonwork--v1-informational.svg)](docs/TTFT_FRAMEWORK.md)
 [![LTS Branch](https://img.shields.io/badge/LTS%20Branch-lts%2Fv0.1.25-blue.svg)](https://github.com/flyinweb/evonmaxinfer/tree/lts/v0.1.25)
 
-**Pure-Rust + bare-metal Apple Metal 3.2/4 local inference engine and OpenAI-compatible HTTP server (`main`: `v0.1.29`; active frozen LTS branch [`lts/v0.1.25`](https://github.com/flyinweb/evonmaxinfer/tree/lts/v0.1.25) / tag `v0.1.25-lts`, `evonwork-v1` contract)** for **Qwen4-35B-A3B (`MemoryLake-Agent-IQ1`)** — built for coding agent harnesses (`pi-agent`, `deepseek-harness`, `EvonWork`) under a hard **`<= 12.0 GiB` Active Core budget, `0.00 MB` swap, `80K` context (`64K + 16K`), and `< 2.0 s` Turn-1 cold-session TTFT**.
+**Pure-Rust + bare-metal Apple Metal 3.2/4 local inference engine and OpenAI-compatible HTTP server (`main`: `v0.1.30`; active frozen LTS branch [`lts/v0.1.25`](https://github.com/flyinweb/evonmaxinfer/tree/lts/v0.1.25) / tag `v0.1.25-lts`, `evonwork-v1` contract)** for **Qwen4-35B-A3B (`MemoryLake-Agent-IQ1`)** — built for coding agent harnesses (`pi-agent`, `deepseek-harness`, `EvonWork`) under a hard **`<= 12.0 GiB` Active Core budget, `0.00 MB` swap, `80K` context (`64K + 16K`), and `< 2.0 s` Turn-1 cold-session TTFT**.
 
 > **Coding Agents Start Here:** [`AGENTS.md`](AGENTS.md) · [`CLAUDE.md`](CLAUDE.md) · [`llms.txt`](llms.txt) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`experiments/manifest.json`](experiments/manifest.json) · [`weights-manifest.json`](weights-manifest.json)
 
-## Verified Dual-Host Performance (`v0.1.29`, Hard `<= 12.0 GiB / 0.00 MB Swap`)
+## Verified Dual-Host Performance (`v0.1.30`, Hard `<= 12.0 GiB / 0.00 MB Swap`)
 
 Every release passes all 6 pure-Rust acceptance suites + live `eval_evonwork_lts_issues` (`#30..#34`) on **both** Phase-1 physical Apple Silicon targets plus `lts_evonwork_contract` (`5/5`):
 
 | Metric / Suite | Apple M2 Max (`38c`, `96 GiB`, Metal 3.2, `346.48 GB/s` ceil) | Apple M1 Pro (`14c`, `16 GiB`, Metal 4, `180.58–181.87 GB/s` ceil) | Gate / Parity |
 | :--- | ---: | ---: | :--- |
-| **Native `pi-agent` (`eval_pi_agent_native`)** | **`118.63 tok/s`** avg (best `164.51`, `733/852` MTP) | **`56.21 tok/s`** avg (best `67.61`, `733/852` MTP) | **`12/12 PASS`**, `86.0%` MTP |
-| **E2E `coding_lru` / `tool_call_read` (`adaptive`)** | **`125.36` / `119.88 tok/s`** | **`55.83` / `61.47 tok/s`** | **`12/12`** exact greedy parity |
-| **4K Prefill Throughput (`bench_stage2c3b`)** | **`464.9 tok/s`** (`8,810.5 ms`, `pos_64 mtp_b1 = 1.862 ms`)* | **`207.3 tok/s`** (`19,758.8 ms`, `+0.6%`, `pos_64 mtp_b1 = 3.674 ms`) | `swap_delta = 0.00 MB` |
-| **Layer Profile `b64_p64` / `b64_p4096` (AB/BA)** | **`128.219 ms` (`110.689 ms` single-shot) / `132.193 ms (-1.254 ms / -0.94%)`** | **`291.594 ms (-1.896 ms / -0.65%)` / `305.926 ms (-2.118 ms / -0.69%)`** | `199` live PSOs, `0` extra scratch |
-| **64K Needle (`eval_longctx_64k`, `72,890` tok)** | **`428.21 tok/s`** prefill, **`170.22 s`** TTFT, **`62.92 tok/s`** dec | **`199.54 tok/s`** prefill, **`365.29 s`** TTFT (`-2.41 s`), **`22.35 tok/s`** dec | **`PASS 91847`**, `mtp=4/4` |
-| **4-Way Concurrent + CoW (`bench_stage2c4b_concurrent`)** | **`73.39 tok/s` (`1.22x`)**, dec agg **`122.99 tok/s` (`1.55x`)** | **`38.62 tok/s` (`1.43x`)**, dec agg **`68.43 tok/s` (`1.72x`)** | **`4/4+3/3+4/4`**, `starv=0`, CoW bit-exact |
-| **Turn-1 Harness TTFT (`bench_ttft_harnesses`)** | **`364.8–825.1 ms`** (up to **`32.8x`** speedup) | **`716.8–1,650.8 ms`** (up to **`36.1x`** speedup) | **`12/12 < 2.0 s`**, `db=0`, tenant iso `PASS` |
-| **EvonWork LTS Suite (`#30..#34` live)** | **`150.1–279.5 ms`** (5 shapes), **`27/27 + 1/1 restart`** receipts, `#31/#33/#34` OK | **`298.4–545.6 ms`** (5 shapes), **`27/27 + 1/1 restart`** receipts, `#31/#33/#34` OK | **`100% PASS`**, `#34` `109.51 / 53.60 tok/s` |
-| **Peak Active Core / Swap Delta (All Suites)** | **`10.076–11.764 GiB` / `0.00 MB`** | **`10.071–10.580 GiB` / `0.00 MB`** | Cap `<= 12.0 GiB`, `0.00 MB` swap |
+| **Native `pi-agent` (`eval_pi_agent_native`)** | **`128.73 tok/s`** avg (best `164.33`, `730/851` MTP) | **`55.89 tok/s`** avg (`730/851` MTP) | **`12/12 PASS`**, `85.8%` MTP |
+| **E2E `coding_lru` / `tool_call_read` (`adaptive`)** | **`110.99` / `123.89 tok/s`** | **`56.50` / `61.78 tok/s`** | **`12/12`** exact greedy parity |
+| **4K Prefill Throughput (`bench_stage2c3b`)** | **`486.6 tok/s`** (`8,417.8 ms`; AB/BA **`+7.56%`**, `488.2 tok/s`) | **`216.9 tok/s`** (`18,882.9 ms`; AB/BA **`+4.74%`**, `217.1 tok/s`) | `swap_delta = 0.00 MB` |
+| **Layer Profile `b128_p64` / `b128_p4096`** | **`234.247 ms (546.4 tok/s)` / `250.003 ms (512.0 tok/s)`** | **`557.164 ms (229.7 tok/s)` / `583.081 ms (219.5 tok/s)`** | `199` live PSOs, `0` new PSOs |
+| **64K Needle (`eval_longctx_64k`, `72,890` tok)** | **`466.08 tok/s`** prefill, **`156.39 s`** TTFT (**`-13.83 s`**), **`71.90 tok/s`** dec | **`209.52 tok/s`** prefill, **`347.88 s`** TTFT (**`-17.41 s`**), **`22.09 tok/s`** dec | **`PASS 91847`**, `mtp=4/4` |
+| **4-Way Concurrent + CoW (`bench_stage2c4b_concurrent`)** | **`80.54 tok/s` (`1.41x`)**, dec agg **`136.94 tok/s` (`1.81x`)** | **`38.46 tok/s` (`1.47x`)**, dec agg **`67.81 tok/s` (`1.71x`)** | **`4/4+3/3+4/4`**, `starv=0`, CoW bit-exact |
+| **Turn-1 Harness TTFT (`bench_ttft_harnesses`)** | **`175.4–690.6 ms`** (up to **`34.13x`** speedup) | **`337.4–1,490.2 ms`** (up to **`37.13x`** speedup) | **`12/12 < 2.0 s`**, `db=0`, tenant iso `PASS` |
+| **EvonWork LTS Suite (`#30..#34` live)** | **`156.9–414.3 ms`** (5 shapes, `pinned=8`), **`27/27 + 1/1 restart`**, `#31/#33/#34` OK | **`369.8–847.6 ms`** (5 shapes, `pinned=8`), **`27/27 + 1/1 restart`**, `#31/#33/#34` OK | **`100% PASS`**, `#34` OK |
+| **Peak Active Core / Swap Delta (All Suites)** | **`10.117–11.803 GiB` / `0.00 MB`** | **`10.111–10.618 GiB` / `0.00 MB`** | Cap `<= 12.0 GiB`, `0.00 MB` swap |
 | **LTS Contract (`lts_evonwork_contract`)** | **`5/5 PASS`** | **`5/5 PASS`** | `evonwork-v1` frozen (`v0.1.23-lts+`) |
 
-*`v0.1.29` Cold Prefill Phase 3 adds `kernel_evon_ffn_shexp_down_q8_0_32x64_k64_b64` (`8.50 KiB`, `gy=1`, `diff_bits == 0`) and upgrades `mm_{q4_k,q5_k}_mma32_32x8_k64_b64` & `hc_up_mix_q4_k_32x8_k64_reg_b64` to zero-barrier `LAW-027` `thread_elements()` direct epilogues (`-560` barriers [`-640` combined] / `-2,560` [`-3,200` combined] `simdgroup_store`s across 80L, `199` live PSOs, `0` extra GPU scratch bytes). M1 Pro zero-jitter 4-leg AB/BA (`v0.1.28` vs `v0.1.29`): `b64_p4096 -2.118 ms (-0.69%)`, `b64_p64 -1.896 ms (-0.65%)`, `router+shexp -0.765 ms (-6.08%)`, `hc_up_mix -0.697 ms (-7.02%)`. M2 Max 4-leg AB/BA: `b64_p4096 -1.254 ms (-0.94%)`, `router+shexp -0.560 ms (-11.48%)`, `hc_up_mix -0.338 ms (-7.91%)`; `profile b64_p4096` improved `131.626 -> 131.244 ms (487.6 tok/s)` (ambient jitter affected M2 Max `e2e p4096` and `b8`/`b32`/`b64_p64` AB/BA legs).
+*`v0.1.30` Cold Prefill Phase 4 raises **`BATCH_MAX: 64 -> 128`** with **`0` new PSOs (`199` total)** and only **`+0.04 GiB`** Active Core (QSA kept chunked at `2×64` via `QSA_CHUNK_MAX = 64`, saving `~21.6 MiB`). `kernel_evon_moe_route_sort_5np` upgrades in place to 4-pass zero-atomic deterministic stable scatter (`48 KiB moe_grp`, `22,784 B` SRAM, `MMA_CMIN=6`, `CAP_5P=3`), capping unique MoE expert reads at `<=256/layer` (`-35%` zipf / `-43%` uniform vs `2×B=64`), while the 3 `b64` dense kernels become 2D `uint2 tg` (`gy = ceil(n_tok/64)`). MoE MMA gates strictly on `n_tok == BATCH_MAX` (`128`) so partial tails stay `0.000e0` scalar-exact across prefix-cache splits (`pi_agent 12/12`, `ttft 12/12 db=0`). 4-leg AB/BA (`v0.1.29` vs `v0.1.30`): M2 Max `pre4096 9,027.3 -> 8,391.9 ms (-7.04%, +7.56% tok/s)` / `b128_p4096 263.256 -> 247.968 ms (-5.81%)`; M1 Pro `pre4096 19,762.6 -> 18,869.0 ms (-4.52%, +4.74% tok/s)` / `b128_p4096 611.601 -> 583.975 ms (-4.52%)`.
 
-Full dual-host results, evolution milestones (`v0.1.0–v0.1.29`), and archived historical Waves 0–9 data: [`experiments/REPORT.md`](experiments/REPORT.md) · [`experiments/manifest.json`](experiments/manifest.json) · [`weights-manifest.json`](weights-manifest.json) · [`CHANGELOG.md`](CHANGELOG.md)
+Full dual-host results, evolution milestones (`v0.1.0–v0.1.30`), and archived historical Waves 0–9 data: [`experiments/REPORT.md`](experiments/REPORT.md) · [`experiments/manifest.json`](experiments/manifest.json) · [`weights-manifest.json`](weights-manifest.json) · [`CHANGELOG.md`](CHANGELOG.md)
 
 ## Architecture
 

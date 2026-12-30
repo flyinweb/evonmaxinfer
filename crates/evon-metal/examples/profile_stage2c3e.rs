@@ -276,15 +276,15 @@ fn main() {
         max_ctx,
         meta.n_vocab,
     );
-    let toks: Vec<u32> = (0..64u32).map(|i| 100 + i * 37).collect();
+    let toks: Vec<u32> = (0..128u32).map(|i| 100 + i * 37).collect();
     batch.write_token_ids(&toks);
 
-    // Populate diverse expert IDs across all 64 batch slots
+    // Populate diverse expert IDs across all 128 batch slots
     unsafe {
         let ep = batch.exp_ids.contents().cast::<u32>();
         let wp = batch.exp_w.contents().cast::<f32>();
         let mut seen = HashSet::new();
-        for b in 0..64usize {
+        for b in 0..128usize {
             for e in 0..8usize {
                 let id = ((b * 7 + e * 31 + (b / 2)) % 256) as u32;
                 *ep.add(b * 16 + e) = id;
@@ -350,6 +350,8 @@ fn main() {
         (32, 4096, BatchLogitsMode::None),
         (64, 64, BatchLogitsMode::None),
         (64, 4096, BatchLogitsMode::None),
+        (128, 64, BatchLogitsMode::None),
+        (128, 4096, BatchLogitsMode::None),
     ] {
         let nt = n_tok as u32;
         let full_ms = {
@@ -769,102 +771,120 @@ fn main() {
                     (&batch.idx_k_raw, 0),
                     (&state.idx_k_ring, qs * ring_layer_bytes),
                 );
-                let max_n_pool_idx = (seq_pos + nt) / kpool;
-                if max_n_pool_idx > n_top_pool {
-                    let score_args = evon_metal::QsaIdxScoreBatchArgs {
-                        seq_pos0: seq_pos,
-                        n_tok: nt,
-                        kpool,
-                        n_top_pool,
-                        n_idx_head: 4,
-                        idx_dim: 128,
-                        score_stride: batch.n_pools_max as u32,
-                        scale: 1.0 / 128.0f32.sqrt(),
-                    };
-                    if nt >= 16 {
-                        qsa_ple.encode_qsa_idx_score_k128_5r(
-                            enc,
-                            &score_args,
-                            (&batch.idx_q, 0),
-                            (&state.idx_k_pooled, qs * pooled_layer_bytes),
-                            (&batch.idx_scores, 0),
-                        );
-                    } else {
-                        qsa_ple.encode_qsa_idx_score_batch(
-                            enc,
-                            &score_args,
-                            (&batch.idx_q, 0),
-                            (&state.idx_k_pooled, qs * pooled_layer_bytes),
-                            (&batch.idx_scores, 0),
-                        );
-                    }
-                }
-                if max_n_pool_idx > n_top_pool {
-                    qsa_ple.encode_qsa_selvec_1tg(
-                        enc,
-                        &QsaSelBatchArgs {
-                            seq_pos0: seq_pos,
+                let mut c_off = 0usize;
+                while c_off < n_tok {
+                    let c_len = (n_tok - c_off).min(evon_metal::QSA_CHUNK_MAX);
+                    let c_nt = c_len as u32;
+                    let c_seq_pos = seq_pos + c_off as u32;
+                    let c_iq_off = (c_off * 512 * 4) as u64;
+                    let c_q_off = (c_off * 4096 * 4) as u64;
+                    let max_n_pool_idx = (c_seq_pos + c_nt) / kpool;
+                    if max_n_pool_idx > n_top_pool {
+                        let score_args = evon_metal::QsaIdxScoreBatchArgs {
+                            seq_pos0: c_seq_pos,
+                            n_tok: c_nt,
                             kpool,
                             n_top_pool,
-                            n_tok: nt,
+                            n_idx_head: 4,
+                            idx_dim: 128,
                             score_stride: batch.n_pools_max as u32,
-                            sel_stride: 2080,
-                            _pad0: 0,
-                            _pad1: 0,
-                        },
-                        (&batch.idx_scores, 0),
-                        (&batch.sel_idxs, 0),
-                    );
-                }
-                let max_n_kv = seq_pos + nt;
-                let max_n_pool = max_n_kv / kpool;
-                let max_tail = max_n_kv - max_n_pool * kpool;
-                let max_n_sel = (n_top_pool.min(max_n_pool) * kpool + max_tail).div_ceil(32) * 32;
-                let n_splits = qsa_grouped_n_splits(n_tok, max_n_sel);
-                let attn_args = QsaAttnBatchArgs {
-                    max_ctx: max_ctx as u32,
-                    n_head: 16,
-                    n_head_kv: 2,
-                    head_dim: 256,
-                    seq_pos0: seq_pos,
-                    kpool,
-                    n_top_pool,
-                    n_tok: nt,
-                    n_splits,
-                    kv_mode: QsaKvMode::HadamardQ4_0 as u32,
-                    kq_scale: 1.0 / 16.0,
-                    q_stride: 4096,
-                    sel_stride: 2080,
-                    part_o_stride: 65_536,
-                    part_ml_stride: 512,
-                    _pad0: 0,
-                };
-                if max_n_sel > 512 {
-                    qsa_ple.encode_qsa_gqa_grouped_mma(
-                        enc,
-                        &attn_args,
-                        (&batch.q, 0),
-                        (&batch.gate, 0),
-                        (&state.kv_k, qs * kv_layer_bytes),
-                        (&state.kv_v, qs * kv_layer_bytes),
-                        (&batch.sel_idxs, 0),
-                        (&batch.part_o, 0),
-                        (&batch.part_ml, 0),
-                        (&batch.attn_gated, 0),
-                    );
-                } else {
-                    qsa_ple.encode_qsa_gqa_grouped_v2(
-                        enc,
-                        &attn_args,
-                        (&batch.q, 0),
-                        (&batch.gate, 0),
-                        (&state.kv_k, qs * kv_layer_bytes),
-                        (&state.kv_v, qs * kv_layer_bytes),
-                        (&batch.sel_idxs, 0),
-                        (&batch.part_o, 0),
-                        (&batch.part_ml, 0),
-                        (&batch.attn_gated, 0),
-                    );
+                            scale: 1.0 / 128.0f32.sqrt(),
+                        };
+                        if c_nt >= 16 {
+                            qsa_ple.encode_qsa_idx_score_k128_5r(
+                                enc,
+                                &score_args,
+                                (&batch.idx_q, c_iq_off),
+                                (&state.idx_k_pooled, qs * pooled_layer_bytes),
+                                (&batch.idx_scores, 0),
+                            );
+                        } else {
+                            qsa_ple.encode_qsa_idx_score_batch(
+                                enc,
+                                &score_args,
+                                (&batch.idx_q, c_iq_off),
+                                (&state.idx_k_pooled, qs * pooled_layer_bytes),
+                                (&batch.idx_scores, 0),
+                            );
+                        }
+                    }
+                    if max_n_pool_idx > n_top_pool {
+                        qsa_ple.encode_qsa_selvec_1tg(
+                            enc,
+                            &QsaSelBatchArgs {
+                                seq_pos0: c_seq_pos,
+                                kpool,
+                                n_top_pool,
+                                n_tok: c_nt,
+                                score_stride: batch.n_pools_max as u32,
+                                sel_stride: 2080,
+                                _pad0: 0,
+                                _pad1: 0,
+                            },
+                            (&batch.idx_scores, 0),
+                            (&batch.sel_idxs, 0),
+                        );
+                    }
+                    let max_n_kv = c_seq_pos + c_nt;
+                    let max_n_pool = max_n_kv / kpool;
+                    let max_tail = max_n_kv - max_n_pool * kpool;
+                    let max_n_sel =
+                        (n_top_pool.min(max_n_pool) * kpool + max_tail).div_ceil(32) * 32;
+                    let n_splits = qsa_grouped_n_splits(c_len, max_n_sel);
+                    let attn_args = QsaAttnBatchArgs {
+                        max_ctx: max_ctx as u32,
+                        n_head: 16,
+                        n_head_kv: 2,
+                        head_dim: 256,
+                        seq_pos0: c_seq_pos,
+                        kpool,
+                        n_top_pool,
+                        n_tok: c_nt,
+                        n_splits,
+                        kv_mode: QsaKvMode::HadamardQ4_0 as u32,
+                        kq_scale: 1.0 / 16.0,
+                        q_stride: 4096,
+                        sel_stride: 2080,
+                        part_o_stride: 65_536,
+                        part_ml_stride: 512,
+                        _pad0: 0,
+                    };
+                    if max_n_sel > 512 {
+                        qsa_ple.encode_qsa_gqa_grouped_mma(
+                            enc,
+                            &attn_args,
+                            (&batch.q, c_q_off),
+                            (&batch.gate, c_q_off),
+                            (&state.kv_k, qs * kv_layer_bytes),
+                            (&state.kv_v, qs * kv_layer_bytes),
+                            (&batch.sel_idxs, 0),
+                            (&batch.part_o, 0),
+                            (&batch.part_ml, 0),
+                            (&batch.attn_gated, c_q_off),
+                        );
+                    } else {
+                        qsa_ple.encode_qsa_gqa_grouped_v2(
+                            enc,
+                            &attn_args,
+                            (&batch.q, c_q_off),
+                            (&batch.gate, c_q_off),
+                            (&state.kv_k, qs * kv_layer_bytes),
+                            (&state.kv_v, qs * kv_layer_bytes),
+                            (&batch.sel_idxs, 0),
+                            (&batch.part_o, 0),
+                            (&batch.part_ml, 0),
+                            (&batch.attn_gated, c_q_off),
+                        );
+                    }
+                    if c_off + c_len < n_tok {
+                        enc.memory_barrier_with_resources(&[
+                            &batch.idx_scores,
+                            &batch.sel_idxs,
+                            &batch.part_o,
+                            &batch.part_ml,
+                        ]);
+                    }
+                    c_off += c_len;
                 }
             }
         });
@@ -1034,7 +1054,8 @@ fn main() {
                         dtype: desc.moe_gate_dtype,
                         expert_bytes: desc.moe_gate_exp_bytes,
                     };
-                    if (evon_metal::moe::moe_5np_min_n_tok(ctx.chip_profile())..=64)
+                    if (evon_metal::moe::moe_5np_min_n_tok(ctx.chip_profile())
+                        ..=evon_metal::BATCH_MAX)
                         .contains(&(nt as usize))
                         && top_k_exp == 8
                         && n_expert <= 256
@@ -1111,7 +1132,7 @@ fn main() {
                     nt as usize,
                     desc.moe_down_dtype,
                 );
-                if (evon_metal::moe::moe_5np_min_n_tok(ctx.chip_profile())..=64)
+                if (evon_metal::moe::moe_5np_min_n_tok(ctx.chip_profile())..=evon_metal::BATCH_MAX)
                     .contains(&(nt as usize))
                     && top_k_exp == 8
                     && n_expert <= 256

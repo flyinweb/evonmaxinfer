@@ -369,15 +369,63 @@ pub struct MoePipelines {
 }
 
 #[cfg(target_os = "macos")]
-/// 256-byte-aligned disjoint offset inside `moe_grp` (`>= 24576 B`) for the
-/// Stage 2C-5P sort region (`8448..16672`), after the Stage 2C-5N region (`0..8224`),
-/// populated together by fused `kernel_evon_moe_route_sort_5np` (`B<=64`).
-pub const MOE_GRP_5P_OFF: u64 = 8448;
+/// Total `moe_grp` buffer size (`48 KiB = 49,152 B = 12,288 u32s`) for `BATCH_MAX = 128`.
+pub const MOE_GRP_BYTES: u64 = 49_152;
 
 #[cfg(target_os = "macos")]
-/// 256-byte-aligned disjoint offset inside `moe_grp` (`>= 24576 B`) for the
-/// v0.1.28 MMA hot-bucket region (`16896..21024`: `descs[128]` + `pks[512]` + `ind_gu/ind_dn`).
-pub const MOE_GRP_MMA_OFF: u64 = 16_896;
+/// Disjoint offset inside `moe_grp` for `5N` `singles[256]` (`uint4`, `+8,192..+12,288 B`).
+pub const MOE_GRP_5N_SINGLES_OFF: u64 = 8_192;
+
+#[cfg(target_os = "macos")]
+/// Disjoint offset inside `moe_grp` for `5N` `M=2` indirect dispatch args (`+12,288 B`).
+pub const MOE_GRP_5N_IND_P_OFF: u64 = 12_288;
+
+#[cfg(target_os = "macos")]
+/// Disjoint offset inside `moe_grp` for `5N` `M=1` indirect dispatch args (`+12,304 B`).
+pub const MOE_GRP_5N_IND_S_OFF: u64 = 12_304;
+
+#[cfg(target_os = "macos")]
+/// 256-byte-aligned disjoint offset inside `moe_grp` (`48 KiB`) for the
+/// Stage 2C-5P sort region (`12,544..26,912`), after the Stage 2C-5N region (`0..12,320`),
+/// populated together by fused `kernel_evon_moe_route_sort_5np` (`B<=128`).
+pub const MOE_GRP_5P_OFF: u64 = 12_544;
+
+#[cfg(target_os = "macos")]
+/// Relative offset inside the `5P` region for `ed_p[512]` (`uint4`, `+4,096..+12,288 B`).
+pub const MOE_GRP_5P_ED_OFF: u64 = 4_096;
+
+#[cfg(target_os = "macos")]
+/// Relative offset inside the `5P` region for `e1[256]` (`u32`, `+12,288..+13,312 B`).
+pub const MOE_GRP_5P_E1_OFF: u64 = 12_288;
+
+#[cfg(target_os = "macos")]
+/// Relative offset inside the `5P` region for `p1[256]` (`u32`, `+13,312..+14,336 B`).
+pub const MOE_GRP_5P_P1_OFF: u64 = 13_312;
+
+#[cfg(target_os = "macos")]
+/// Relative offset inside the `5P` region for hot `M=2` indirect dispatch args (`+14,336 B`).
+pub const MOE_GRP_5P_IND_HOT_OFF: u64 = 14_336;
+
+#[cfg(target_os = "macos")]
+/// Relative offset inside the `5P` region for `M=1` indirect dispatch args (`+14,352 B`).
+pub const MOE_GRP_5P_IND_M1_OFF: u64 = 14_352;
+
+#[cfg(target_os = "macos")]
+/// 256-byte-aligned disjoint offset inside `moe_grp` (`48 KiB`) for the
+/// v0.1.28/v0.1.30 MMA hot-bucket region (`27,136..35,360`: `descs[256]` + `pks[1024]` + `ind_gu/ind_dn`).
+pub const MOE_GRP_MMA_OFF: u64 = 27_136;
+
+#[cfg(target_os = "macos")]
+/// Relative offset inside the `MMA` region for `mma_pks[1024]` (`u32`, `+4,096..+8,192 B`).
+pub const MOE_GRP_MMA_PKS_OFF: u64 = 4_096;
+
+#[cfg(target_os = "macos")]
+/// Relative offset inside the `MMA` region for GU indirect dispatch args (`+8,192 B`).
+pub const MOE_GRP_MMA_IND_GU_OFF: u64 = 8_192;
+
+#[cfg(target_os = "macos")]
+/// Relative offset inside the `MMA` region for DN indirect dispatch args (`+8,208 B`).
+pub const MOE_GRP_MMA_IND_DN_OFF: u64 = 8_208;
 
 #[cfg(target_os = "macos")]
 impl MoePipelines {
@@ -465,9 +513,9 @@ impl MoePipelines {
         })
     }
 
-    /// Stage 2C-5N/5P/v0.1.4/v0.1.28: Encodes fused top-8 routing + unified `5N`/`5P`/`MMA` sort
-    /// into disjoint 256B-aligned regions `moe_grp[0..8224]` (`5N`), `moe_grp[8448..16672]` (`5P`),
-    /// and `moe_grp[16896..21024]` (`MMA` hot buckets `c>=6`).
+    /// Stage 2C-5N/5P/v0.1.4/v0.1.28/v0.1.30: Encodes fused top-8 routing + unified `5N`/`5P`/`MMA` sort
+    /// into disjoint 256B-aligned regions `moe_grp[0..12320]` (`5N`), `moe_grp[12544..26912]` (`5P`),
+    /// and `moe_grp[27136..35360]` (`MMA` hot buckets `c>=6`) for `n_tok = 1..=128`.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_route_sort_5np_mma(
         &self,
@@ -483,8 +531,8 @@ impl MoePipelines {
         split_gu_mma: bool,
         split_dn_mma: bool,
     ) {
-        debug_assert!((1..=64).contains(&n_tok) && top_k == 8 && n_expert <= 256);
-        debug_assert!(moe_grp.length() >= MOE_GRP_MMA_OFF + 4128);
+        debug_assert!((1..=128).contains(&n_tok) && top_k == 8 && n_expert <= 256);
+        debug_assert!(moe_grp.length() >= MOE_GRP_MMA_OFF + 8_224);
         let flags = u32::from(from_exp_ids)
             | (u32::from(split_gu_mma) << 1)
             | (u32::from(split_dn_mma) << 2);
@@ -546,7 +594,7 @@ impl MoePipelines {
         use_mma: bool,
     ) {
         debug_assert!(args.top_k == 8 && matches!(args.dtype, 16 | 19 | 29));
-        debug_assert!(moe_grp.length() >= 8224);
+        debug_assert!(moe_grp.length() >= 12_320);
 
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -565,7 +613,7 @@ impl MoePipelines {
             expert_bytes: args.expert_bytes,
         };
         if use_mma && args.dtype == 16 {
-            debug_assert!(moe_grp.length() >= MOE_GRP_MMA_OFF + 4128);
+            debug_assert!(moe_grp.length() >= MOE_GRP_MMA_OFF + 8_224);
             enc.set_compute_pipeline_state(&self.gu_iq2_xxs_mma_32x8);
             enc.set_bytes(
                 0,
@@ -576,12 +624,12 @@ impl MoePipelines {
             enc.set_buffer(2, Some(w_up.0), w_up.1);
             enc.set_buffer(3, Some(mixed_in.0), mixed_in.1);
             enc.set_buffer(4, Some(moe_grp), MOE_GRP_MMA_OFF);
-            enc.set_buffer(5, Some(moe_grp), MOE_GRP_MMA_OFF + 2048);
+            enc.set_buffer(5, Some(moe_grp), MOE_GRP_MMA_OFF + MOE_GRP_MMA_PKS_OFF);
             enc.set_buffer(6, Some(moe_mid_out.0), moe_mid_out.1);
             enc.set_buffer(7, Some(&self.iq2xxs_lut_u4_buf), 0);
             enc.dispatch_thread_groups_indirect(
                 moe_grp,
-                MOE_GRP_MMA_OFF + 4096,
+                MOE_GRP_MMA_OFF + MOE_GRP_MMA_IND_GU_OFF,
                 MTLSize::new(128, 1, 1),
             );
         }
@@ -590,7 +638,10 @@ impl MoePipelines {
             19 => (&self.gu_iq1_s_m2_5o, &self.gu_iq1_s_m1_5o, false),
             _ => (&self.gu_iq1_m_m2_5n, &self.gu_iq1_m_m1_5n, false),
         };
-        for (pso, work_off, ind_off) in [(p_m2, 0u64, 8192u64), (p_m1, 4096u64, 8208u64)] {
+        for (pso, work_off, ind_off) in [
+            (p_m2, 0u64, MOE_GRP_5N_IND_P_OFF),
+            (p_m1, MOE_GRP_5N_SINGLES_OFF, MOE_GRP_5N_IND_S_OFF),
+        ] {
             enc.set_compute_pipeline_state(pso);
             enc.set_bytes(
                 0,
@@ -635,8 +686,8 @@ impl MoePipelines {
     }
 
     /// Stage 2C-5N: Encodes fused `5N`/`5P` sort (`from_exp_ids = true`) + split `M=2`/`M=1`
-    /// gate+up+SiLU for `IQ2_XXS` (16), `IQ1_S` (19), and `IQ1_M` (29) at `n_tok = 24..=64,
-    /// top_k = 8, n_expert <= 256`. Requires `moe_grp >= 24576 B` (`5N`: `0..8224`, `5P`: `8448..16672`).
+    /// gate+up+SiLU for `IQ2_XXS` (16), `IQ1_S` (19), and `IQ1_M` (29) at `n_tok = 24..=128,
+    /// top_k = 8, n_expert <= 256`. Requires `moe_grp >= MOE_GRP_BYTES` (`48 KiB`).
     #[allow(clippy::too_many_arguments)]
     pub fn encode_gate_up_silu_split_m12_5n_batch(
         &self,
@@ -650,7 +701,7 @@ impl MoePipelines {
         moe_mid_out: (&BufferRef, u64),
         n_tok: u32,
     ) {
-        let use_mma = n_tok == 64 && args.dtype == 16;
+        let use_mma = n_tok == crate::BATCH_MAX as u32 && args.dtype == 16;
         self.encode_route_sort_5np_mma(
             enc, exp_ids, exp_ids, exp_ids, moe_grp, n_tok, args.top_k, 256, true, use_mma, false,
         );
@@ -686,13 +737,13 @@ impl MoePipelines {
         use_mma: bool,
     ) {
         debug_assert!(
-            (1..=64).contains(&n_tok)
+            (1..=128).contains(&n_tok)
                 && args.k == 512
                 && args.top_k == 8
                 && matches!(args.dtype, 16 | 17)
                 && args.has_shexp == 1
         );
-        debug_assert!(moe_grp_off.is_multiple_of(256) && moe_grp.length() >= moe_grp_off + 8224);
+        debug_assert!(moe_grp_off.is_multiple_of(256) && moe_grp.length() >= moe_grp_off + 14_368);
         debug_assert!(part_out.length() >= u64::from(n_tok) * 8 * u64::from(args.n) * 4);
 
         #[repr(C)]
@@ -712,7 +763,7 @@ impl MoePipelines {
             expert_bytes: args.expert_bytes,
         };
         if use_mma && args.dtype == 16 {
-            debug_assert!(moe_grp.length() >= MOE_GRP_MMA_OFF + 4128);
+            debug_assert!(moe_grp.length() >= MOE_GRP_MMA_OFF + 8_224);
             enc.set_compute_pipeline_state(&self.dn_iq2_xxs_mma_32x8);
             enc.set_bytes(
                 0,
@@ -722,13 +773,13 @@ impl MoePipelines {
             enc.set_buffer(1, Some(w_down.0), w_down.1);
             enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
             enc.set_buffer(3, Some(moe_grp), MOE_GRP_MMA_OFF);
-            enc.set_buffer(4, Some(moe_grp), MOE_GRP_MMA_OFF + 2048);
+            enc.set_buffer(4, Some(moe_grp), MOE_GRP_MMA_OFF + MOE_GRP_MMA_PKS_OFF);
             enc.set_buffer(5, Some(exp_w.0), exp_w.1);
             enc.set_buffer(6, Some(part_out), 0);
             enc.set_buffer(7, Some(&self.iq2xxs_lut_u4_buf), 0);
             enc.dispatch_thread_groups_indirect(
                 moe_grp,
-                MOE_GRP_MMA_OFF + 4112,
+                MOE_GRP_MMA_OFF + MOE_GRP_MMA_IND_DN_OFF,
                 MTLSize::new(128, 1, 1),
             );
         }
@@ -753,12 +804,16 @@ impl MoePipelines {
         );
         enc.set_buffer(1, Some(w_down.0), w_down.1);
         enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
-        enc.set_buffer(3, Some(moe_grp), moe_grp_off + 2048);
+        enc.set_buffer(3, Some(moe_grp), moe_grp_off + MOE_GRP_5P_ED_OFF);
         enc.set_buffer(4, Some(moe_grp), moe_grp_off);
         enc.set_buffer(5, Some(exp_w.0), exp_w.1);
         enc.set_buffer(6, Some(part_out), 0);
         enc.set_buffer(7, Some(lut_buf), 0);
-        enc.dispatch_thread_groups_indirect(moe_grp, moe_grp_off + 8192, MTLSize::new(128, 1, 1));
+        enc.dispatch_thread_groups_indirect(
+            moe_grp,
+            moe_grp_off + MOE_GRP_5P_IND_HOT_OFF,
+            MTLSize::new(128, 1, 1),
+        );
 
         enc.set_compute_pipeline_state(p_m1);
         enc.set_bytes(
@@ -768,12 +823,16 @@ impl MoePipelines {
         );
         enc.set_buffer(1, Some(w_down.0), w_down.1);
         enc.set_buffer(2, Some(moe_mid.0), moe_mid.1);
-        enc.set_buffer(3, Some(moe_grp), moe_grp_off + 6144);
-        enc.set_buffer(4, Some(moe_grp), moe_grp_off + 7168);
+        enc.set_buffer(3, Some(moe_grp), moe_grp_off + MOE_GRP_5P_E1_OFF);
+        enc.set_buffer(4, Some(moe_grp), moe_grp_off + MOE_GRP_5P_P1_OFF);
         enc.set_buffer(5, Some(exp_w.0), exp_w.1);
         enc.set_buffer(6, Some(part_out), 0);
         enc.set_buffer(7, Some(lut_buf), 0);
-        enc.dispatch_thread_groups_indirect(moe_grp, moe_grp_off + 8208, MTLSize::new(128, 1, 1));
+        enc.dispatch_thread_groups_indirect(
+            moe_grp,
+            moe_grp_off + MOE_GRP_5P_IND_M1_OFF,
+            MTLSize::new(128, 1, 1),
+        );
 
         enc.memory_barrier_with_resources(&[part_out]);
         let n_embd = args.n;
@@ -841,7 +900,7 @@ impl MoePipelines {
         blk_out: (&BufferRef, u64),
         n_tok: u32,
     ) {
-        let use_mma = n_tok == 64 && args.dtype == 16;
+        let use_mma = n_tok == crate::BATCH_MAX as u32 && args.dtype == 16;
         self.encode_route_sort_5np_mma(
             enc, exp_ids, exp_ids, exp_ids, moe_grp, n_tok, args.top_k, 256, true, false, use_mma,
         );
@@ -2210,7 +2269,7 @@ mod tests {
             dev.new_buffer_with_data(v.as_ptr().cast(), nb as u64, opts)
         };
         let x = fill_f32(&mut seed, 32 * 2048);
-        let moe_grp = dev.new_buffer(6144 * 4, opts);
+        let moe_grp = dev.new_buffer(MOE_GRP_BYTES, opts);
         let mid_r = dev.new_buffer((32 * top_k * n_ff * 4) as u64, opts);
         let mid_a = dev.new_buffer((32 * top_k * n_ff * 4) as u64, opts);
         for (dt, bb, var_ref) in [
@@ -2345,7 +2404,7 @@ mod tests {
         let moe_mid_in = fill_f32(&mut seed, 64 * top_k * n_ff);
         let exp_w = fill_f32(&mut seed, 64 * 16);
         let shexp = fill_f32(&mut seed, 64 * n_embd);
-        let moe_grp = dev.new_buffer(6144 * 4, opts);
+        let moe_grp = dev.new_buffer(MOE_GRP_BYTES, opts);
         let part_out = dev.new_buffer((64 * 8 * n_embd * 4) as u64, opts);
         let mid_r = dev.new_buffer((64 * top_k * n_ff * 4) as u64, opts);
         let mid_a = dev.new_buffer((64 * top_k * n_ff * 4) as u64, opts);
@@ -2743,8 +2802,8 @@ mod tests {
         let rl = dev.new_buffer_with_data(rl_v.as_ptr().cast(), (rl_v.len() * 4) as u64, opts);
         let exp_ids = dev.new_buffer((nt * 16 * 4) as u64, opts);
         let exp_w = dev.new_buffer((nt * 16 * 4) as u64, opts);
-        let grp_r = dev.new_buffer(6144 * 4, opts);
-        let grp_m = dev.new_buffer(6144 * 4, opts);
+        let grp_r = dev.new_buffer(MOE_GRP_BYTES, opts);
+        let grp_m = dev.new_buffer(MOE_GRP_BYTES, opts);
         let mid_r = dev.new_buffer((nt * top_k * n_ff * 4) as u64, opts);
         let mid_m = dev.new_buffer((nt * top_k * n_ff * 4) as u64, opts);
         let part_r = dev.new_buffer((nt * top_k * n_embd * 4) as u64, opts);
@@ -2867,8 +2926,11 @@ mod tests {
             cb.wait_until_completed();
 
             unsafe {
-                let gm = std::slice::from_raw_parts(grp_m.contents().cast::<u32>(), 6144);
-                let tot_mma = gm[(MOE_GRP_MMA_OFF as usize / 4) + 1024 + 1];
+                let gm = std::slice::from_raw_parts(
+                    grp_m.contents().cast::<u32>(),
+                    (MOE_GRP_BYTES / 4) as usize,
+                );
+                let tot_mma = gm[((MOE_GRP_MMA_OFF + MOE_GRP_MMA_IND_GU_OFF) as usize / 4) + 1];
                 assert!(tot_mma > 0, "expected hot MMA buckets c>=6, got 0");
                 let check = |lbl: &str,
                              a: &metal::BufferRef,
@@ -2963,6 +3025,512 @@ mod tests {
                     d_gu + d_dn,
                     0,
                     "non-deterministic MMA sort/dispatch at rep={rep}: d_gu={d_gu} d_dn={d_dn}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn v0130_b128_route_sort_5np_mma_parity_and_boundaries() {
+        let ctx = crate::EvonMetalContext::new().expect("metal ctx");
+        let dev = ctx.device();
+        let moe = ctx.moe();
+        let opts = metal::MTLResourceOptions::StorageModeShared;
+        let (n_embd, n_ff, top_k, n_exp) = (2048usize, 512usize, 8usize, 256usize);
+        let eb_gu = (n_ff * (n_embd / 256) * 66) as u64;
+        let eb_dn = (n_embd * (n_ff / 256) * 66) as u64;
+
+        let mut seed = 0x2030_51A7_9911_0033u64;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let fill_f32 = |s: &mut u64, n: usize| {
+            let mut v = vec![0.0f32; n];
+            for x in &mut v {
+                *x = (((next_u64(s) >> 40) as f32) / (1u64 << 24) as f32) - 0.5;
+            }
+            dev.new_buffer_with_data(v.as_ptr().cast(), (n * 4) as u64, opts)
+        };
+        let fill_iq2 = |s: &mut u64, nb: usize| {
+            let mut v = vec![0u8; nb];
+            for (i, b) in v.iter_mut().enumerate() {
+                *b = if i % 66 == 0 {
+                    0x00
+                } else if i % 66 == 1 {
+                    0x14
+                } else {
+                    (next_u64(s) >> 32) as u8
+                };
+            }
+            dev.new_buffer_with_data(v.as_ptr().cast(), nb as u64, opts)
+        };
+
+        let mixed = fill_f32(&mut seed, 128 * n_embd);
+        let shexp = fill_f32(&mut seed, 128 * n_embd);
+        let wg = fill_iq2(&mut seed, n_exp * eb_gu as usize);
+        let wu = fill_iq2(&mut seed, n_exp * eb_gu as usize);
+        let wd = fill_iq2(&mut seed, n_exp * eb_dn as usize);
+        let exp_ids = dev.new_buffer((128 * 16 * 4) as u64, opts);
+        let exp_w = dev.new_buffer((128 * 16 * 4) as u64, opts);
+        let grp_r = dev.new_buffer(MOE_GRP_BYTES, opts);
+        let grp_m = dev.new_buffer(MOE_GRP_BYTES, opts);
+        let mid_r = dev.new_buffer((128 * top_k * n_ff * 4) as u64, opts);
+        let mid_m = dev.new_buffer((128 * top_k * n_ff * 4) as u64, opts);
+        let part_r = dev.new_buffer((128 * top_k * n_embd * 4) as u64, opts);
+        let part_m = dev.new_buffer((128 * top_k * n_embd * 4) as u64, opts);
+        let out_r = dev.new_buffer((128 * n_embd * 4) as u64, opts);
+        let out_m = dev.new_buffer((128 * n_embd * 4) as u64, opts);
+
+        let gu_args = MoeGateUpArgs {
+            k: n_embd as u32,
+            n_ff: n_ff as u32,
+            top_k: top_k as u32,
+            dtype: 16,
+            expert_bytes: eb_gu,
+        };
+        let dn_args = MoeDownMergeArgs {
+            k: n_ff as u32,
+            n: n_embd as u32,
+            top_k: top_k as u32,
+            dtype: 16,
+            has_shexp: 1,
+            _pad: 0,
+            expert_bytes: eb_dn,
+        };
+
+        let mut run_case = |nt: usize, mode: &str| {
+            // Build deterministic router logits (skewed zipf or degenerate all-expert-7).
+            let mut rl_v = vec![0.0f32; nt * n_exp];
+            for b in 0..nt {
+                for e in 0..n_exp {
+                    let s = next_u64(&mut seed);
+                    rl_v[b * n_exp + e] = match mode {
+                        "degenerate" => {
+                            if e == 7 || (e < 8 && e != 7) {
+                                100.0 - (e as f32) * 0.01
+                            } else {
+                                -100.0
+                            }
+                        }
+                        "single_hot" => {
+                            if e < 8 {
+                                10.0 - (e as f32) * 0.01
+                            } else {
+                                -50.0
+                            }
+                        }
+                        _ => {
+                            let bias = if e < 12 {
+                                4.0
+                            } else if e < 48 {
+                                1.5
+                            } else {
+                                0.0
+                            };
+                            bias + ((s >> 40) as f32) / (1u64 << 24) as f32
+                        }
+                    };
+                }
+            }
+            let rl = dev.new_buffer_with_data(rl_v.as_ptr().cast(), (rl_v.len() * 4) as u64, opts);
+
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            // Scalar reference via from_exp_ids=false, split_mma=false.
+            moe.encode_route_sort_5np_mma(
+                enc,
+                (&rl, 0),
+                (&exp_ids, 0),
+                (&exp_w, 0),
+                &grp_r,
+                nt as u32,
+                top_k as u32,
+                n_exp as u32,
+                false,
+                false,
+                false,
+            );
+            enc.memory_barrier_with_resources(&[&grp_r, &exp_w]);
+            moe.encode_gate_up_silu_split_m12_5n_presorted_mma_batch(
+                enc,
+                &gu_args,
+                (&wg, 0),
+                (&wu, 0),
+                (&mixed, 0),
+                &grp_r,
+                (&mid_r, 0),
+                false,
+            );
+            enc.memory_barrier_with_resources(&[&mid_r]);
+            moe.encode_down_merge_cap_5p_presorted_mma_batch(
+                enc,
+                &dn_args,
+                (&wd, 0),
+                (&mid_r, 0),
+                (&exp_w, 0),
+                &grp_r,
+                MOE_GRP_5P_OFF,
+                &part_r,
+                (&shexp, 0),
+                (&out_r, 0),
+                nt as u32,
+                false,
+            );
+
+            // MMA path (split_gu=true, split_dn=true).
+            moe.encode_route_sort_5np_mma(
+                enc,
+                (&rl, 0),
+                (&exp_ids, 0),
+                (&exp_w, 0),
+                &grp_m,
+                nt as u32,
+                top_k as u32,
+                n_exp as u32,
+                false,
+                true,
+                true,
+            );
+            enc.memory_barrier_with_resources(&[&grp_m, &exp_w]);
+            moe.encode_gate_up_silu_split_m12_5n_presorted_mma_batch(
+                enc,
+                &gu_args,
+                (&wg, 0),
+                (&wu, 0),
+                (&mixed, 0),
+                &grp_m,
+                (&mid_m, 0),
+                true,
+            );
+            enc.memory_barrier_with_resources(&[&mid_m]);
+            moe.encode_down_merge_cap_5p_presorted_mma_batch(
+                enc,
+                &dn_args,
+                (&wd, 0),
+                (&mid_m, 0),
+                (&exp_w, 0),
+                &grp_m,
+                MOE_GRP_5P_OFF,
+                &part_m,
+                (&shexp, 0),
+                (&out_m, 0),
+                nt as u32,
+                true,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+
+            unsafe {
+                let gm = std::slice::from_raw_parts(
+                    grp_m.contents().cast::<u32>(),
+                    (MOE_GRP_BYTES / 4) as usize,
+                );
+                let tot_mma = gm[((MOE_GRP_MMA_OFF + MOE_GRP_MMA_IND_GU_OFF) as usize / 4) + 1];
+                assert!(
+                    tot_mma > 0 && tot_mma <= 256,
+                    "nt={nt} {mode}: tot_mma={tot_mma}"
+                );
+                let tot_ed = gm[((MOE_GRP_5P_OFF + MOE_GRP_5P_IND_HOT_OFF) as usize / 4) + 1];
+                assert!(tot_ed <= 512, "nt={nt} {mode}: tot_ed={tot_ed}");
+                for (lbl, a, b, n) in [
+                    ("gu", &mid_r, &mid_m, nt * top_k * n_ff),
+                    ("dn", &out_r, &out_m, nt * n_embd),
+                ] {
+                    let sa = std::slice::from_raw_parts(a.contents().cast::<f32>(), n);
+                    let sb = std::slice::from_raw_parts(b.contents().cast::<f32>(), n);
+                    let mut ma = 0.0f32;
+                    let mut mr = 0.0f32;
+                    let mut mv = 0.0f32;
+                    for (&x, &y) in sa.iter().zip(sb.iter()) {
+                        assert!(
+                            x.is_finite() && y.is_finite(),
+                            "nt={nt} {mode} {lbl} non-finite"
+                        );
+                        let diff = (x - y).abs();
+                        ma = ma.max(diff);
+                        mr = mr.max(diff / x.abs().max(y.abs()).max(1.0));
+                        mv = mv.max(x.abs().max(y.abs()));
+                    }
+                    assert!(
+                        mr < 1e-4 && ma < 1e-3,
+                        "nt={nt} {mode} {lbl} max_rel={mr:.3e} max_abs={ma:.3e} max_val={mv:.3e}"
+                    );
+                }
+            }
+            rl
+        };
+
+        for nt in [65usize, 97, 127, 128] {
+            let _ = run_case(nt, "zipf");
+        }
+        // True c=1024 degenerate single-expert stress via from_exp_ids=true (scalar db==0 + MMA).
+        let degen_ids_v = {
+            let mut v = vec![0u32; 128 * 16];
+            for b in 0..128usize {
+                for s in 0..top_k {
+                    v[b * 16 + s] = 7u32;
+                }
+            }
+            v
+        };
+        let degen_ids = dev.new_buffer_with_data(
+            degen_ids_v.as_ptr().cast(),
+            (degen_ids_v.len() * 4) as u64,
+            opts,
+        );
+        let degen_w_v = vec![0.125f32; 128 * 16];
+        let degen_w = dev.new_buffer_with_data(
+            degen_w_v.as_ptr().cast(),
+            (degen_w_v.len() * 4) as u64,
+            opts,
+        );
+        let cb = ctx.queue().new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        moe.encode_route_sort_5np_mma(
+            enc,
+            (&degen_ids, 0),
+            (&degen_ids, 0),
+            (&degen_w, 0),
+            &grp_r,
+            128,
+            8,
+            256,
+            true,
+            false,
+            false,
+        );
+        enc.memory_barrier_with_resources(&[&grp_r]);
+        moe.encode_gate_up_silu_split_m12_5n_presorted_mma_batch(
+            enc,
+            &gu_args,
+            (&wg, 0),
+            (&wu, 0),
+            (&mixed, 0),
+            &grp_r,
+            (&mid_r, 0),
+            false,
+        );
+        enc.memory_barrier_with_resources(&[&mid_r]);
+        moe.encode_down_merge_cap_5p_presorted_mma_batch(
+            enc,
+            &dn_args,
+            (&wd, 0),
+            (&mid_r, 0),
+            (&degen_w, 0),
+            &grp_r,
+            MOE_GRP_5P_OFF,
+            &part_r,
+            (&shexp, 0),
+            (&out_r, 0),
+            128,
+            false,
+        );
+        // Second scalar run with precomputed path vs encode_gate_up_silu_split_m12_5n_batch
+        moe.encode_route_sort_5np_mma(
+            enc,
+            (&degen_ids, 0),
+            (&degen_ids, 0),
+            (&degen_w, 0),
+            &grp_m,
+            128,
+            8,
+            256,
+            true,
+            true,
+            true,
+        );
+        enc.memory_barrier_with_resources(&[&grp_m]);
+        moe.encode_gate_up_silu_split_m12_5n_presorted_mma_batch(
+            enc,
+            &gu_args,
+            (&wg, 0),
+            (&wu, 0),
+            (&mixed, 0),
+            &grp_m,
+            (&mid_m, 0),
+            true,
+        );
+        enc.memory_barrier_with_resources(&[&mid_m]);
+        moe.encode_down_merge_cap_5p_presorted_mma_batch(
+            enc,
+            &dn_args,
+            (&wd, 0),
+            (&mid_m, 0),
+            (&degen_w, 0),
+            &grp_m,
+            MOE_GRP_5P_OFF,
+            &part_m,
+            (&shexp, 0),
+            (&out_m, 0),
+            128,
+            true,
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        unsafe {
+            let gm = std::slice::from_raw_parts(
+                grp_m.contents().cast::<u32>(),
+                (MOE_GRP_BYTES / 4) as usize,
+            );
+            let tot_mma = gm[((MOE_GRP_MMA_OFF + MOE_GRP_MMA_IND_GU_OFF) as usize / 4) + 1];
+            assert_eq!(
+                tot_mma, 128,
+                "c=1024 degenerate must emit exactly 128 MMA tiles"
+            );
+            for (lbl, a, b, n) in [
+                ("degen_gu", &mid_r, &mid_m, 128 * top_k * n_ff),
+                ("degen_dn", &out_r, &out_m, 128 * n_embd),
+            ] {
+                let sa = std::slice::from_raw_parts(a.contents().cast::<f32>(), n);
+                let sb = std::slice::from_raw_parts(b.contents().cast::<f32>(), n);
+                let mut ma = 0.0f32;
+                let mut mr = 0.0f32;
+                let mut mv = 0.0f32;
+                for (&x, &y) in sa.iter().zip(sb.iter()) {
+                    assert!(x.is_finite() && y.is_finite(), "{lbl} non-finite");
+                    let diff = (x - y).abs();
+                    ma = ma.max(diff);
+                    mr = mr.max(diff / x.abs().max(y.abs()).max(1.0));
+                    mv = mv.max(x.abs().max(y.abs()));
+                }
+                assert!(
+                    mr < 1e-4 && ma < 1e-3,
+                    "{lbl} max_rel={mr:.3e} max_abs={ma:.3e} max_val={mv:.3e}"
+                );
+            }
+        }
+
+        // Exact scalar db==0 across nt=65,97,127,128 vs encode_gate_up_silu_iq2_algsgn_batch
+        for nt in [65usize, 97, 127, 128] {
+            let mut ids_v = vec![0u32; nt * 16];
+            for b in 0..nt {
+                for s in 0..top_k {
+                    ids_v[b * 16 + s] = ((b * 17 + s * 31) % n_exp) as u32;
+                }
+            }
+            let ids =
+                dev.new_buffer_with_data(ids_v.as_ptr().cast(), (ids_v.len() * 4) as u64, opts);
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            moe.encode_gate_up_silu_iq2_algsgn_batch(
+                enc,
+                "pre_sp_r32",
+                &gu_args,
+                (&wg, 0),
+                (&wu, 0),
+                (&mixed, 0),
+                (&ids, 0),
+                (&mid_r, 0),
+                nt as u32,
+                38,
+            );
+            moe.encode_route_sort_5np_mma(
+                enc,
+                (&ids, 0),
+                (&ids, 0),
+                (&degen_w, 0),
+                &grp_m,
+                nt as u32,
+                8,
+                256,
+                true,
+                false,
+                false,
+            );
+            enc.memory_barrier_with_resources(&[&grp_m]);
+            moe.encode_gate_up_silu_split_m12_5n_presorted_mma_batch(
+                enc,
+                &gu_args,
+                (&wg, 0),
+                (&wu, 0),
+                (&mixed, 0),
+                &grp_m,
+                (&mid_m, 0),
+                false,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            unsafe {
+                let sa =
+                    std::slice::from_raw_parts(mid_r.contents().cast::<u32>(), nt * top_k * n_ff);
+                let sb =
+                    std::slice::from_raw_parts(mid_m.contents().cast::<u32>(), nt * top_k * n_ff);
+                let db = sa.iter().zip(sb.iter()).filter(|(a, b)| a != b).count();
+                assert_eq!(db, 0, "B={nt} scalar 5N GU vs pre_sp_r32 db={db}");
+            }
+        }
+
+        // 50x determinism at nt=128
+        let rl_det = run_case(128, "single_hot");
+        let run_mma128 = |mid_buf: &metal::BufferRef, out_buf: &metal::BufferRef| {
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            moe.encode_route_sort_5np_mma(
+                enc,
+                (&rl_det, 0),
+                (&exp_ids, 0),
+                (&exp_w, 0),
+                &grp_m,
+                128,
+                8,
+                256,
+                false,
+                true,
+                true,
+            );
+            enc.memory_barrier_with_resources(&[&grp_m, &exp_w]);
+            moe.encode_gate_up_silu_split_m12_5n_presorted_mma_batch(
+                enc,
+                &gu_args,
+                (&wg, 0),
+                (&wu, 0),
+                (&mixed, 0),
+                &grp_m,
+                (mid_buf, 0),
+                true,
+            );
+            enc.memory_barrier_with_resources(&[mid_buf]);
+            moe.encode_down_merge_cap_5p_presorted_mma_batch(
+                enc,
+                &dn_args,
+                (&wd, 0),
+                (mid_buf, 0),
+                (&exp_w, 0),
+                &grp_m,
+                MOE_GRP_5P_OFF,
+                &part_m,
+                (&shexp, 0),
+                (out_buf, 0),
+                128,
+                true,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+        };
+        run_mma128(&mid_r, &out_r);
+        for rep in 1..50 {
+            run_mma128(&mid_m, &out_m);
+            unsafe {
+                let mr =
+                    std::slice::from_raw_parts(mid_r.contents().cast::<u32>(), 128 * top_k * n_ff);
+                let mm =
+                    std::slice::from_raw_parts(mid_m.contents().cast::<u32>(), 128 * top_k * n_ff);
+                let or_ = std::slice::from_raw_parts(out_r.contents().cast::<u32>(), 128 * n_embd);
+                let om = std::slice::from_raw_parts(out_m.contents().cast::<u32>(), 128 * n_embd);
+                let d_gu = mr.iter().zip(mm.iter()).filter(|(a, b)| a != b).count();
+                let d_dn = or_.iter().zip(om.iter()).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    d_gu + d_dn,
+                    0,
+                    "B=128 non-deterministic rep={rep}: d_gu={d_gu} d_dn={d_dn}"
                 );
             }
         }
