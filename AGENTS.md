@@ -67,16 +67,16 @@ docs/
 ├── TTFT_FRAMEWORK.md  # Open <2s cold-session TTFT framework design & extension guide
 └── CICD_MIGRATION.md  # Self-hosted M2 Max macOS + Linux Tart VM runner setup & security hardening
 experiments/
-├── manifest.json  # Machine-readable index of dual-host v0.1.28 metrics, gates, and JSON artifacts
+├── manifest.json  # Machine-readable index of dual-host v0.1.29 metrics, gates, and JSON artifacts
 ├── data/          # Sanitized reproducible benchmark & qualification JSON/JSONL records
 ├── scripts/       # Historical Wave 0–9 Python evaluation & parity scripts (preserved for archive)
-└── REPORT.md      # Pure-Rust dual-host v0.1.28 report + Historical Waves 0–9 M1 Max archive
+└── REPORT.md      # Pure-Rust dual-host v0.1.29 report + Historical Waves 0–9 M1 Max archive
 ```
 
 ## How to Add or Modify a Metal Kernel (Required Checklist)
 
 1. Keep exact CPU reference math in `crates/evon-core/src/ops.rs` (or `iq.rs`/`qwen4.rs`).
-2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/` (`BATCH_MAX=64`, `198` live PSOs as of `v0.1.28`: `Batch=79, Moe=45, QsaPle=52, Mega=11, Persistent=3, Context=8`; preserve `ChipProfile::{M2Max38c, M1Pro14c}` specialization).
+2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/` (`BATCH_MAX=64`, `199` live PSOs as of `v0.1.29`: `Batch=80, Moe=45, QsaPle=52, Mega=11, Persistent=3, Context=8`; preserve `ChipProfile::{M2Max38c, M1Pro14c}` specialization).
    - `LAW-053`: `IQ2_XXS` `32x8` single-buffered 16B-aligned `float4` MoE MMA (`c>=6`) runs strictly on full `n_tok == 64` chunks; `hc_down Q8_0 bt32` is enabled strictly on `ChipProfile::M1Pro14c` (`M2Max38c` retains `bt16` to avoid 38c tail-wave starvation).
    - `LAW-054`: Hybrid MMA/scalar MoE route-sort must use zero-atomic deterministic SIMD stable scatter (`ushort sg_cnt[16][256]`, `MOE_GRP_MMA_OFF=16896`) to preserve `db == 0` TTFT prefix-cache bit-exactness.
 3. Update the Rust launcher in `crates/evon-metal/src/` keeping non-macOS Linux CI compilation clean via `#[cfg(target_os = "macos")]`.
