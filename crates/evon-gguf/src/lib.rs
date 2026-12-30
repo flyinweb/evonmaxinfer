@@ -9,6 +9,7 @@ pub use meta::Qwen4GgufMeta;
 pub use parser::{GgufFile, GgufMetadataValue, GgufTensorInfo};
 pub use ple::{
     qwen4_ple_ngram_hashes, qwen4_ple_ngram_hashes_multimodal, EngramPleCache, PleCacheStats,
+    DEFAULT_PREAD_WORKERS, PARALLEL_PREAD_MIN_MISSES,
 };
 pub use tokenizer::{
     pretokenize_qwen4, render_qwen4_chat_prompt, ChatTemplateMessage, ChatTemplateTool,

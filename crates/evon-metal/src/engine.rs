@@ -1650,9 +1650,9 @@ mod macos {
                     self.slot_histories[0].push(tok as i32);
                 }
                 self.batch.write_token_ids_slot(slot, chunk);
-                for b in 0..nb {
-                    let pe = self.gather_ple(off + b)?;
-                    self.batch.write_ple_emb_slot(slot, b, &pe);
+                let ple_batch = self.gather_ple_batch_slot0(off, nb)?;
+                for (b, pe) in ple_batch.iter().enumerate() {
+                    self.batch.write_ple_emb_slot(slot, b, pe);
                 }
                 let cb = self.ctx.queue().new_command_buffer();
                 let enc =
@@ -1900,13 +1900,66 @@ mod macos {
                 &meta.ple_head_offsets,
                 meta.ple_heads_per_ngram,
             );
+            let row_ids: Vec<usize> = ids.iter().map(|&r| r as usize).collect();
+            ple_cache.prefetch_rows_parallel(&row_ids, evon_gguf::DEFAULT_PREAD_WORKERS)?;
             let mut out = vec![0.0f32; meta.n_embd];
-            for (h, &rid) in ids.iter().enumerate() {
-                let raw = ple_cache.get_row(rid as usize)?;
+            for (h, &rid) in row_ids.iter().enumerate() {
+                let raw = ple_cache
+                    .peek_row(rid)
+                    .ok_or_else(|| MetalError::Runtime("ple row missing after prefetch".into()))?;
                 let dst = &mut out[h * meta.ple_head_dim..(h + 1) * meta.ple_head_dim];
                 dequantize_iq4_nl_row(raw, dst)?;
             }
             Ok(out)
+        }
+
+        fn gather_ple_batch_slot0(
+            &mut self,
+            start_pos: usize,
+            count: usize,
+        ) -> Result<Vec<Vec<f32>>, MetalError> {
+            if count <= 1 {
+                return if count == 0 {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![self.gather_ple(start_pos)?])
+                };
+            }
+            let h_per_tok = self.meta.ple_head_offsets.len();
+            let mut all_ids: Vec<usize> = Vec::with_capacity(count * h_per_tok);
+            let mut per_tok_lens: Vec<usize> = Vec::with_capacity(count);
+            for i in 0..count {
+                let ids = qwen4_ple_ngram_hashes(
+                    &self.slot_histories[0],
+                    start_pos + i,
+                    self.meta.ple_eos_token_id,
+                    &self.meta.ple_layer_multipliers,
+                    &self.meta.ple_head_vocab_sizes,
+                    &self.meta.ple_head_offsets,
+                    self.meta.ple_heads_per_ngram,
+                );
+                per_tok_lens.push(ids.len());
+                all_ids.extend(ids.into_iter().map(|r| r as usize));
+            }
+            self.ple_cache
+                .prefetch_rows_parallel(&all_ids, evon_gguf::DEFAULT_PREAD_WORKERS)?;
+            let mut outs = Vec::with_capacity(count);
+            let mut cursor = 0usize;
+            for len in per_tok_lens {
+                let mut out = vec![0.0f32; self.meta.n_embd];
+                for h in 0..len {
+                    let rid = all_ids[cursor + h];
+                    let raw = self.ple_cache.peek_row(rid).ok_or_else(|| {
+                        MetalError::Runtime("ple row missing after batch prefetch".into())
+                    })?;
+                    let dst =
+                        &mut out[h * self.meta.ple_head_dim..(h + 1) * self.meta.ple_head_dim];
+                    dequantize_iq4_nl_row(raw, dst)?;
+                }
+                cursor += len;
+                outs.push(out);
+            }
+            Ok(outs)
         }
 
         fn gather_ple(&mut self, pos: usize) -> Result<Vec<f32>, MetalError> {
@@ -2017,13 +2070,36 @@ mod macos {
 
             let packed_toks: Vec<u32> = packed_entries.iter().map(|e| e.token_id).collect();
             self.batch.write_token_ids(&packed_toks);
-            for (b_idx, e) in packed_entries.iter().enumerate() {
-                let pe = Self::gather_ple_from_history(
-                    &mut self.ple_cache,
-                    &self.meta,
+            let h_per_tok = self.meta.ple_head_offsets.len();
+            let mut all_ids: Vec<usize> = Vec::with_capacity(packed_entries.len() * h_per_tok);
+            let mut per_tok_lens: Vec<usize> = Vec::with_capacity(packed_entries.len());
+            for e in &packed_entries {
+                let ids = qwen4_ple_ngram_hashes(
                     &self.slot_histories[e.slot_id],
                     e.seq_pos as usize,
-                )?;
+                    self.meta.ple_eos_token_id,
+                    &self.meta.ple_layer_multipliers,
+                    &self.meta.ple_head_vocab_sizes,
+                    &self.meta.ple_head_offsets,
+                    self.meta.ple_heads_per_ngram,
+                );
+                per_tok_lens.push(ids.len());
+                all_ids.extend(ids.into_iter().map(|r| r as usize));
+            }
+            self.ple_cache
+                .prefetch_rows_parallel(&all_ids, evon_gguf::DEFAULT_PREAD_WORKERS)?;
+            let mut cursor = 0usize;
+            for (b_idx, len) in per_tok_lens.into_iter().enumerate() {
+                let mut pe = vec![0.0f32; self.meta.n_embd];
+                for h in 0..len {
+                    let rid = all_ids[cursor + h];
+                    let raw = self.ple_cache.peek_row(rid).ok_or_else(|| {
+                        MetalError::Runtime("ple row missing after multislot prefetch".into())
+                    })?;
+                    let dst = &mut pe[h * self.meta.ple_head_dim..(h + 1) * self.meta.ple_head_dim];
+                    dequantize_iq4_nl_row(raw, dst)?;
+                }
+                cursor += len;
                 self.batch.write_ple_emb(b_idx, &pe);
             }
 
@@ -3163,6 +3239,7 @@ mod macos {
                             if let Some(rb) = pending_rb.take() {
                                 ensure_cb_completed(&rb, "rollback_async")?;
                             }
+                            self.flush_mtp_sync_chunks(BATCH_MAX - crate::SNAP_MAX - 1);
                             self.mtp_sync_toks.push(last_tok);
                             self.mtp_sync_h
                                 .extend_from_slice(self.batch.h_out_slot_slice(BATCH_MAX));
@@ -3326,9 +3403,9 @@ mod macos {
                         }
                         self.slot_histories[0].extend(ver_toks.iter().map(|&t| t as i32));
                         self.batch.write_token_ids(&ver_toks);
-                        for i in 0..n_ver {
-                            let pe = self.gather_ple(p + i)?;
-                            self.batch.write_ple_emb(i, &pe);
+                        let ple_batch = self.gather_ple_batch_slot0(p, n_ver)?;
+                        for (i, pe) in ple_batch.iter().enumerate() {
+                            self.batch.write_ple_emb(i, pe);
                         }
                         let cb = self.ctx.queue().new_command_buffer();
                         let enc = cb.compute_command_encoder_with_dispatch_type(
