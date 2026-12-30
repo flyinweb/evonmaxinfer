@@ -1,10 +1,35 @@
-# EvonMaxInfer Performance & Qualification Report (`v0.1.30`, frozen LTS `v0.1.25-lts` / `lts/v0.1.25`)
+# EvonMaxInfer Performance & Qualification Report (`v0.1.31`, frozen LTS `v0.1.25-lts` / `lts/v0.1.25`)
 
 - **Model**: `Qwen4-35B-A3B` (`MemoryLake-Agent-IQ1`: Shard 1 `9.435 GiB` mmap + Shard 2 `10.73 GiB` disk-backed Engram/PLE via `64 MiB` bounded LRU `pread`; pinned manifest [`weights-manifest.json`](../weights-manifest.json))
-- **Engine**: Pure Rust + bare-metal Apple Metal 3.2/4 (`8` embedded `.metal` shaders, **`BATCH_MAX = 128`**, `QSA_CHUNK_MAX = 64`, `MoePipelines: 45`, `BatchPipelines: 80`, total PSOs **`199`** [`0` new PSOs], `evonmaxinfer-server` `v0.1.30`; frozen LTS branch `lts/v0.1.25` / tag `v0.1.25-lts`, `evonwork-v1` contract)
+- **Engine**: Pure Rust + bare-metal Apple Metal 3.2/4 (`8` embedded `.metal` shaders, **`BATCH_MAX = 128`**, `QSA_CHUNK_MAX = 64`, `MoePipelines: 45`, `BatchPipelines: 81`, total PSOs **`200`** [`+1` PSO, `0 B` extra GPU scratch], `evonmaxinfer-server` `v0.1.31`; frozen LTS branch `lts/v0.1.25` / tag `v0.1.25-lts`, `evonwork-v1` contract)
 - **Hard Gates (Both Hosts)**: `Active Core <= 12.0 GiB`, `Swap Delta = 0.00 MB`, `12/12` E2E greedy parity, `12/12` `pi-agent` (`prefix_cache_multiturn parity=true`), `64K` `PASS 91847` (`mtp=4/4`), `4/4+3/3+4/4` concurrent (`starv=0`, CoW bit-exact), `12/12 < 2,000 ms` warm Turn-1 TTFT (`db=0`, tenant isolation `PASS`), `eval_evonwork_lts_issues` (`#30..#34`) `100% PASS`.
 
-## 1. Current Dual-Host Certification (`v0.1.30`)
+## 1. Current Dual-Host Certification (`v0.1.31`)
+
+| Suite | Apple M2 Max (`38c`, `96 GiB`, Metal 3.2, `346.48 GB/s` ceil) | Apple M1 Pro (`14c`, `16 GiB`, Metal 4, `180.58–181.87 GB/s` ceil) |
+| :--- | :--- | :--- |
+| **`bench_stage2c3b` (E2E)** | `12/12` parity · `coding_lru adap=111.54` · `tool_call_read adap=123.33` · `reasoning_low=82.97 tok/s` · **`pre64=411.8 tok/s (155.4 ms)` · `pre2k=498.8 tok/s (4,106.0 ms)` · `pre4k=492.4 tok/s (8,317.7 ms)`** · `pos_64 mtp_b1=1.924 ms` · `core=10.611 GiB` · `swap=0.00 MB` | `12/12` parity · `coding_lru adap=55.73` · `tool_call_read adap=61.66` · `reasoning_low=45.20 tok/s` · **`pre64=175.3 tok/s (365.1 ms)` · `pre2k=219.6 tok/s (9,324.5 ms)` · `pre4k=217.1 tok/s (18,864.4 ms)`** · `pos_64 mtp_b1=3.634 ms` · `core=10.606 GiB` · `swap=0.00 MB` |
+| **`eval_pi_agent_native`** | **`12/12 PASS`** · **`avg=127.99 tok/s`** (best `158.25`) · `mtp=730/851 (85.8%)` · `prefix_cache 81.9 ms (7.17x, parity=true)` · `core=10.116 GiB` · `swap=0.00 MB` | **`12/12 PASS`** · `avg=55.78 tok/s` (best `67.53`) · `mtp=730/851 (85.8%)` · `prefix_cache 183.8 ms (6.23x, parity=true)` · `core=10.111 GiB` · `swap=0.00 MB` |
+| **`profile_stage2c3e`** | `b32_64=65.661` · `b32_4k=68.594` · `b64_64=115.372` · `b64_4k=135.371` · **`b128_64=234.559 (545.7 tok/s)` · `b128_4k=245.450 ms (521.5 tok/s)`** | `b32_64=161.880` · `b32_4k=169.725` · `b64_64=301.789` · `b64_4k=316.146` · **`b128_64=557.418 (229.6 tok/s)` · `b128_4k=583.642 ms (219.3 tok/s)`** |
+| **`eval_longctx_64k` (`72,890` tok)** | **`PASS 91847`** · **`pre=473.15 tok/s`** (fastest yet) · **`ttft=154.05 s`** · `dec=56.23 tok/s` · `mtp=4/4` · `core=10.617 GiB` · `swap=0.00 MB` | **`PASS 91847`** · **`pre=209.53 tok/s`** · **`ttft=347.87 s`** · `dec=19.82 tok/s` · `mtp=4/4` · `core=10.612 GiB` · `swap=0.00 MB` |
+| **4-Way Concurrent (`bench_stage2c4b_concurrent`)** | `4/4+3/3+4/4` · **`conc=79.52 tok/s (1.33x)` · `dec_agg=134.54 tok/s (1.72x)`** · `starv=0` · `cow=true` · `core=11.803 GiB` · `swap=0.00 MB` | `4/4+3/3+4/4` · `conc=38.42 tok/s (1.47x)` · `dec_agg=67.77 tok/s (1.70x)` · `starv=0` · `cow=true` · `core=10.561 GiB` · `swap=0.00 MB` |
+| **`bench_ttft_harnesses`** | `12/12 PASS` · **`warm=167.8..723.6 ms`** (max `30.84x`) · `db=0` · `core=10.629 GiB` · `swap=0.00 MB` | `12/12 PASS` · **`warm=331.1..1,490.3 ms`** (max `36.79x`) · `db=0` · `core=10.618 GiB` · `swap=0.00 MB` |
+| **`eval_evonwork_lts_issues` (`#30..#34`)** | **`ALL PASS`** · `#30=168.5..433.6 ms` (`pinned=8`) · `#31=OK` · `#32=27/27 + 1/1 restart` · `#33=OK` · `#34=OK` · `core=10.605 GiB` | **`ALL PASS`** · `#30=373.1..852.4 ms` (`pinned=8`) · `#31=OK` · `#32=27/27 + 1/1 restart` · `#33=OK` · `#34=OK` · `core=10.597 GiB` |
+
+### `v0.1.31` 4-Leg Interleaved AB/BA (`v0.1.30` vs `v0.1.31`)
+
+- **Apple M2 Max (`38c`, `96 GiB`)**:
+  - `profile_stage2c3e`: `b128_p4096` `hc_dn 15.083 -> 11.922 ms (-3.160 ms)`, `full 246.980 -> 245.469 ms (-1.511 ms / -0.61%)`, `gap 24.805 -> 21.025 ms`; `b128_p64` `hc_dn 13.786 -> 12.184 ms (-1.602 ms)`, `full 234.361 -> 235.922 ms (+0.67%)`.
+  - `bench_stage2c3b` real-token E2E: `pre64` **`182.0 -> 157.5 ms (-24.5 ms / -13.47%, 358.6 -> 407.7 tok/s)`**; `pre512` `1,105.8 -> 1,090.7 ms (-15.2 ms / -1.37%, 463.1 -> 469.4 tok/s)`; `pre2048` `4,121.1 -> 4,111.6 ms (-9.5 ms / -0.23%)`; `pre4096` `8,452.0 -> 8,417.4 ms (-34.6 ms / -0.41%, 484.6 -> 486.6 tok/s)`.
+  - *Disclosure (ambient GPU jitter)*: Leg 3/4 of M2 Max profile AB/BA showed ~10% ambient GPU jitter across `b32`/`b64` (`b32_p64 +0.857 ms`, `b32_p4096 +2.862 ms`, `b64_p64 +6.192 ms`, `b64_p4096 +6.411 ms`), while `b32_p64 B1=65.741` beat `A1=66.498` and standalone `profile` hit `b32_p64=65.661 ms`, `b32_p4096=68.594 ms`, `b64_p64=115.372 ms`, `b64_p4096=135.371 ms`. Similarly, initial M2 Max `pi_agent` attempt-1 had identical `730/851` MTP counts at `109.30 tok/s` due to ambient load (archived out-of-repo); the clean standalone rerun recovered to `127.99 tok/s`.
+- **Apple M1 Pro (`14c`, `16 GiB`, `0.00%` regression)**:
+  - `profile_stage2c3e`: `b32_p64 -0.183 ms (-0.11%)`, `b32_p4096 +0.025 ms (+0.01%)`, `b64_p64 -0.023 ms (-0.01%)`, `b64_p4096 -0.016 ms (-0.01%)`, `b128_p64 -0.141 ms (-0.03%)`, `b128_p4096 -0.389 ms (-0.07%)`.
+  - *Disclosure (external CI overlap)*: M1 Pro `e2e` attempt-1 (`swap_delta=36.5 MB`) and attempt-2 (`swap_delta=25.38 MB`, overlapped a live external EvonWork CI server on the 16 GiB host) are archived out-of-repo. The clean idle standalone rerun passed `swap_delta = 0.00 MB`, motivating our out-of-repo dual-host CI contention-avoidance guard (`bench_guard.py`).
+- **Stage-1a / Stage-1b Findings (`LAW-057`, `LAW-058`, `OCC-041-01/02`)**:
+  - Winners (`M2Max38c` ONLY, `16/16`, `diff_bits == 0`): `B=128 hc_down bt16 -> bt32` (`14.956 -> 13.358 ms`, `-1.599 ms / -10.69%`, `0` new PSOs), `B=32 dx_bt16` (`6.433 -> 5.669 ms`, `-0.764 ms / -11.88%`), `B=64 dx_bt16` (`8.146 -> 7.737 ms`, `-0.409 ms / -5.03%`).
+  - Killed/Pruned: `M1Pro14c` direct-X `hc_down` (`0/16` all 6 pairs), M2 Max `dx_bt64` (`+16.09%, 0/16`), `16x128_4sg` (`+25.8%..+29.3%`), `32x128_8sg` (regressed `K<=2048`), and **MoE `32x16` MMA (`LAW-058` `DEAD_END`, `0/16` all 10 pairs both chips, `+11%..+36.9%`)**.
+
+### `v0.1.30` Historical Dual-Host Baseline (`BATCH_MAX = 128`, `199` PSOs)
 
 | Suite | Apple M2 Max (`38c`, `96 GiB`, Metal 3.2, `346.48 GB/s` ceil) | Apple M1 Pro (`14c`, `16 GiB`, Metal 4, `180.58–181.87 GB/s` ceil) |
 | :--- | :--- | :--- |
@@ -67,7 +92,7 @@
 - **Historical `v0.1.27` Issue `#37` Cold Prefill Tracking**: At `v0.1.27` M2 Max `64K` prefill rate (`429.68 tok/s`), projected uncached `27.7K` cold prefill was `~64.47 s` (`~58.66 s` at `b64_p4096` `472.2 tok/s`; `~76.26 s` for `32K`), down from `~79 s` on `v0.1.25-lts`. Subsequent releases `v0.1.28` (`b64_p4096 486.2 tok/s`) and `v0.1.29` (`b64_p4096 487.6 tok/s`, `64K 428.21 tok/s`) continued closing the gap.
 - **Documented Falsifications**: (1) `MTLBarrierScopeBuffers` reverted after proving `selvec_1tg` cross-SG WAR race (Bug #6) caused TTFT nondeterminism (`Prefill 4096` jumped `430.5 -> 454.9 tok/s` when reverted); (2) `hc_down bt32` (`<4u, 4u>`) caused single-wave TG starvation at `B=32` (`33` TGs) hidden by unbarriered `bench_cb` (`gap +15.98 -> +21.99 ms` on M1 Pro), replaced by `bt16` (`66` TGs, `gap=16.07 ms`); (3) `CAP_5P = 6u` vs `3u` showed `<= 0.5 ms` diff on M1 Pro, keeping `CAP_5P = 3u`.
 
-## 3. Pure-Rust Evolution Milestones (`v0.1.17` – `v0.1.30`)
+## 3. Pure-Rust Evolution Milestones (`v0.1.17` – `v0.1.31`)
 
 | Version | Key Technical Change | Verified Impact |
 | :--- | :--- | :--- |
@@ -86,6 +111,7 @@
 | **`v0.1.28`** | Cold Prefill Phase 2 (`FRN-034..036`): `IQ2_XXS` `32x8` FP32 MoE MMA (`dn` 32L + `gu` 16L, `c>=6`, `n_tok==64`), chip-specialized `hc_down Q8_0 bt32` (`M1Pro14c` only), zero-atomic deterministic SIMD stable scatter (`ushort sg_cnt[16][256]`, `LAW-054`, `0` extra scratch bytes) | **`pre4k 469.0 (+5.4%) / 206.0 (+4.2%) tok/s`**, **`b64_p4096 -3.050 ms (-2.21%)` M2 Max / `-12.464 ms (-3.89%)` M1 Pro AB/BA**, **`-11.95 s` M1 Pro 64K TTFT**, `12/12 db=0` TTFT, `Moe 45 / Batch 79` (`198` PSOs) |
 | **`v0.1.29`** | Cold Prefill Phase 3 (`FRN-037..038`, `LAW-027`, `LAW-055`): `shexp_down Q8_0 32x64_k64_b64` (`8.50 KiB`, `gy=1`, `diff_bits==0`) + direct `thread_elements()` epilogues on `mm_{q4_k,q5_k}_b64` & `hc_up_mix_b64` (`-560` barriers [`-640` combined] / `-3,200` stores combined, `0` extra scratch bytes) | **`b64_p4096 -1.254 ms (-0.94%)` M2 Max / `-2.118 ms (-0.69%)` M1 Pro AB/BA**, **`router+shexp -11.48% / -6.08%`**, **`hc_up_mix -7.91% / -7.02%`**, **`-2.41 s` M1 Pro 64K TTFT**, `12/12 db=0` TTFT, `Batch 80` (`199` PSOs) |
 | **`v0.1.30`** | Cold Prefill Phase 4 (`FRN-040`, `LAW-056`): `BATCH_MAX=128`, `QSA_CHUNK_MAX=64` (`2×64` wave chunking, `~21.6 MiB` saved), `0` new PSOs (`199` total), in-place 4-pass zero-atomic deterministic stable scatter (`ushort sg_cnt[32][256]`, `48 KiB moe_grp`), 2D `uint2 tg` on `b64` dense kernels, strict `n_tok == BATCH_MAX` MoE MMA tail parity gate | **`pre4k -635.5 ms (-7.04%, +7.56% tok/s)` M2 Max / `-893.6 ms (-4.52%, +4.74% tok/s)` M1 Pro AB/BA**, **`64K 156.39 s (-13.83 s)` / `347.88 s (-17.41 s)`**, `pi_agent 12/12`, `12/12 db=0` TTFT, `swap_delta=0.00 MB` |
+| **`v0.1.31`** | `hc_down Q8_0` chip specialization (`FRN-042`, `LAW-057`, `+1` PSO -> `200` total, `Batch=81`, `0 B` extra scratch): `M2Max38c` uses `bt32` for `n_tok>=65` (`0` new PSOs) + direct-X `dx_bt16` (`4.50 KiB`, `4->2` SG-private barriers/ib, `diff_bits==0`) for `n_tok=9..=64`; `M1Pro14c` unchanged; MoE `32x16` falsified (`LAW-058`, `0/16` both chips) | **M2 Max `b128_p4096 hc_dn -3.160 ms` / `full -1.511 ms (-0.61%)`, E2E `pre64 -24.5 ms (-13.47%)`, `64K 473.15 tok/s (154.05 s)`, `pi_agent 127.99 tok/s (12/12)`**; **M1 Pro `0.00%` reg across all 6 shapes**; `swap_delta=0.00 MB` |
 
 ## 4. Reproduction Commands
 

@@ -68,17 +68,18 @@ docs/
 ├── TTFT_FRAMEWORK.md  # Open <2s cold-session TTFT framework design & extension guide
 └── CICD_MIGRATION.md  # Self-hosted M2 Max macOS + Linux Tart VM runner setup & security hardening
 experiments/
-├── manifest.json  # Machine-readable index of dual-host v0.1.30 metrics, gates, and JSON artifacts
+├── manifest.json  # Machine-readable index of dual-host v0.1.31 metrics, gates, and JSON artifacts
 ├── data/          # Sanitized reproducible benchmark & qualification JSON/JSONL records
 ├── scripts/       # Historical Wave 0–9 Python evaluation & parity scripts (preserved for archive)
-└── REPORT.md      # Pure-Rust dual-host v0.1.30 report + Historical Waves 0–9 M1 Max archive
+└── REPORT.md      # Pure-Rust dual-host v0.1.31 report + Historical Waves 0–9 M1 Max archive
 ```
 
 ## How to Add or Modify a Metal Kernel (Required Checklist)
 
 1. Keep exact CPU reference math in `crates/evon-core/src/ops.rs` (or `iq.rs`/`qwen4.rs`).
-2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/` (`BATCH_MAX=128`, `QSA_CHUNK_MAX=64`, `199` live PSOs as of `v0.1.30`: `Batch=80, Moe=45, QsaPle=52, Mega=11, Persistent=3, Context=8`; preserve `ChipProfile::{M2Max38c, M1Pro14c}` specialization).
-   - `LAW-053` / `LAW-056`: `IQ2_XXS` `32x8` single-buffered 16B-aligned `float4` MoE MMA (`c>=6`) runs strictly on full `n_tok == BATCH_MAX` (`128`) chunks (never `n_tok >= 64` so partial tails stay `0.000e0` scalar-exact across prefix-cache splits); `hc_down Q8_0 bt32` is enabled strictly on `ChipProfile::M1Pro14c` (`M2Max38c` retains `bt16` to avoid 38c tail-wave starvation).
+2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/` (`BATCH_MAX=128`, `QSA_CHUNK_MAX=64`, `200` live PSOs as of `v0.1.31`: `Batch=81, Moe=45, QsaPle=52, Mega=11, Persistent=3, Context=8`; preserve `ChipProfile::{M2Max38c, M1Pro14c}` specialization).
+   - `LAW-053` / `LAW-056`: `IQ2_XXS` `32x8` single-buffered 16B-aligned `float4` MoE MMA (`c>=6`) runs strictly on full `n_tok == BATCH_MAX` (`128`) chunks (never `n_tok >= 64` so partial tails stay `0.000e0` scalar-exact across prefix-cache splits).
+   - `LAW-057` / `LAW-058`: For `hc_down Q8_0`, `M2Max38c` dispatches `bt32` for `n_tok >= 65` (`0` new PSOs) and direct-X `dx_bt16` (`4.50 KiB`, `4->2` SG-private barriers/ib, `diff_bits == 0`) for `n_tok = 9..=64`, while `M1Pro14c` retains `bt32` for `n_tok >= 33` and `tg_x`-staged `sk4_fused_b32` for `n_tok = 9..=32` (`0/16` on all direct-X variants on Apple7). MoE `32x16` MMA is a proven dead end (`LAW-058`, `0/16` both chips); keep `32x8` (`IQ2_XXS`) and `5O` (`IQ1_S`).
    - `LAW-054` / `LAW-056`: Hybrid MMA/scalar MoE route-sort uses zero-atomic 4-pass deterministic SIMD stable scatter (`ushort sg_cnt[32][256]`, `MOE_GRP_MMA_OFF=27136`, `48 KiB moe_grp`) to preserve `db == 0` TTFT prefix-cache bit-exactness.
 3. Update the Rust launcher in `crates/evon-metal/src/` keeping non-macOS Linux CI compilation clean via `#[cfg(target_os = "macos")]`.
 4. Prove **`diff_bits == 0`** (for bit-exact rewrites) or `max_abs_err < 1e-5` (for new ops) on both M2 Max and M1 Pro, and add GPU parity + `max_tg` occupancy unit tests.

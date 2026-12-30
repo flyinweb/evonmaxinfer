@@ -243,6 +243,7 @@ mod macos {
         pub hc_down_q8_0_b1: ComputePipelineState,
         pub hc_down_q8_0_mma_sk4_fused_b32: ComputePipelineState,
         pub hc_down_q8_0_mma_sk4_bt32_b64: ComputePipelineState,
+        pub hc_down_q8_0_dx_bt16: ComputePipelineState,
         pub chip_profile: crate::ChipProfile,
         pub hc_down_q4_k_batch: ComputePipelineState,
         pub hc_up_mix_q4_k_batch: ComputePipelineState,
@@ -322,6 +323,7 @@ mod macos {
                 hc_down_q8_0_b1: p("kernel_evon_hc_down_q8_0_batch_b1")?,
                 hc_down_q8_0_mma_sk4_fused_b32: p("kernel_evon_hc_down_q8_0_mma_sk4_fused_b32")?,
                 hc_down_q8_0_mma_sk4_bt32_b64: p("kernel_evon_hc_down_q8_0_mma_sk4_bt32_b64")?,
+                hc_down_q8_0_dx_bt16: p("kernel_evon_hc_down_q8_0_dx_bt16")?,
                 chip_profile: crate::ChipProfile::detect(device.name()),
                 hc_down_q4_k_batch: p("kernel_evon_hc_down_q4_k_batch")?,
                 hc_up_mix_q4_k_batch: p("kernel_evon_hc_up_mix_q4_k_batch")?,
@@ -648,10 +650,21 @@ mod macos {
                         1u64,
                         256u64,
                     ),
-                    _ if args.n_tok >= 33 && self.chip_profile == crate::ChipProfile::M1Pro14c => (
-                        &self.hc_down_q8_0_mma_sk4_bt32_b64,
+                    _ if args.n_tok >= 65
+                        || (args.n_tok >= 33
+                            && self.chip_profile == crate::ChipProfile::M1Pro14c) =>
+                    {
+                        (
+                            &self.hc_down_q8_0_mma_sk4_bt32_b64,
+                            u64::from(total_n.div_ceil(8)),
+                            u64::from(args.n_tok.div_ceil(32)),
+                            128u64,
+                        )
+                    }
+                    _ if self.chip_profile == crate::ChipProfile::M2Max38c => (
+                        &self.hc_down_q8_0_dx_bt16,
                         u64::from(total_n.div_ceil(8)),
-                        u64::from(args.n_tok.div_ceil(32)),
+                        u64::from(args.n_tok.div_ceil(16)),
                         128u64,
                     ),
                     _ => (
@@ -8268,6 +8281,188 @@ mod tests {
             cb4.commit();
             cb4.wait_until_completed();
             assert_eq("hc_up_b64_2d_vs_mma16", nt, &y_a, &y_b);
+        }
+    }
+
+    #[test]
+    fn v0131_hc_down_dx_bt16_and_bt32_b128_bit_exact() {
+        let ctx = EvonMetalContext::new().expect("Metal context");
+        let dev = ctx.device();
+        let bt = ctx.batch();
+
+        // LAW-006 / LAW-057 SRAM & occupancy checks
+        assert_eq!(
+            bt.hc_down_q8_0_dx_bt16.static_threadgroup_memory_length(),
+            4608,
+            "hc_down_q8_0_dx_bt16 SRAM must stay 4.50 KiB (4608 B)"
+        );
+        assert!(
+            bt.hc_down_q8_0_dx_bt16.max_total_threads_per_threadgroup() >= 128,
+            "hc_down_q8_0_dx_bt16 max_tg < 128"
+        );
+        assert!(
+            bt.hc_down_q8_0_mma_sk4_bt32_b64
+                .max_total_threads_per_threadgroup()
+                >= 128,
+            "hc_down_q8_0_mma_sk4_bt32_b64 max_tg < 128"
+        );
+
+        let k: u32 = 8192;
+        let n_lo: u32 = 256;
+        let hc_mult: u32 = 4;
+        let total_n = n_lo + hc_mult;
+        let nb = k / 32;
+        let mut rng: u64 = 0x0131_7007_CAFE_BEEFu64;
+        let mut next_u32 = || -> u32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 32) as u32
+        };
+
+        let w_bytes = (total_n * nb * 34) as usize;
+        let w_buf = dev.new_buffer(w_bytes as u64, MTLResourceOptions::StorageModeShared);
+        let x_buf = dev.new_buffer((128 * k * 4) as u64, MTLResourceOptions::StorageModeShared);
+        let lo_ref = dev.new_buffer(
+            (128 * n_lo * 4) as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
+        let inj_ref = dev.new_buffer(
+            (128 * hc_mult * 4) as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
+        let lo_cand = dev.new_buffer(
+            (128 * n_lo * 4) as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
+        let inj_cand = dev.new_buffer(
+            (128 * hc_mult * 4) as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
+        // SAFETY: freshly allocated StorageModeShared Metal buffers sized for exact element counts.
+        unsafe {
+            let wp = w_buf.contents().cast::<u8>();
+            for r in 0..(total_n as usize) {
+                for b in 0..(nb as usize) {
+                    let off = (r * nb as usize + b) * 34;
+                    *wp.add(off) = 0x00;
+                    *wp.add(off + 1) = 0x20; // small finite fp16 scale
+                    for j in 2..34 {
+                        *wp.add(off + j) = (next_u32() >> 24) as u8;
+                    }
+                }
+            }
+            let xp = x_buf.contents().cast::<f32>();
+            for i in 0..(128usize * k as usize) {
+                *xp.add(i) = ((next_u32() as f32) / (u32::MAX as f32) * 2.0 - 1.0) * 0.25;
+            }
+        }
+
+        let poison = |buf: &metal::BufferRef, n: usize| {
+            // SAFETY: caller passes exact element count matching buffer length.
+            unsafe {
+                let p = buf.contents().cast::<u32>();
+                for i in 0..n {
+                    *p.add(i) = 0x7FC0_DEAD;
+                }
+            }
+        };
+        let check_exact = |label: &str, a: &metal::BufferRef, b: &metal::BufferRef, n: usize| {
+            // SAFETY: caller passes exact element count matching buffer lengths.
+            unsafe {
+                let pa = a.contents().cast::<u32>();
+                let pb = b.contents().cast::<u32>();
+                for i in 0..n {
+                    let va = f32::from_bits(*pa.add(i));
+                    let vb = f32::from_bits(*pb.add(i));
+                    assert!(
+                        va.is_finite() && vb.is_finite(),
+                        "{label}: non-finite at {i}"
+                    );
+                    assert_eq!(*pa.add(i), *pb.add(i), "{label}: diff_bits at {i}");
+                }
+            }
+        };
+
+        for &nt in &[9u32, 16, 31, 32, 33, 45, 64, 65, 97, 127, 128] {
+            let args = EvbHcDownArgs {
+                n_tok: nt,
+                hc_dim: k,
+                n_lo,
+                hc_mult,
+                has_inject: 1,
+                inv_hc: 0.25,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            poison(&lo_ref, (nt * n_lo) as usize);
+            poison(&inj_ref, (nt * hc_mult) as usize);
+            let cb = ctx.queue().new_command_buffer();
+            let e = cb.new_compute_command_encoder();
+            e.set_compute_pipeline_state(&bt.hc_down_q8_0_mma_sk4_fused_b32);
+            e.set_bytes(
+                0,
+                mem::size_of::<EvbHcDownArgs>() as u64,
+                (&args as *const EvbHcDownArgs).cast(),
+            );
+            e.set_buffer(1, Some(&w_buf), 0);
+            e.set_buffer(2, Some(&x_buf), 0);
+            e.set_buffer(3, Some(&lo_ref), 0);
+            e.set_buffer(4, Some(&inj_ref), 0);
+            e.dispatch_thread_groups(
+                MTLSize::new(
+                    u64::from(total_n.div_ceil(8)),
+                    u64::from(nt.div_ceil(16)),
+                    1,
+                ),
+                MTLSize::new(128, 1, 1),
+            );
+            e.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+
+            for (nm, pso, bt_tok) in [
+                ("dx_bt16", &bt.hc_down_q8_0_dx_bt16, 16u32),
+                ("bt32_b64", &bt.hc_down_q8_0_mma_sk4_bt32_b64, 32u32),
+            ] {
+                poison(&lo_cand, (nt * n_lo) as usize);
+                poison(&inj_cand, (nt * hc_mult) as usize);
+                let cb2 = ctx.queue().new_command_buffer();
+                let e2 = cb2.new_compute_command_encoder();
+                e2.set_compute_pipeline_state(pso);
+                e2.set_bytes(
+                    0,
+                    mem::size_of::<EvbHcDownArgs>() as u64,
+                    (&args as *const EvbHcDownArgs).cast(),
+                );
+                e2.set_buffer(1, Some(&w_buf), 0);
+                e2.set_buffer(2, Some(&x_buf), 0);
+                e2.set_buffer(3, Some(&lo_cand), 0);
+                e2.set_buffer(4, Some(&inj_cand), 0);
+                e2.dispatch_thread_groups(
+                    MTLSize::new(
+                        u64::from(total_n.div_ceil(8)),
+                        u64::from(nt.div_ceil(bt_tok)),
+                        1,
+                    ),
+                    MTLSize::new(128, 1, 1),
+                );
+                e2.end_encoding();
+                cb2.commit();
+                cb2.wait_until_completed();
+                check_exact(
+                    &format!("{nm}_nt{nt}_lo"),
+                    &lo_ref,
+                    &lo_cand,
+                    (nt * n_lo) as usize,
+                );
+                check_exact(
+                    &format!("{nm}_nt{nt}_inj"),
+                    &inj_ref,
+                    &inj_cand,
+                    (nt * hc_mult) as usize,
+                );
+            }
         }
     }
 }

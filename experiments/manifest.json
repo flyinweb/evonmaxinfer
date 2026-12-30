@@ -354,7 +354,75 @@
     "v0_1_30_m1pro16g_ttft_warm_range_ms": "337.4..1490.2",
     "v0_1_30_m1pro16g_evonwork_lts_pass": "ALL PASS",
     "v0_1_30_m1pro16g_active_core_max_gib": 10.618,
-    "v0_1_30_m1pro16g_swap_delta_mb": 0.0
+    "v0_1_30_m1pro16g_swap_delta_mb": 0.0,
+    "v0_1_31_total_live_psos": 200,
+    "v0_1_31_batch_psos": 81,
+    "v0_1_31_moe_psos": 45,
+    "v0_1_31_workspace_tests_pass": 123,
+    "v0_1_31_m2max_prefill_64_tps": 411.8,
+    "v0_1_31_m2max_prefill_64_ttft_ms": 155.4,
+    "v0_1_31_m2max_prefill_64_abba_delta_ms": -24.5,
+    "v0_1_31_m2max_prefill_64_abba_delta_pct": -13.47,
+    "v0_1_31_m2max_prefill_2k_tps": 498.8,
+    "v0_1_31_m2max_prefill_2k_ttft_ms": 4106.0,
+    "v0_1_31_m2max_prefill_4k_tps": 492.4,
+    "v0_1_31_m2max_prefill_4k_ttft_ms": 8317.7,
+    "v0_1_31_m2max_prefill_4k_abba_delta_ms": -34.6,
+    "v0_1_31_m2max_prefill_4k_abba_delta_pct": -0.41,
+    "v0_1_31_m2max_b32_p64_ms": 65.661,
+    "v0_1_31_m2max_b32_p4096_ms": 68.594,
+    "v0_1_31_m2max_b64_p64_ms": 115.372,
+    "v0_1_31_m2max_b64_p4096_ms": 135.371,
+    "v0_1_31_m2max_b128_p64_ms": 234.559,
+    "v0_1_31_m2max_b128_p4096_ms": 245.45,
+    "v0_1_31_m2max_b128_p4096_tps": 521.5,
+    "v0_1_31_m2max_b128_p4096_abba_delta_ms": -1.511,
+    "v0_1_31_m2max_b128_p4096_abba_delta_pct": -0.61,
+    "v0_1_31_m2max_b128_p4096_hc_down_abba_delta_ms": -3.16,
+    "v0_1_31_m2max_pi_agent_pass": "12/12",
+    "v0_1_31_m2max_pi_agent_avg_tps": 127.99,
+    "v0_1_31_m2max_pi_agent_best_tps": 158.25,
+    "v0_1_31_m2max_e2e_coding_adaptive_tps": 111.54,
+    "v0_1_31_m2max_e2e_tool_adaptive_tps": 123.33,
+    "v0_1_31_m2max_e2e_reasoning_adaptive_tps": 82.97,
+    "v0_1_31_m2max_64k_needle": "PASS 91847",
+    "v0_1_31_m2max_64k_prefill_tps": 473.15,
+    "v0_1_31_m2max_64k_ttft_ms": 154051.5,
+    "v0_1_31_m2max_64k_decode_tps": 56.23,
+    "v0_1_31_m2max_concurrent_agg_tps": 79.52,
+    "v0_1_31_m2max_concurrent_decode_agg_tps": 134.54,
+    "v0_1_31_m2max_ttft_warm_range_ms": "167.8..723.6",
+    "v0_1_31_m2max_evonwork_lts_pass": "ALL PASS",
+    "v0_1_31_m2max_active_core_max_gib": 11.803,
+    "v0_1_31_m2max_swap_delta_mb": 0.0,
+    "v0_1_31_m1pro16g_prefill_512_tps": 219.1,
+    "v0_1_31_m1pro16g_prefill_2k_tps": 219.6,
+    "v0_1_31_m1pro16g_prefill_2k_ttft_ms": 9324.5,
+    "v0_1_31_m1pro16g_prefill_4k_tps": 217.1,
+    "v0_1_31_m1pro16g_prefill_4k_ttft_ms": 18864.4,
+    "v0_1_31_m1pro16g_b128_p64_ms": 557.418,
+    "v0_1_31_m1pro16g_b128_p64_abba_delta_ms": -0.141,
+    "v0_1_31_m1pro16g_b128_p64_abba_delta_pct": -0.03,
+    "v0_1_31_m1pro16g_b128_p4096_ms": 583.642,
+    "v0_1_31_m1pro16g_b128_p4096_tps": 219.3,
+    "v0_1_31_m1pro16g_b128_p4096_abba_delta_ms": -0.389,
+    "v0_1_31_m1pro16g_b128_p4096_abba_delta_pct": -0.07,
+    "v0_1_31_m1pro16g_pi_agent_pass": "12/12",
+    "v0_1_31_m1pro16g_pi_agent_avg_tps": 55.78,
+    "v0_1_31_m1pro16g_pi_agent_best_tps": 67.53,
+    "v0_1_31_m1pro16g_e2e_coding_adaptive_tps": 55.73,
+    "v0_1_31_m1pro16g_e2e_tool_adaptive_tps": 61.66,
+    "v0_1_31_m1pro16g_e2e_reasoning_adaptive_tps": 45.2,
+    "v0_1_31_m1pro16g_64k_needle": "PASS 91847",
+    "v0_1_31_m1pro16g_64k_prefill_tps": 209.53,
+    "v0_1_31_m1pro16g_64k_ttft_ms": 347872.8,
+    "v0_1_31_m1pro16g_64k_decode_tps": 19.82,
+    "v0_1_31_m1pro16g_concurrent_agg_tps": 38.42,
+    "v0_1_31_m1pro16g_concurrent_decode_agg_tps": 67.77,
+    "v0_1_31_m1pro16g_ttft_warm_range_ms": "331.1..1490.3",
+    "v0_1_31_m1pro16g_evonwork_lts_pass": "ALL PASS",
+    "v0_1_31_m1pro16g_active_core_max_gib": 10.618,
+    "v0_1_31_m1pro16g_swap_delta_mb": 0.0
   },
   "artifacts": [
     {
@@ -844,9 +912,65 @@
     {
       "path": "experiments/data/v0_1_30_m1pro16g_evonwork_lts.json",
       "description": "v0.1.30 live EvonWork issues #30..#34 verification JSON (m1pro16g)"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m2max_e2e.json",
+      "description": "v0.1.31 pure-Rust dual-host m2max e2e suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m2max_pi_agent.json",
+      "description": "v0.1.31 pure-Rust dual-host m2max pi_agent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m2max_profile.json",
+      "description": "v0.1.31 pure-Rust dual-host m2max profile suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m2max_longctx_64k.json",
+      "description": "v0.1.31 pure-Rust dual-host m2max longctx_64k suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m2max_concurrent.json",
+      "description": "v0.1.31 pure-Rust dual-host m2max concurrent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m2max_ttft_harnesses.json",
+      "description": "v0.1.31 pure-Rust dual-host m2max ttft_harnesses suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m2max_evonwork_lts.json",
+      "description": "v0.1.31 live EvonWork issues #30..#34 verification JSON (m2max)"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m1pro16g_e2e.json",
+      "description": "v0.1.31 pure-Rust dual-host m1pro16g e2e suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m1pro16g_pi_agent.json",
+      "description": "v0.1.31 pure-Rust dual-host m1pro16g pi_agent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m1pro16g_profile.json",
+      "description": "v0.1.31 pure-Rust dual-host m1pro16g profile suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m1pro16g_longctx_64k.json",
+      "description": "v0.1.31 pure-Rust dual-host m1pro16g longctx_64k suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m1pro16g_concurrent.json",
+      "description": "v0.1.31 pure-Rust dual-host m1pro16g concurrent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m1pro16g_ttft_harnesses.json",
+      "description": "v0.1.31 pure-Rust dual-host m1pro16g ttft_harnesses suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_31_m1pro16g_evonwork_lts.json",
+      "description": "v0.1.31 live EvonWork issues #30..#34 verification JSON (m1pro16g)"
     }
   ],
-  "version": "0.1.30",
+  "version": "0.1.31",
   "lts_branch": "lts/v0.1.25",
   "lts_tag": "v0.1.25-lts",
   "lts_baseline_tag": "v0.1.23-lts",
