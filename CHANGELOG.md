@@ -4,10 +4,10 @@ All notable changes to `evonmaxinfer` follow [Keep a Changelog](https://keepacha
 
 ## [0.1.36] - 2026-12-30
 
-### Added & Changed (`FRN-050`, `PRIN-FIRST` / `PRIN-PARETO` / `PRIN-PERF-SPECIALIZE` — `+29` PSOs -> `229`, `phase_arena -24.25 MiB` @ `B=1024`)
+### Added & Changed (`FRN-050`, `PRIN-FIRST` / `PRIN-PARETO` / `PRIN-PERF-SPECIALIZE` — `+29` PSOs -> `229`, `phase_arena -24.25 MiB` vs unaliased @ `B=1024`)
 - **Single-Slot `PREFILL_BATCH_MAX = 1024` + Zero-Extra-VRAM `phase_arena` Aliasing (`crates/evon-metal/src/batch.rs`, `engine.rs`)**:
   - Enabled `B=128..1024` chunked prefill strictly for single-slot engines (`batch.batch_cap > BATCH_MAX && n_tok >= BATCH_MAX`), keeping multislot `batch_cap == 128` uniform FP32 across both `step_multislot` and `generate_with_callback` (`cross_slot_max_abs = 0.000e0`, `4/4+3/3+4/4` bit-exact CoW).
-  - Consolidated disjoint phase temporaries into `phase_arena` (`18,560 f32/tok` @ `B>=256`, **`-24.25 MiB`** vs `v0.1.35`; `22,464 f32/tok` @ `B=128` multislot) with zero-extra-VRAM `f16` staging aliases (`hc_x_f16`, `gdn_mixed_f16`, `gdn_out_f16`, `qsa_mixed_f16`, `qsa_attn_gated_f16`, `shexp_mid_f16`).
+  - Consolidated disjoint phase temporaries into `phase_arena` (`18,560 f32/tok` @ `B>=256`, **`-24.25 MiB`** vs unaliased `24,768 f32/tok` @ `B=1024`, `~175 MiB` net vs `v0.1.35` `B=128`; `0 B` added on 4-slot concurrent `batch_cap=128`) with zero-extra-VRAM `f16` staging aliases (`hc_x_f16`, `gdn_mixed_f16`, `gdn_out_f16`, `qsa_mixed_f16`, `qsa_attn_gated_f16`, `shexp_mid_f16`).
 - **`half8x8 -> float8x8` MMA Prefill Across Dense `Q4_K`/`Q5_K`/`Q8_0`, QSA & `blk.40` MTP (`evon_batch.metal`, `evon_qsa_ple.metal`, `batch.rs`, `qwen4.rs`)**:
   - Generalized dense `Q4_K`/`Q5_K` tiled MMA (`kernel_evon_mm_k_h16_tiled_t<IS_Q5K, N_TILE, BT>`) to **`32x128`** for `n_tok >= 128` (**`0.000e0` bit-exact** vs `32x64`; `-0.69 s` M1 Pro / `-0.07 s` M2 Max @ `27.7K`), plus `hc_down`/`hc_up_mix`/`router_shexp`/`shexp_dn`/`mtp_eh_proj` `h16` direct-X kernels.
   - Added `kernel_evon_qsa_gqa_grouped_h16_5q_t` (`7.97 KiB` TG SRAM, FP32 online softmax, `n_splits=8`) and `kernel_evon_qsa_idx_score_h16_mma_t` (`13.25 KiB` TG SRAM).

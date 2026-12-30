@@ -1725,8 +1725,9 @@ mod macos {
     /// Reusable unified-memory scratch and rollback snapshots for target 40L batched execution.
     ///
     /// GDN, QSA, and MoE per-token temporaries are aliased inside a single 256B-aligned
-    /// `phase_arena` (`batch_cap * 24_768 * 4` B) so single-slot `batch_cap = 1024` adds only
-    /// `~175 MiB` net vs `v0.1.35` (`batch_cap = 128`).
+    /// `phase_arena` (`batch_cap * 18_560 * 4` B at `B >= 256`, saving `-24.25 MiB` vs unaliased
+    /// `24_768 f32/tok` at `B = 1024`) so single-slot `batch_cap = 1024` adds only `~175 MiB` net
+    /// vs `v0.1.35` (`batch_cap = 128`).
     pub struct Qwen4BatchScratch {
         pub token_ids: Buffer,
         pub token_ids_b: Buffer,

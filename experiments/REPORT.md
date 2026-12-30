@@ -1,7 +1,7 @@
 # EvonMaxInfer Performance & Qualification Report (`v0.1.36`, frozen LTS `v0.1.25-lts` / `lts/v0.1.25`)
 
 - **Model**: `Qwen4-35B-A3B` (`MemoryLake-Agent-IQ1`: Shard 1 `9.435 GiB` mmap + Shard 2 `10.729 GiB` disk-backed Engram/PLE [`dims=(128, 160003584)`, `IQ4_NL(20)`, `72 B/row`] via `64 MiB` `O(1)` flat-slab LRU [`917,504` rows] + `QD=8` parallel `pread`; pinned manifest [`weights-manifest.json`](../weights-manifest.json))
-- **Engine**: Pure Rust + bare-metal Apple Metal 3.2/4 (`8` embedded `.metal` shaders, single-slot **`PREFILL_BATCH_MAX = 1024`** / multislot **`BATCH_MAX = 128`**, `QSA_CHUNK_MAX = 64`, `BatchPipelines: 93`, `MoePipelines: 58`, `QsaPlePipelines: 56`, total PSOs **`229`**, `FRN-050` `half8x8 -> float8x8` dense `32x128` + QSA `h16_5q` + direct-L1 MoE LUT/fused `IQ2_XXS`/M1 Pro hybrid `16x32+32x16`, `phase_arena -24.25 MiB`, `evonmaxinfer-server` `v0.1.36`; frozen LTS branch `lts/v0.1.25` / tag `v0.1.25-lts`, `evonwork-v1` contract)
+- **Engine**: Pure Rust + bare-metal Apple Metal 3.2/4 (`8` embedded `.metal` shaders, single-slot **`PREFILL_BATCH_MAX = 1024`** / multislot **`BATCH_MAX = 128`**, `QSA_CHUNK_MAX = 64`, `BatchPipelines: 93`, `MoePipelines: 58`, `QsaPlePipelines: 56`, total PSOs **`229`**, `FRN-050` `half8x8 -> float8x8` dense `32x128` + QSA `h16_5q` + direct-L1 MoE LUT/fused `IQ2_XXS`/M1 Pro hybrid `16x32+32x16`, `phase_arena -24.25 MiB` vs unaliased `24,768 f32/tok` @ `B=1024` (`~175 MiB` net vs `v0.1.35` `B=128`, `0 B` added on 4-slot concurrent), `evonmaxinfer-server` `v0.1.36`; frozen LTS branch `lts/v0.1.25` / tag `v0.1.25-lts`, `evonwork-v1` contract)
 - **Hard Gates (Both Hosts)**: `Active Core <= 12.0 GiB`, `Swap Delta = 0.00 MB`, `12/12` E2E greedy parity, `12/12` `pi-agent` (`prefix_cache_multiturn parity=true`), `64K` `PASS **91847**` (`mtp=5/5`), `0.000e0` cross-slot isolation + `4/4+3/3+4/4` concurrent (`starv=0`, CoW bit-exact), `12/12 < 2,000 ms` warm Turn-1 TTFT (`db=0`, tenant isolation `PASS`), `eval_evonwork_lts_issues` (`#30..#34`) `100% PASS`.
 
 ## 1. Current Dual-Host Certification (`v0.1.36`)
@@ -20,7 +20,7 @@
 ### `v0.1.36` Falsifications & Disclosures (`FRN-050`, `PRIN-OCCAM` / `PRIN-EXPLAIN`)
 
 - **Rejected/Pruned Candidates**: `wy16_mma_t512` (`max_tg=384 < 512`, silent no-op) & `wy16_mma_t256` (`+90.7%` M2 Max / `+70.2%` M1 Pro on `3_gdn_conv_ssm_30L`); dense `Q4_K`/`Q5_K` `64x128` (`+6.12 s` M1 Pro / `+2.36 s` M2 Max vs `32x128`); MoE `32x32_t256`/`32x32_t128`/`gx_mode` (beaten by `32x16` on both Macs); QSA `n_splits < 8` (`n_splits=8` won monotonically on both Macs); `group4_h16` (`G=4` exact-masked FlashQSA passed 7/7 parity `4.7e-8..2.1e-7`, real overlap `2.78x`, but regressed `0.76x–0.81x` M2 Max / `0.77x–0.79x` M1 Pro due to Apple L2 caching overlapping pools).
-- **Guard Disclosure**: M1 Pro `bench_stage2c3b` attempt 1 tripped `bench_guard` (`m1_swap_delta=97.63MB`), auto-retried cleanly to `swap_delta=0.00 MB`. All 14/14 `.guard.json` receipts are `CLEAN`.
+- **Guard Disclosure**: M1 Pro `bench_stage2c3b` (`e2e`) attempt 1 tripped `bench_guard` (`mid_run m1_swap_delta=97.63MB`, `post_run m1_swap_delta=266.94MB` [`1952.44->2121.75 MB`, `vm_pressure=2`]), cooled down cleanly, and attempt 2 passed `CLEAN` (`swap_delta=0.00 MB`). All 14/14 `.guard.json` receipts are `CLEAN`.
 
 ## 2. Historical Dual-Host Certification (`v0.1.35`)
 
