@@ -22,7 +22,8 @@
 - **Apple M2 Max (`38c`, `96 GiB`, all 4 legs disclosed)**: `b64_p4096` `L1=137.622, L2=134.162, L3=135.590, L4=138.230` -> **`137.926 -> 134.876 ms (-3.050 ms / -2.21%)`**; `b64_p64` `128.325 -> 128.533 (+0.207 ms / +0.16%)`; `b32_p4096` `75.070 -> 75.092 (+0.022 ms)`; `b32_p64` `69.701 -> 71.918 (+2.217 ms)`; `b1_p64` `-0.040 ms`; `b2_p64` `-0.103 ms`; `b3_p64` `-0.503 ms`; *(disclosure: Leg 3 brief ambient spike on `b8_p64=35.776 ms`, `b8_p4096=33.747 ms`)*.
 - **Disclosures & Latency Conservation (`PRIN-EXPLAIN`)**:
   - *M1 Pro `ttft_harnesses` standalone rerun*: An earlier back-to-back run right after `64K` + `pi_agent` passed `12/12 db=0` with `15.25 MB` daemon swap noise; the clean standalone rerun recorded here hit `12/12 db=0` and `swap_delta=0.00 MB`.
-  - *M1 Pro `profile_stage2c3e` `gap_ms` (`27.715 -> 33.721 ms`)*: Not a barrier regression — `profile_stage2c3e` replays Layer 39's heavily Zipfian `exp_ids` across all 40 layers when timing isolated `moe_gu`/`moe_dn` (`-16.56 ms` isolated), whereas `full_ms` runs all 40 real layers (`-9.7 ms` MoE + `-2.8 ms` `hc_down bt32` = `-12.5 ms`, matching `-12.464 ms` AB/BA).
+  - *M1 Pro `profile_stage2c3e` `gap_ms` (`27.715 -> 33.721 ms`)*: Not a barrier regression — `profile_stage2c3e` replays Layer 39's heavily Zipfian `exp_ids` across all 40 layers when timing isolated `moe_gu`/`moe_dn` (`-16.56 ms` isolated), whereas `full_ms` runs all 40 real layers (`~-10.4 ms` MoE + `-2.061 ms` `hc_down bt32` = `-12.464 ms`, matching AB/BA).
+  - *64K needle formatting delta*: Output changed from `**91847**` (`7` tokens, `mtp=5/5`) in `v0.1.27` to `91847` (`5` tokens, `mtp=4/4`) in `v0.1.28` due to FP32 accumulation reordering across `72,890` tokens; both hosts still `PASS 91847` with `100%` MTP acceptance (`4/4`).
 - **Stage-1 v3 Prunes (`PRIN-OCCAM`)**: Rejected `dn_xs_mma_16x8`, `dn_xs_mma_32x8` (`15.62 KiB`, `-0.14..-0.17 ms`), `gu_1s_mma_32x8` (`0/16` both chips), and `gu_1m_mma_32x8` (`0/16` both chips).
 
 ## 2. Historical Baseline Summary (`v0.1.27` Prior Release)
@@ -62,7 +63,7 @@
 | **`v0.1.27`** | `BATCH_MAX=64` (`3` `_b64` `4sg2` MMA kernels, `hc_down bt16`, `moe_grp 24 KiB`, `CAP_5P=3`, `-1` pruned `shexp_down_q8_0_mma_b32`) + `eff_splits` invariance + 6 real GPU bug fixes (incl. `selvec_1tg` cross-SG WAR race) | **`-27.33 s / +16.1%` M2 Max 64K TTFT (`169.6 s`!)**, **`-27.23 s / +7.2%` M1 Pro 64K TTFT**, `pre4k 444.9 / 197.7 tok/s`, `b32_p4096 -1.156 ms` M1 Pro AB/BA, `b64_p4096 472.2 / 199.6 tok/s`, `BatchPipelines: 78` (`195` PSOs) |
 | **`v0.1.28`** | Cold Prefill Phase 2 (`FRN-034..036`): `IQ2_XXS` `32x8` FP32 MoE MMA (`dn` 32L + `gu` 16L, `c>=6`, `n_tok==64`), chip-specialized `hc_down Q8_0 bt32` (`M1Pro14c` only), zero-atomic deterministic SIMD stable scatter (`ushort sg_cnt[16][256]`, `LAW-054`, `0` extra scratch bytes) | **`pre4k 469.0 (+5.4%) / 206.0 (+4.2%) tok/s`**, **`b64_p4096 -3.050 ms (-2.21%)` M2 Max / `-12.464 ms (-3.89%)` M1 Pro AB/BA**, **`-11.95 s` M1 Pro 64K TTFT**, `12/12 db=0` TTFT, `Moe 45 / Batch 79` (`198` PSOs) |
 
-## 3. Reproduction Commands
+## 4. Reproduction Commands
 
 ```sh
 # Contract & unit tests (no model required for lts_evonwork_contract)
