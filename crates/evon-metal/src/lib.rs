@@ -44,7 +44,8 @@ pub use batch::{
     encode_full_40l_forward_multislot_paged, BatchPipelines, MtpBatchScratch, Qwen4BatchScratch,
 };
 pub use batch::{
-    BatchLogitsMode, BatchSlotRun, BATCH_MAX, MAX_LOGITS_SLOTS, QSA_CHUNK_MAX, SNAP_MAX,
+    BatchLogitsMode, BatchSlotRun, BATCH_MAX, MAX_LOGITS_SLOTS, PREFILL_BATCH_MAX, QSA_CHUNK_MAX,
+    SNAP_MAX,
 };
 pub use scheduler::{BatchStepPlan, BatchTokenEntry, ContinuousBatchScheduler, SeqPhase, SeqSlot};
 

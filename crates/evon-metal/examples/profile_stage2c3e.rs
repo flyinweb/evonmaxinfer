@@ -275,14 +275,27 @@ fn main() {
         meta.n_qsa_layers(),
         max_ctx,
         meta.n_vocab,
+        evon_metal::BATCH_MAX,
     );
     let toks: Vec<u32> = (0..128u32).map(|i| 100 + i * 37).collect();
     batch.write_token_ids(&toks);
 
     // Populate diverse expert IDs across all 128 batch slots
     unsafe {
-        let ep = batch.exp_ids.contents().cast::<u32>();
-        let wp = batch.exp_w.contents().cast::<f32>();
+        let ep = batch
+            .exp_ids()
+            .0
+            .contents()
+            .cast::<u8>()
+            .add(batch.exp_ids().1 as usize)
+            .cast::<u32>();
+        let wp = batch
+            .exp_w()
+            .0
+            .contents()
+            .cast::<u8>()
+            .add(batch.exp_w().1 as usize)
+            .cast::<f32>();
         let mut seen = HashSet::new();
         for b in 0..128usize {
             for e in 0..8usize {
@@ -396,8 +409,20 @@ fn main() {
 
         // Re-populate synthetic diverse exp_ids (since full forward overwrote them)
         unsafe {
-            let ep = batch.exp_ids.contents().cast::<u32>();
-            let wp = batch.exp_w.contents().cast::<f32>();
+            let ep = batch
+                .exp_ids()
+                .0
+                .contents()
+                .cast::<u8>()
+                .add(batch.exp_ids().1 as usize)
+                .cast::<u32>();
+            let wp = batch
+                .exp_w()
+                .0
+                .contents()
+                .cast::<u8>()
+                .add(batch.exp_w().1 as usize)
+                .cast::<f32>();
             for b in 0..8usize {
                 for e in 0..8usize {
                     *ep.add(b * 16 + e) = ((b * 7 + e * 31 + (b / 2)) % 256) as u32;
@@ -543,7 +568,7 @@ fn main() {
                         64,
                         weights.weight_slice(desc.ssm_beta_alpha_off),
                         (&batch.mixed, 0),
-                        (&batch.ba, 0),
+                        batch.ba(),
                     );
                     bt.encode_mm(
                         enc,
@@ -554,7 +579,7 @@ fn main() {
                         12_288,
                         weights.weight_slice(desc.attn_qkv_gate_off),
                         (&batch.mixed, 0),
-                        (&batch.qkvz, 0),
+                        batch.qkvz(),
                     );
                 } else {
                     bt.encode_mm(
@@ -566,7 +591,7 @@ fn main() {
                         12_288,
                         weights.weight_slice(desc.attn_qkv_gate_off),
                         (&batch.mixed, 0),
-                        (&batch.qkvz, 0),
+                        batch.qkvz(),
                     );
                     bt.encode_mm(
                         enc,
@@ -577,7 +602,7 @@ fn main() {
                         64,
                         weights.weight_slice(desc.ssm_beta_alpha_off),
                         (&batch.mixed, 0),
-                        (&batch.ba, 0),
+                        batch.ba(),
                     );
                 }
             }
@@ -593,7 +618,7 @@ fn main() {
                     4096,
                     2048,
                     weights.weight_slice(desc.ssm_out_off),
-                    (&batch.gdn_out, 0),
+                    batch.gdn_out(),
                     (&batch.blk_out, 0),
                 );
             }
@@ -622,8 +647,8 @@ fn main() {
                         eps: rms_eps,
                         _pad0: 0,
                     },
-                    (&batch.qkvz, 0),
-                    (&batch.ba, 0),
+                    batch.qkvz(),
+                    batch.ba(),
                     (&state.conv_a, cv_bytes),
                     (&state.conv_b, cv_bytes),
                     weights.weight_slice(desc.ssm_conv1d_off),
@@ -631,7 +656,7 @@ fn main() {
                     weights.weight_slice(desc.ssm_a_off),
                     weights.weight_slice(desc.ssm_norm_off),
                     (&state.ssm_state, st_bytes),
-                    (&batch.gdn_out, 0),
+                    batch.gdn_out(),
                     (&batch.conv_snap, 0),
                     (&batch.ssm_snap, 0),
                 );
@@ -649,7 +674,7 @@ fn main() {
                     8192,
                     weights.weight_slice(q.attn_q_off),
                     (&batch.mixed, 0),
-                    (&batch.q_full, 0),
+                    batch.q_full(),
                 );
                 bt.encode_mm(
                     enc,
@@ -660,7 +685,7 @@ fn main() {
                     512,
                     weights.weight_slice(q.attn_k_off),
                     (&batch.mixed, 0),
-                    (&batch.k, 0),
+                    batch.k(),
                 );
                 bt.encode_mm(
                     enc,
@@ -671,7 +696,7 @@ fn main() {
                     512,
                     weights.weight_slice(q.attn_v_off),
                     (&batch.mixed, 0),
-                    (&batch.v, 0),
+                    batch.v(),
                 );
             }
         });
@@ -687,7 +712,7 @@ fn main() {
                     512,
                     weights.weight_slice(q.idx_q_off),
                     (&batch.mixed, 0),
-                    (&batch.idx_q_raw, 0),
+                    batch.idx_q_raw(),
                 );
                 bt.encode_mm(
                     enc,
@@ -698,7 +723,7 @@ fn main() {
                     128,
                     weights.weight_slice(q.idx_k_off),
                     (&batch.mixed, 0),
-                    (&batch.idx_k_raw, 0),
+                    batch.idx_k_raw(),
                 );
             }
         });
@@ -713,7 +738,7 @@ fn main() {
                     4096,
                     2048,
                     weights.weight_slice(q.attn_out_off),
-                    (&batch.attn_gated, 0),
+                    batch.attn_gated(),
                     (&batch.blk_out, 0),
                 );
             }
@@ -748,19 +773,19 @@ fn main() {
                 qsa_ple.encode_qsa_prep_batch(
                     enc,
                     &prep_args,
-                    (&batch.q_full, 0),
-                    (&batch.k, 0),
-                    (&batch.v, 0),
-                    (&batch.idx_q_raw, 0),
-                    (&batch.idx_k_raw, 0),
+                    batch.q_full(),
+                    batch.k(),
+                    batch.v(),
+                    batch.idx_q_raw(),
+                    batch.idx_k_raw(),
                     (&state.idx_k_ring, qs * ring_layer_bytes),
                     weights.weight_slice(q.q_norm_off),
                     weights.weight_slice(q.k_norm_off),
                     weights.weight_slice(q.idx_q_norm_off),
                     weights.weight_slice(q.idx_k_norm_off),
-                    (&batch.q, 0),
-                    (&batch.gate, 0),
-                    (&batch.idx_q, 0),
+                    batch.q(),
+                    batch.gate(),
+                    batch.idx_q(),
                     (&state.kv_k, qs * kv_layer_bytes),
                     (&state.kv_v, qs * kv_layer_bytes),
                     (&state.idx_k_pooled, qs * pooled_layer_bytes),
@@ -768,7 +793,7 @@ fn main() {
                 qsa_ple.encode_qsa_ring_update_batch(
                     enc,
                     &prep_args,
-                    (&batch.idx_k_raw, 0),
+                    batch.idx_k_raw(),
                     (&state.idx_k_ring, qs * ring_layer_bytes),
                 );
                 let mut c_off = 0usize;
@@ -794,7 +819,7 @@ fn main() {
                             qsa_ple.encode_qsa_idx_score_k128_5r(
                                 enc,
                                 &score_args,
-                                (&batch.idx_q, c_iq_off),
+                                batch.idx_q_at(c_iq_off),
                                 (&state.idx_k_pooled, qs * pooled_layer_bytes),
                                 (&batch.idx_scores, 0),
                             );
@@ -802,7 +827,7 @@ fn main() {
                             qsa_ple.encode_qsa_idx_score_batch(
                                 enc,
                                 &score_args,
-                                (&batch.idx_q, c_iq_off),
+                                batch.idx_q_at(c_iq_off),
                                 (&state.idx_k_pooled, qs * pooled_layer_bytes),
                                 (&batch.idx_scores, 0),
                             );
@@ -853,27 +878,27 @@ fn main() {
                         qsa_ple.encode_qsa_gqa_grouped_mma(
                             enc,
                             &attn_args,
-                            (&batch.q, c_q_off),
-                            (&batch.gate, c_q_off),
+                            batch.q_at(c_q_off),
+                            batch.gate_at(c_q_off),
                             (&state.kv_k, qs * kv_layer_bytes),
                             (&state.kv_v, qs * kv_layer_bytes),
                             (&batch.sel_idxs, 0),
                             (&batch.part_o, 0),
                             (&batch.part_ml, 0),
-                            (&batch.attn_gated, c_q_off),
+                            batch.attn_gated_at(c_q_off),
                         );
                     } else {
                         qsa_ple.encode_qsa_gqa_grouped_v2(
                             enc,
                             &attn_args,
-                            (&batch.q, c_q_off),
-                            (&batch.gate, c_q_off),
+                            batch.q_at(c_q_off),
+                            batch.gate_at(c_q_off),
                             (&state.kv_k, qs * kv_layer_bytes),
                             (&state.kv_v, qs * kv_layer_bytes),
                             (&batch.sel_idxs, 0),
                             (&batch.part_o, 0),
                             (&batch.part_ml, 0),
-                            (&batch.attn_gated, c_q_off),
+                            batch.attn_gated_at(c_q_off),
                         );
                     }
                     if c_off + c_len < n_tok {
@@ -899,7 +924,7 @@ fn main() {
                     8192,
                     weights.weight_slice(p.key_off),
                     (&batch.ple_emb, 0),
-                    (&batch.q_full, 0),
+                    batch.q_full(),
                 );
                 bt.encode_mm_bf16_scalar(
                     enc,
@@ -910,7 +935,7 @@ fn main() {
                     (&batch.ple_emb, 0),
                     (&batch.mixed, 0),
                 );
-                enc.memory_barrier_with_resources(&[&batch.q_full, &batch.mixed]);
+                enc.memory_barrier_with_resources(&[&batch.phase_arena, &batch.mixed]);
                 qsa_ple.encode_ple_gate_conv_batch(
                     enc,
                     &evon_metal::PleGateConvBatchArgs {
@@ -927,7 +952,7 @@ fn main() {
                         _pad1: 0,
                         _pad2: 0,
                     },
-                    (&batch.q_full, 0),
+                    batch.q_full(),
                     (&batch.mixed, 0),
                     weights.weight_slice(p.norm_key_off),
                     weights.weight_slice(p.norm_query_off),
@@ -961,9 +986,9 @@ fn main() {
                     weights.weight_slice(desc.ffn_gate_shexp_off),
                     weights.weight_slice(desc.ffn_up_shexp_off),
                     (&batch.mixed, 0),
-                    (&batch.router_logits, 0),
-                    (&batch.shexp_gate, 0),
-                    (&batch.shexp_mid, 0),
+                    batch.router_logits(),
+                    batch.shexp_gate(),
+                    batch.shexp_mid(),
                 );
                 bt.encode_moe_route_top8_batch(
                     enc,
@@ -973,17 +998,17 @@ fn main() {
                         top_k: top_k_exp,
                         _pad: 0,
                     },
-                    (&batch.router_logits, 0),
-                    (&batch.exp_ids, 0),
-                    (&batch.exp_w, 0),
+                    batch.router_logits(),
+                    batch.exp_ids(),
+                    batch.exp_w(),
                 );
                 bt.encode_ffn_shexp_down_batch(
                     enc,
                     false,
                     &rs_args,
                     weights.weight_slice(desc.ffn_down_shexp_off),
-                    (&batch.shexp_mid, 0),
-                    (&batch.shexp_gate, 0),
+                    batch.shexp_mid(),
+                    batch.shexp_gate(),
                     (&batch.blk_out, 0),
                 );
             }
@@ -1014,10 +1039,10 @@ fn main() {
                             weights.weight_slice(desc.ffn_gate_exps_off),
                             weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
-                            (&batch.router_logits, 0),
-                            (&batch.exp_ids, 0),
-                            (&batch.exp_w, 0),
-                            (&batch.moe_mid, 0),
+                            batch.router_logits(),
+                            batch.exp_ids(),
+                            batch.exp_w(),
+                            batch.moe_mid(),
                             nt,
                             b_ng,
                         );
@@ -1033,10 +1058,10 @@ fn main() {
                             weights.weight_slice(desc.ffn_gate_exps_off),
                             weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
-                            (&batch.router_logits, 0),
-                            (&batch.exp_ids, 0),
-                            (&batch.exp_w, 0),
-                            (&batch.moe_mid, 0),
+                            batch.router_logits(),
+                            batch.exp_ids(),
+                            batch.exp_w(),
+                            batch.moe_mid(),
                             nt,
                             a_ng,
                         );
@@ -1067,9 +1092,9 @@ fn main() {
                             weights.weight_slice(desc.ffn_gate_exps_off),
                             weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
-                            (&batch.exp_ids, 0),
+                            batch.exp_ids(),
                             &batch.moe_grp,
-                            (&batch.moe_mid, 0),
+                            batch.moe_mid(),
                             nt,
                         );
                     } else if let Some((b_var, b_ng)) = evon_metal::moe::iq1_b01_gu_cfg_for(
@@ -1084,8 +1109,8 @@ fn main() {
                             weights.weight_slice(desc.ffn_gate_exps_off),
                             weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
-                            (&batch.exp_ids, 0),
-                            (&batch.moe_mid, 0),
+                            batch.exp_ids(),
+                            batch.moe_mid(),
                             nt,
                             b_ng,
                         );
@@ -1101,8 +1126,8 @@ fn main() {
                             weights.weight_slice(desc.ffn_gate_exps_off),
                             weights.weight_slice(desc.ffn_up_exps_off),
                             (&batch.mixed, 0),
-                            (&batch.exp_ids, 0),
-                            (&batch.moe_mid, 0),
+                            batch.exp_ids(),
+                            batch.moe_mid(),
                             nt,
                             a_ng,
                         );
@@ -1139,15 +1164,15 @@ fn main() {
                     && desc.n_ff_exp == 512
                     && matches!(desc.moe_down_dtype, 16 | 17)
                 {
-                    moe.encode_down_merge_cap_5p_batch(
+                    moe.encode_down_merge_cap_5p_batch_at(
                         enc,
                         &dn_args,
                         weights.weight_slice(desc.ffn_down_exps_off),
-                        (&batch.moe_mid, 0),
-                        (&batch.exp_ids, 0),
-                        (&batch.exp_w, 0),
+                        batch.moe_mid(),
+                        batch.exp_ids(),
+                        batch.exp_w(),
                         &batch.moe_grp,
-                        &batch.moe_dn_part,
+                        batch.moe_dn_part(),
                         (&batch.blk_out, 0),
                         (&batch.blk_out, 0),
                         nt,
@@ -1157,9 +1182,9 @@ fn main() {
                         enc,
                         &dn_args,
                         weights.weight_slice(desc.ffn_down_exps_off),
-                        (&batch.moe_mid, 0),
-                        (&batch.exp_ids, 0),
-                        (&batch.exp_w, 0),
+                        batch.moe_mid(),
+                        batch.exp_ids(),
+                        batch.exp_w(),
                         (&batch.blk_out, 0),
                         (&batch.blk_out, 0),
                         nt,

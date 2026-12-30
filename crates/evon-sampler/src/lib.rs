@@ -15,6 +15,6 @@ pub use json_schema::{
 pub use preset::{validate_edit_args, CodingAgentSamplingPreset, SamplerError};
 pub use reasoning_budget::{BudgetState, ReasoningBudgetSampler, StopReason};
 pub use tool_parser::{
-    parse_qwen_tool_calls, validate_tool_call_against_schema, ParsedAssistantOutput,
-    ParsedToolCall, ToolSchemaRef,
+    parse_json_object_ordered, parse_qwen_tool_calls, parse_qwen_tool_calls_for_schemas,
+    validate_tool_call_against_schema, ParsedAssistantOutput, ParsedToolCall, ToolSchemaRef,
 };

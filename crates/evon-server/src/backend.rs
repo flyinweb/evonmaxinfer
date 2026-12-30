@@ -340,7 +340,7 @@ fn normalize_qwen_tool_calls_if_raw(
                 r#type: "function".into(),
                 function: FunctionCall {
                     name: tc.name.clone(),
-                    arguments: serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into()),
+                    arguments: tc.arguments_json_ordered(),
                 },
             });
         }

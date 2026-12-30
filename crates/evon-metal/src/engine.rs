@@ -710,14 +710,30 @@ mod macos {
                     slot_ctx
                 };
             let mtp_state = MtpMetalState::new(ctx.device(), mtp_ctx, kv_mode, meta.n_vocab);
+            let prefill_batch_cap = if max_slots == 1 {
+                let chip_default = match ctx.chip_profile() {
+                    // v0.1.36 Stage-3b: compact phase_arena (18,560 f32/tok) + half moe_dn_part
+                    // (-56 MiB total) unlocked zero-swap B=1024 on M1 Pro 16 GiB (MoE 52.56 -> 41.06 s).
+                    crate::ChipProfile::M1Pro14c => crate::PREFILL_BATCH_MAX,
+                    _ => crate::PREFILL_BATCH_MAX,
+                };
+                std::env::var("EVON_PREFILL_BATCH_CAP")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .map(|v| (v.clamp(BATCH_MAX, crate::PREFILL_BATCH_MAX) / BATCH_MAX) * BATCH_MAX)
+                    .unwrap_or(chip_default)
+            } else {
+                BATCH_MAX
+            };
             let batch = Qwen4BatchScratch::new(
                 ctx.device(),
                 meta.n_gdn_layers(),
                 meta.n_qsa_layers(),
                 slot_ctx,
                 meta.n_vocab,
+                prefill_batch_cap,
             );
-            let mtp_batch = MtpBatchScratch::new(ctx.device(), mtp_ctx);
+            let mtp_batch = MtpBatchScratch::new(ctx.device(), mtp_ctx, prefill_batch_cap);
 
             let shard1_bytes = s1.as_bytes().len() as u64;
             let model_fingerprint = evon_kv::compute_model_fingerprint(&[
@@ -1232,7 +1248,7 @@ mod macos {
                     .h_out_ring
                     .contents()
                     .cast::<u8>()
-                    .add(BATCH_MAX * 8192 * 4)
+                    .add(self.batch.batch_cap * 8192 * 4)
             };
             let mtp_ring_ptr = self.mtp_state.idx_k_ring.contents().cast::<u8>();
             let mtp_kv_k_ptr = self.mtp_state.kv_k.contents().cast::<u8>();
@@ -1399,7 +1415,7 @@ mod macos {
                     .h_out_ring
                     .contents()
                     .cast::<u8>()
-                    .add(BATCH_MAX * 8192 * 4)
+                    .add(self.batch.batch_cap * 8192 * 4)
             };
             let mtp_ring_ptr = self.mtp_state.idx_k_ring.contents().cast::<u8>();
             let mtp_kv_k_ptr = self.mtp_state.kv_k.contents().cast::<u8>();
@@ -1643,7 +1659,13 @@ mod macos {
                     prev.wait_until_completed();
                     ensure_cb_completed(&prev, "prefill_chunks_range")?;
                 }
-                let nb = (tokens.len() - off).min(BATCH_MAX);
+                let rem = tokens.len() - off;
+                let cap = self.batch.batch_cap;
+                let nb = if rem >= BATCH_MAX {
+                    (rem & !127).min(cap)
+                } else {
+                    rem
+                };
                 let is_last = off + nb == tokens.len();
                 let chunk = &tokens[off..off + nb];
                 for &tok in chunk {
@@ -1690,106 +1712,128 @@ mod macos {
                 );
                 enc.end_encoding();
 
-                // Sync blk.40 MTP KV cache in the same chunk command buffer using a blit to stage h_in
+                // Sync blk.40 MTP KV cache in the same chunk command buffer using <= BATCH_MAX steps.
                 if sync_mtp && off == 0 && nb >= 2 {
                     let m_len = nb - 1;
                     self.mtp_batch.write_token_ids_slot(slot, &chunk[1..nb]);
-                    let blit = cb.new_blit_command_encoder();
-                    blit.copy_from_buffer(
-                        &self.batch.h_out_ring,
-                        0,
-                        &self.mtp_batch.h_in_batch,
-                        0,
-                        (m_len * 8192 * 4) as u64,
-                    );
-                    blit.end_encoding();
-                    let enc_m =
-                        cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                    self.mtp_state.encode_mtp_batch(
-                        &self.ctx,
-                        enc_m,
-                        &self.mtp_batch,
-                        &self.weights_buf,
-                        &self.mtp_offsets,
-                        &self.head,
-                        (self.mtp_batch.token_ids_buf(slot), 0),
-                        (&self.mtp_batch.h_in_batch, 0),
-                        (&self.mtp_batch.argmax_out, 0),
-                        m_len,
-                        0,
-                        self.meta.rope_sections,
-                        self.meta.rope_freq_base,
-                        self.meta.indexer_top_k as u32,
-                        self.meta.indexer_kpool as u32,
-                        self.meta.n_expert as u32,
-                        self.meta.n_expert_used as u32,
-                        self.meta.n_ff_exp as u32,
-                        self.meta.rms_eps,
-                        0,
-                        false,
-                        self.meta.n_vocab,
-                    );
-                    enc_m.end_encoding();
+                    let mut m_off = 0usize;
+                    while m_off < m_len {
+                        let step = (m_len - m_off).min(BATCH_MAX);
+                        let blit = cb.new_blit_command_encoder();
+                        blit.copy_from_buffer(
+                            &self.batch.h_out_ring,
+                            (m_off * 8192 * 4) as u64,
+                            &self.mtp_batch.h_in_batch,
+                            0,
+                            (step * 8192 * 4) as u64,
+                        );
+                        blit.end_encoding();
+                        let enc_m = cb.compute_command_encoder_with_dispatch_type(
+                            MTLDispatchType::Concurrent,
+                        );
+                        self.mtp_state.encode_mtp_batch(
+                            &self.ctx,
+                            enc_m,
+                            &self.mtp_batch,
+                            &self.weights_buf,
+                            &self.mtp_offsets,
+                            &self.head,
+                            (self.mtp_batch.token_ids_buf(slot), (m_off * 4) as u64),
+                            (&self.mtp_batch.h_in_batch, 0),
+                            (&self.mtp_batch.argmax_out, 0),
+                            step,
+                            m_off as u32,
+                            self.meta.rope_sections,
+                            self.meta.rope_freq_base,
+                            self.meta.indexer_top_k as u32,
+                            self.meta.indexer_kpool as u32,
+                            self.meta.n_expert as u32,
+                            self.meta.n_expert_used as u32,
+                            self.meta.n_ff_exp as u32,
+                            self.meta.rms_eps,
+                            0,
+                            false,
+                            self.meta.n_vocab,
+                        );
+                        enc_m.end_encoding();
+                        m_off += step;
+                    }
                     self.mtp_pos = m_len;
                     self.mtp_dirty_tokens = self.mtp_dirty_tokens.max(self.mtp_pos);
                 } else if sync_mtp && off > 0 {
                     self.mtp_batch.write_token_ids_slot(slot, chunk);
-                    let blit = cb.new_blit_command_encoder();
-                    blit.copy_from_buffer(
-                        &self.batch.h_out_ring,
-                        (BATCH_MAX * 8192 * 4) as u64,
-                        &self.mtp_batch.h_in_batch,
-                        0,
-                        8192 * 4,
-                    );
-                    if nb > 1 {
-                        blit.copy_from_buffer(
-                            &self.batch.h_out_ring,
-                            0,
-                            &self.mtp_batch.h_in_batch,
-                            8192 * 4,
-                            ((nb - 1) * 8192 * 4) as u64,
+                    let mut m_off = 0usize;
+                    while m_off < nb {
+                        let step = (nb - m_off).min(BATCH_MAX);
+                        let blit = cb.new_blit_command_encoder();
+                        if m_off == 0 {
+                            blit.copy_from_buffer(
+                                &self.batch.h_out_ring,
+                                (cap * 8192 * 4) as u64,
+                                &self.mtp_batch.h_in_batch,
+                                0,
+                                8192 * 4,
+                            );
+                            if step > 1 {
+                                blit.copy_from_buffer(
+                                    &self.batch.h_out_ring,
+                                    0,
+                                    &self.mtp_batch.h_in_batch,
+                                    8192 * 4,
+                                    ((step - 1) * 8192 * 4) as u64,
+                                );
+                            }
+                        } else {
+                            blit.copy_from_buffer(
+                                &self.batch.h_out_ring,
+                                ((m_off - 1) * 8192 * 4) as u64,
+                                &self.mtp_batch.h_in_batch,
+                                0,
+                                (step * 8192 * 4) as u64,
+                            );
+                        }
+                        blit.end_encoding();
+                        let enc_m = cb.compute_command_encoder_with_dispatch_type(
+                            MTLDispatchType::Concurrent,
                         );
+                        self.mtp_state.encode_mtp_batch(
+                            &self.ctx,
+                            enc_m,
+                            &self.mtp_batch,
+                            &self.weights_buf,
+                            &self.mtp_offsets,
+                            &self.head,
+                            (self.mtp_batch.token_ids_buf(slot), (m_off * 4) as u64),
+                            (&self.mtp_batch.h_in_batch, 0),
+                            (&self.mtp_batch.argmax_out, 0),
+                            step,
+                            (off - 1 + m_off) as u32,
+                            self.meta.rope_sections,
+                            self.meta.rope_freq_base,
+                            self.meta.indexer_top_k as u32,
+                            self.meta.indexer_kpool as u32,
+                            self.meta.n_expert as u32,
+                            self.meta.n_expert_used as u32,
+                            self.meta.n_ff_exp as u32,
+                            self.meta.rms_eps,
+                            0,
+                            false,
+                            self.meta.n_vocab,
+                        );
+                        enc_m.end_encoding();
+                        m_off += step;
                     }
-                    blit.end_encoding();
-                    let enc_m =
-                        cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-                    self.mtp_state.encode_mtp_batch(
-                        &self.ctx,
-                        enc_m,
-                        &self.mtp_batch,
-                        &self.weights_buf,
-                        &self.mtp_offsets,
-                        &self.head,
-                        (self.mtp_batch.token_ids_buf(slot), 0),
-                        (&self.mtp_batch.h_in_batch, 0),
-                        (&self.mtp_batch.argmax_out, 0),
-                        nb,
-                        (off - 1) as u32,
-                        self.meta.rope_sections,
-                        self.meta.rope_freq_base,
-                        self.meta.indexer_top_k as u32,
-                        self.meta.indexer_kpool as u32,
-                        self.meta.n_expert as u32,
-                        self.meta.n_expert_used as u32,
-                        self.meta.n_ff_exp as u32,
-                        self.meta.rms_eps,
-                        0,
-                        false,
-                        self.meta.n_vocab,
-                    );
-                    enc_m.end_encoding();
                     self.mtp_pos = off - 1 + nb;
                     self.mtp_dirty_tokens = self.mtp_dirty_tokens.max(self.mtp_pos);
                 }
 
-                // Keep h_target[off + nb - 1] in slot BATCH_MAX (`h_prev`)
+                // Keep h_target[off + nb - 1] in slot `cap` (`h_prev`)
                 let blit_prev = cb.new_blit_command_encoder();
                 blit_prev.copy_from_buffer(
                     &self.batch.h_out_ring,
                     ((nb - 1) * 8192 * 4) as u64,
                     &self.batch.h_out_ring,
-                    (BATCH_MAX * 8192 * 4) as u64,
+                    (cap * 8192 * 4) as u64,
                     8192 * 4,
                 );
                 blit_prev.end_encoding();
@@ -2151,7 +2195,7 @@ mod macos {
                 let base = self.batch.h_out_ring.contents().cast::<f32>();
                 std::ptr::copy_nonoverlapping(
                     base.add(slot * 8192),
-                    base.add(BATCH_MAX * 8192),
+                    base.add(self.batch.batch_cap * 8192),
                     8192,
                 );
             }
@@ -2490,7 +2534,7 @@ mod macos {
                     .h_out_ring
                     .contents()
                     .cast::<f32>()
-                    .add(BATCH_MAX * 8192);
+                    .add(self.batch.batch_cap * 8192);
                 std::ptr::copy_nonoverlapping(prev, dst.add(m * 8192), 8192);
             }
             let start_pos = self.mtp_pos;
@@ -3241,8 +3285,9 @@ mod macos {
                             }
                             self.flush_mtp_sync_chunks(BATCH_MAX - crate::SNAP_MAX - 1);
                             self.mtp_sync_toks.push(last_tok);
-                            self.mtp_sync_h
-                                .extend_from_slice(self.batch.h_out_slot_slice(BATCH_MAX));
+                            self.mtp_sync_h.extend_from_slice(
+                                self.batch.h_out_slot_slice(self.batch.batch_cap),
+                            );
                             self.copy_h_slot_to_prev(0);
                             self.seq_pos = p + 1;
                             let next_tok = if let Some(ft) = forcing_now {
@@ -3575,8 +3620,9 @@ mod macos {
                             if used_cpu_draft {
                                 self.flush_mtp_sync_chunks(BATCH_MAX - crate::SNAP_MAX - 1);
                                 self.mtp_sync_toks.push(last_tok);
-                                self.mtp_sync_h
-                                    .extend_from_slice(self.batch.h_out_slot_slice(BATCH_MAX));
+                                self.mtp_sync_h.extend_from_slice(
+                                    self.batch.h_out_slot_slice(self.batch.batch_cap),
+                                );
                             }
                             for (i, &(draft_tok, _)) in drafts.iter().enumerate().take(n_keep) {
                                 self.mtp_sync_toks.push(draft_tok);
@@ -3670,8 +3716,9 @@ mod macos {
                         if used_cpu_draft {
                             self.flush_mtp_sync_chunks(BATCH_MAX - crate::SNAP_MAX - 1);
                             self.mtp_sync_toks.push(last_tok);
-                            self.mtp_sync_h
-                                .extend_from_slice(self.batch.h_out_slot_slice(BATCH_MAX));
+                            self.mtp_sync_h.extend_from_slice(
+                                self.batch.h_out_slot_slice(self.batch.batch_cap),
+                            );
                         }
                         for (i, &(draft_tok, _)) in drafts.iter().enumerate().take(n_acc) {
                             self.mtp_sync_toks.push(draft_tok);

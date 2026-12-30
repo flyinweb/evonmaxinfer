@@ -3,10 +3,39 @@
 //! Strips `<think>...</think>` blocks before scanning for `<tool_call>` so tool-call examples
 //! discussed inside reasoning traces are never promoted to executable calls.
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use std::fmt;
 
 use crate::SamplerError;
+
+/// Parses a JSON object string into key/value pairs preserving exact key declaration order
+/// without enabling `serde_json/preserve_order` (zero extra crate dependencies).
+pub fn parse_json_object_ordered(raw: &str) -> Result<Vec<(String, Value)>, serde_json::Error> {
+    struct OrderedObject(Vec<(String, Value)>);
+    impl<'de> Deserialize<'de> for OrderedObject {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ObjVisitor;
+            impl<'de> Visitor<'de> for ObjVisitor {
+                type Value = OrderedObject;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                        out.push((k, v));
+                    }
+                    Ok(OrderedObject(out))
+                }
+            }
+            deserializer.deserialize_map(ObjVisitor)
+        }
+    }
+    let parsed: OrderedObject = serde_json::from_str(raw)?;
+    Ok(parsed.0)
+}
 
 /// Structured tool call extracted from model output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -15,6 +44,31 @@ pub struct ParsedToolCall {
     pub name: String,
     /// Parsed JSON arguments object.
     pub arguments: Value,
+    /// Parsed arguments in exact source emission/declaration order (Issue `#38`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments_ordered: Vec<(String, Value)>,
+}
+
+impl ParsedToolCall {
+    /// Serializes `arguments` preserving exact emission key order so multi-turn prompt
+    /// reserialization matches the live KV prefix verbatim (`diff_bits == 0`, Issue `#38`).
+    #[must_use]
+    pub fn arguments_json_ordered(&self) -> String {
+        if self.arguments_ordered.is_empty() {
+            return self.arguments.to_string();
+        }
+        let mut out = String::from("{");
+        for (i, (k, v)) in self.arguments_ordered.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
+            out.push(':');
+            out.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "null".into()));
+        }
+        out.push('}');
+        out
+    }
 }
 
 /// Result of splitting a raw assistant completion into reasoning, visible text, and tool calls.
@@ -39,6 +93,16 @@ pub struct ToolSchemaRef {
 
 /// Extracts `<think>` reasoning and parses Qwen4 XML or Hermes JSON `<tool_call>` blocks.
 pub fn parse_qwen_tool_calls(raw: &str) -> Result<ParsedAssistantOutput, SamplerError> {
+    parse_qwen_tool_calls_for_schemas(raw, &[])
+}
+
+/// Schema-aware variant of [`parse_qwen_tool_calls`] preserving exact argument order
+/// (Issue `#38`) and Python-style XML booleans `"True"`/`"False"` while keeping `"string"`
+/// schema fields strictly typed as strings (Issue `#39`).
+pub fn parse_qwen_tool_calls_for_schemas(
+    raw: &str,
+    schemas: &[ToolSchemaRef],
+) -> Result<ParsedAssistantOutput, SamplerError> {
     let (reasoning, without_think) = strip_think_blocks(raw);
     let mut visible = String::with_capacity(without_think.len());
     let mut tool_calls = Vec::new();
@@ -55,7 +119,7 @@ pub fn parse_qwen_tool_calls(raw: &str) -> Result<ParsedAssistantOutput, Sampler
         let end = body_start + rel_end;
         let body = without_think[body_start..end].trim();
 
-        let call = parse_single_tool_call_body(body)?;
+        let call = parse_single_tool_call_body(body, schemas)?;
         tool_calls.push(call);
         cursor = end + "</tool_call>".len();
     }
@@ -171,20 +235,26 @@ fn strip_think_blocks(raw: &str) -> (Option<String>, String) {
     (reasoning, visible)
 }
 
-fn parse_single_tool_call_body(body: &str) -> Result<ParsedToolCall, SamplerError> {
+fn parse_single_tool_call_body(
+    body: &str,
+    schemas: &[ToolSchemaRef],
+) -> Result<ParsedToolCall, SamplerError> {
     if body.is_empty() {
         return Err(SamplerError::MalformedToolCall(
             "empty <tool_call> body".into(),
         ));
     }
     if body.starts_with("<function=") {
-        parse_qwen_xml_call(body)
+        parse_qwen_xml_call(body, schemas)
     } else {
         parse_hermes_json_call(body)
     }
 }
 
-fn parse_qwen_xml_call(body: &str) -> Result<ParsedToolCall, SamplerError> {
+fn parse_qwen_xml_call(
+    body: &str,
+    schemas: &[ToolSchemaRef],
+) -> Result<ParsedToolCall, SamplerError> {
     let after_prefix = body
         .strip_prefix("<function=")
         .ok_or_else(|| SamplerError::MalformedToolCall("expected <function=...>".into()))?;
@@ -197,6 +267,11 @@ fn parse_qwen_xml_call(body: &str) -> Result<ParsedToolCall, SamplerError> {
             "empty function name".into(),
         ));
     }
+    let props = schemas
+        .iter()
+        .find(|s| s.name == name)
+        .and_then(|s| s.parameters.get("properties"))
+        .and_then(Value::as_object);
     let inner_start = name_end + 1;
     let close_rel = after_prefix[inner_start..]
         .find("</function>")
@@ -204,6 +279,7 @@ fn parse_qwen_xml_call(body: &str) -> Result<ParsedToolCall, SamplerError> {
     let params_raw = &after_prefix[inner_start..inner_start + close_rel];
 
     let mut args = Map::new();
+    let mut args_ordered = Vec::new();
     let mut cursor = 0usize;
     while let Some(rel_p) = params_raw[cursor..].find("<parameter=") {
         let p_start = cursor + rel_p + "<parameter=".len();
@@ -217,7 +293,16 @@ fn parse_qwen_xml_call(body: &str) -> Result<ParsedToolCall, SamplerError> {
             .ok_or_else(|| SamplerError::MalformedToolCall("missing </parameter>".into()))?;
         let raw_val = &params_raw[val_start..val_start + val_end_rel];
         let trimmed_nl = strip_single_outer_newlines(raw_val);
-        let value = parse_xml_param_value(trimmed_nl);
+        let expected_type = props
+            .and_then(|p| p.get(key))
+            .and_then(|ps| ps.get("type"))
+            .and_then(Value::as_str);
+        let value = parse_xml_param_value(trimmed_nl, expected_type);
+        if let Some(slot) = args_ordered.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = value.clone();
+        } else {
+            args_ordered.push((key.to_string(), value.clone()));
+        }
         args.insert(key.to_string(), value);
         cursor = val_start + val_end_rel + "</parameter>".len();
     }
@@ -225,6 +310,7 @@ fn parse_qwen_xml_call(body: &str) -> Result<ParsedToolCall, SamplerError> {
     Ok(ParsedToolCall {
         name: name.to_string(),
         arguments: Value::Object(args),
+        arguments_ordered: args_ordered,
     })
 }
 
@@ -234,12 +320,16 @@ fn strip_single_outer_newlines(s: &str) -> &str {
     s
 }
 
-fn parse_xml_param_value(raw: &str) -> Value {
+fn parse_xml_param_value(raw: &str, expected_type: Option<&str>) -> Value {
+    if expected_type == Some("string") {
+        // Preserve exact string literal even for "True", "false", "null", or digits.
+        return Value::String(raw.to_string());
+    }
     let trimmed = raw.trim();
-    if trimmed == "true" {
+    if matches!(trimmed, "true" | "True") {
         return Value::Bool(true);
     }
-    if trimmed == "false" {
+    if matches!(trimmed, "false" | "False") {
         return Value::Bool(false);
     }
     if trimmed == "null" {
@@ -263,19 +353,39 @@ fn parse_xml_param_value(raw: &str) -> Value {
 }
 
 fn parse_hermes_json_call(body: &str) -> Result<ParsedToolCall, SamplerError> {
-    let obj: Value = serde_json::from_str(body)
+    let top_ordered = parse_json_object_ordered(body)
         .map_err(|e| SamplerError::MalformedToolCall(format!("invalid JSON tool call: {e}")))?;
-    let name = obj
-        .get("name")
-        .and_then(Value::as_str)
+    let name = top_ordered
+        .iter()
+        .find(|(k, _)| k == "name")
+        .and_then(|(_, v)| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| SamplerError::MalformedToolCall("JSON tool call missing `name`".into()))?;
-    let arguments = match obj.get("arguments") {
-        Some(Value::Object(m)) => Value::Object(m.clone()),
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s).map_err(|e| {
-            SamplerError::MalformedToolCall(format!("invalid stringified arguments JSON: {e}"))
-        })?,
-        None => Value::Object(Map::new()),
+    let raw_args = top_ordered
+        .iter()
+        .find(|(k, _)| k == "arguments")
+        .map(|(_, v)| v);
+    let (arguments, arguments_ordered) = match raw_args {
+        Some(Value::Object(_)) => {
+            // Re-extract ordered keys directly from the original JSON text's "arguments" object
+            // (fallback to `Value::Object` order if needed).
+            let ord = extract_raw_arguments_order(body).unwrap_or_else(|| {
+                raw_args
+                    .and_then(Value::as_object)
+                    .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                    .unwrap_or_default()
+            });
+            let map: Map<String, Value> = ord.iter().cloned().collect();
+            (Value::Object(map), ord)
+        }
+        Some(Value::String(s)) => {
+            let ord = parse_json_object_ordered(s).map_err(|e| {
+                SamplerError::MalformedToolCall(format!("invalid stringified arguments JSON: {e}"))
+            })?;
+            let map: Map<String, Value> = ord.iter().cloned().collect();
+            (Value::Object(map), ord)
+        }
+        None => (Value::Object(Map::new()), Vec::new()),
         Some(other) => {
             return Err(SamplerError::MalformedToolCall(format!(
                 "tool call `arguments` must be object or JSON string, got {other}"
@@ -285,7 +395,60 @@ fn parse_hermes_json_call(body: &str) -> Result<ParsedToolCall, SamplerError> {
     Ok(ParsedToolCall {
         name: name.to_string(),
         arguments,
+        arguments_ordered,
     })
+}
+
+fn extract_raw_arguments_order(body: &str) -> Option<Vec<(String, Value)>> {
+    struct TopVisitor;
+    impl<'de> Visitor<'de> for TopVisitor {
+        type Value = Option<Vec<(String, Value)>>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object with optional arguments")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut found = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "arguments" {
+                    struct OrdVal(Option<Vec<(String, Value)>>);
+                    impl<'de> Deserialize<'de> for OrdVal {
+                        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                            struct V;
+                            impl<'de> Visitor<'de> for V {
+                                type Value = OrdVal;
+                                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                                    f.write_str("object or value")
+                                }
+                                fn visit_map<M: MapAccess<'de>>(
+                                    self,
+                                    mut m: M,
+                                ) -> Result<Self::Value, M::Error> {
+                                    let mut out = Vec::new();
+                                    while let Some((k, v)) = m.next_entry::<String, Value>()? {
+                                        out.push((k, v));
+                                    }
+                                    Ok(OrdVal(Some(out)))
+                                }
+                                fn visit_str<E: de::Error>(
+                                    self,
+                                    _: &str,
+                                ) -> Result<Self::Value, E> {
+                                    Ok(OrdVal(None))
+                                }
+                            }
+                            d.deserialize_any(V)
+                        }
+                    }
+                    found = map.next_value::<OrdVal>()?.0;
+                } else {
+                    let _: de::IgnoredAny = map.next_value()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+    let mut des = serde_json::Deserializer::from_str(body);
+    des.deserialize_map(TopVisitor).ok().flatten()
 }
 
 fn matches_json_type(val: &Value, expected: &str) -> bool {
@@ -355,6 +518,7 @@ mod tests {
             vec![ParsedToolCall {
                 name: "read".into(),
                 arguments: json!({"path": "Cargo.toml"}),
+                arguments_ordered: vec![("path".into(), json!("Cargo.toml"))],
             }]
         );
     }
@@ -363,6 +527,70 @@ mod tests {
     fn rejects_malformed_tool_call() {
         assert!(parse_qwen_tool_calls("<tool_call>{\"name\":\"read\"").is_err());
         assert!(parse_qwen_tool_calls("<tool_call><function=read></tool_call>").is_err());
+    }
+
+    #[test]
+    fn issue38_preserves_parameter_order_roundtrip() {
+        let raw = concat!(
+            "<tool_call>\n",
+            "<function=replace_line>\n",
+            "<parameter=path>\nservices/billing/enforce.py\n</parameter>\n",
+            "<parameter=old>\nreturn amount > 8371\n</parameter>\n",
+            "<parameter=new>\nreturn amount >= 8371\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let parsed = parse_qwen_tool_calls(raw).unwrap();
+        let emitted = parsed.tool_calls[0].arguments_json_ordered();
+        assert_eq!(
+            emitted,
+            r#"{"path":"services/billing/enforce.py","old":"return amount > 8371","new":"return amount >= 8371"}"#
+        );
+        let reparsed = parse_json_object_ordered(&emitted).unwrap();
+        let keys: Vec<&str> = reparsed.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["path", "old", "new"]);
+    }
+
+    #[test]
+    fn issue39_parses_python_bools_and_respects_string_schema() {
+        let schemas = vec![
+            ToolSchemaRef {
+                name: "forest_growth_forecast".into(),
+                parameters: json!({
+                    "type": "object",
+                    "required": ["include_human_impact", "location", "years"],
+                    "properties": {
+                        "include_human_impact": {"type": "boolean"},
+                        "location": {"type": "string"},
+                        "years": {"type": "integer"}
+                    }
+                }),
+            },
+            ToolSchemaRef {
+                name: "get_sculpture_info".into(),
+                parameters: json!({
+                    "type": "object",
+                    "required": ["detail"],
+                    "properties": {
+                        "detail": {"type": "boolean"},
+                        "label": {"type": "string"}
+                    }
+                }),
+            },
+        ];
+        let raw112 = "<tool_call>\n<function=forest_growth_forecast>\n<parameter=include_human_impact>\nTrue\n</parameter>\n<parameter=location>\nYellowstone National Park\n</parameter>\n<parameter=years>\n5\n</parameter>\n</function>\n</tool_call>";
+        let p112 = parse_qwen_tool_calls_for_schemas(raw112, &schemas).unwrap();
+        let c112 = &p112.tool_calls[0];
+        assert!(validate_tool_call_against_schema(c112, &schemas).is_ok());
+        assert_eq!(c112.arguments["include_human_impact"], json!(true));
+        assert_eq!(c112.arguments["years"], json!(5));
+
+        let raw160 = "<tool_call>\n<function=get_sculpture_info>\n<parameter=detail>\nFalse\n</parameter>\n<parameter=label>\nTrue\n</parameter>\n</function>\n</tool_call>";
+        let p160 = parse_qwen_tool_calls_for_schemas(raw160, &schemas).unwrap();
+        let c160 = &p160.tool_calls[0];
+        assert!(validate_tool_call_against_schema(c160, &schemas).is_ok());
+        assert_eq!(c160.arguments["detail"], json!(false));
+        assert_eq!(c160.arguments["label"], json!("True"));
     }
 
     #[test]
@@ -382,24 +610,28 @@ mod tests {
         let ok = ParsedToolCall {
             name: "read".into(),
             arguments: json!({"path": "src/lib.rs", "offset": 1}),
+            arguments_ordered: Vec::new(),
         };
         assert!(validate_tool_call_against_schema(&ok, &schemas).is_ok());
 
         let unknown = ParsedToolCall {
             name: "exec".into(),
             arguments: json!({}),
+            arguments_ordered: Vec::new(),
         };
         assert!(validate_tool_call_against_schema(&unknown, &schemas).is_err());
 
         let missing = ParsedToolCall {
             name: "read".into(),
             arguments: json!({"offset": 1}),
+            arguments_ordered: Vec::new(),
         };
         assert!(validate_tool_call_against_schema(&missing, &schemas).is_err());
 
         let bad_type = ParsedToolCall {
             name: "read".into(),
             arguments: json!({"path": "src/lib.rs", "offset": "abc"}),
+            arguments_ordered: Vec::new(),
         };
         assert!(validate_tool_call_against_schema(&bad_type, &schemas).is_err());
     }

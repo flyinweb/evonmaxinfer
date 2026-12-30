@@ -1,7 +1,9 @@
 //! Pure Rust + Metal `InferenceBackend` wrapping [`evon_metal::Qwen4NativeEngine`] on a
 //! dedicated worker OS thread (zero `unsafe impl Send` for Metal objects).
 
-use evon_sampler::{parse_qwen_tool_calls, validate_tool_call_against_schema, ToolSchemaRef};
+use evon_sampler::{
+    parse_qwen_tool_calls_for_schemas, validate_tool_call_against_schema, ToolSchemaRef,
+};
 #[cfg(test)]
 use serde_json::{json, Value};
 
@@ -48,7 +50,6 @@ pub struct QwenSseFramer {
     include_usage: bool,
     sent_role: bool,
     stripped_leading_nl: bool,
-    emitted_tool_header: Option<String>,
 }
 
 impl QwenSseFramer {
@@ -74,44 +75,7 @@ impl QwenSseFramer {
             include_usage,
             sent_role: false,
             stripped_leading_nl: effort_is_off,
-            emitted_tool_header: None,
         }
-    }
-
-    fn try_emit_tool_header(&mut self) -> String {
-        if self.phase != SsePhase::InToolCalls || self.emitted_tool_header.is_some() {
-            return String::new();
-        }
-        let Some(rest) = self.tool_buf.strip_prefix("<tool_call>\n<function=") else {
-            return String::new();
-        };
-        let Some(end) = rest.find(">\n") else {
-            return String::new();
-        };
-        let fn_name = &rest[..end];
-        if fn_name.is_empty() {
-            return String::new();
-        }
-        let allowed = self.schemas.is_empty() || self.schemas.iter().any(|s| s.name == fn_name);
-        if !allowed {
-            return String::new();
-        }
-        let name = fn_name.to_string();
-        self.emitted_tool_header = Some(name.clone());
-        self.make_delta_sse(
-            None,
-            None,
-            Some(vec![ToolCallDelta {
-                index: 0,
-                id: Some("call_evon_native_0".to_string()),
-                r#type: Some("function".to_string()),
-                function: Some(FunctionCallDelta {
-                    name: Some(name),
-                    arguments: Some(String::new()),
-                }),
-            }]),
-            None,
-        )
     }
 
     fn take_role(&mut self) -> Option<String> {
@@ -157,8 +121,9 @@ impl QwenSseFramer {
         let mut out = String::new();
         match self.phase {
             SsePhase::InToolCalls => {
+                // Issue #39: buffer entire `<tool_call>` until `finish()` so we never emit
+                // a dangling empty-args stub before schema validation succeeds.
                 self.tool_buf.push_str(delta);
-                out.push_str(&self.try_emit_tool_header());
                 return out;
             }
             SsePhase::InThink | SsePhase::Body => {
@@ -211,7 +176,6 @@ impl QwenSseFramer {
                         self.pending.clear();
                         self.tool_buf.push_str(&rest);
                         self.phase = SsePhase::InToolCalls;
-                        out.push_str(&self.try_emit_tool_header());
                         break;
                     }
                     let hold = partial_tag_len(&self.pending, TC_OPEN);
@@ -256,7 +220,7 @@ impl QwenSseFramer {
             }
             SsePhase::InToolCalls => {
                 let raw_tc = std::mem::take(&mut self.tool_buf);
-                let parsed = parse_qwen_tool_calls(&raw_tc).ok();
+                let parsed = parse_qwen_tool_calls_for_schemas(&raw_tc, &self.schemas).ok();
                 if let Some(parsed) = parsed.filter(|p| !p.tool_calls.is_empty()) {
                     let valid = self.schemas.is_empty()
                         || parsed
@@ -264,33 +228,20 @@ impl QwenSseFramer {
                             .iter()
                             .all(|c| validate_tool_call_against_schema(c, &self.schemas).is_ok());
                     if valid {
-                        let header_matches_first = self.emitted_tool_header.as_deref()
-                            == Some(parsed.tool_calls[0].name.as_str());
                         let deltas: Vec<ToolCallDelta> = parsed
                             .tool_calls
                             .into_iter()
                             .enumerate()
                             .map(|(idx, call)| {
-                                if idx == 0 && header_matches_first {
-                                    ToolCallDelta {
-                                        index: 0,
-                                        id: None,
-                                        r#type: None,
-                                        function: Some(FunctionCallDelta {
-                                            name: None,
-                                            arguments: Some(call.arguments.to_string()),
-                                        }),
-                                    }
-                                } else {
-                                    ToolCallDelta {
-                                        index: idx,
-                                        id: Some(format!("call_evon_native_{idx}")),
-                                        r#type: Some("function".to_string()),
-                                        function: Some(FunctionCallDelta {
-                                            name: Some(call.name),
-                                            arguments: Some(call.arguments.to_string()),
-                                        }),
-                                    }
+                                let args_json = call.arguments_json_ordered();
+                                ToolCallDelta {
+                                    index: idx,
+                                    id: Some(format!("call_evon_native_{idx}")),
+                                    r#type: Some("function".to_string()),
+                                    function: Some(FunctionCallDelta {
+                                        name: Some(call.name),
+                                        arguments: Some(args_json),
+                                    }),
                                 }
                             })
                             .collect();
@@ -349,8 +300,9 @@ mod macos_backend {
         Qwen4NativeEngine, WarmupPrefixSpec, BATCH_MAX, MAX_LOGITS_SLOTS,
     };
     use evon_sampler::{
-        parse_qwen_tool_calls, validate_tool_call_against_schema, verify_structured_json,
-        ReasoningBudgetSampler, StopReason, StructuredOutputSpec, ToolSchemaRef,
+        parse_json_object_ordered, parse_qwen_tool_calls_for_schemas,
+        validate_tool_call_against_schema, verify_structured_json, ReasoningBudgetSampler,
+        StopReason, StructuredOutputSpec, ToolSchemaRef,
     };
     use futures_util::stream;
     use serde_json::{json, Value};
@@ -1155,19 +1107,16 @@ mod macos_backend {
                         .unwrap_or(&[])
                         .iter()
                         .map(|tc| {
-                            let parsed_args =
-                                serde_json::from_str::<Value>(&tc.function.arguments).ok();
-                            let arguments = parsed_args
-                                .as_ref()
-                                .and_then(Value::as_object)
-                                .map(|obj| {
-                                    obj.iter()
+                            let arguments = parse_json_object_ordered(&tc.function.arguments)
+                                .map(|pairs| {
+                                    pairs
+                                        .into_iter()
                                         .map(|(k, v)| {
                                             let vs = match v {
-                                                Value::String(s) => s.clone(),
+                                                Value::String(s) => s,
                                                 other => other.to_string(),
                                             };
-                                            (k.clone(), vs)
+                                            (k, vs)
                                         })
                                         .collect()
                                 })
@@ -1465,7 +1414,19 @@ mod macos_backend {
                     tool_calls: Vec::new(),
                 }
             } else {
-                parse_qwen_tool_calls(&out.text).unwrap_or(evon_sampler::ParsedAssistantOutput {
+                parse_qwen_tool_calls_for_schemas(
+                    &out.text,
+                    &req.tools
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|t| ToolSchemaRef {
+                            name: t.function.name.clone(),
+                            parameters: t.function.parameters.clone().unwrap_or_else(|| json!({})),
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap_or(evon_sampler::ParsedAssistantOutput {
                     reasoning: None,
                     content: out.text.clone(),
                     tool_calls: Vec::new(),
@@ -1493,13 +1454,16 @@ mod macos_backend {
                         .tool_calls
                         .into_iter()
                         .enumerate()
-                        .map(|(idx, call)| ToolCall {
-                            id: format!("call_evon_native_{idx}"),
-                            r#type: "function".into(),
-                            function: FunctionCall {
-                                name: call.name,
-                                arguments: call.arguments.to_string(),
-                            },
+                        .map(|(idx, call)| {
+                            let args_json = call.arguments_json_ordered();
+                            ToolCall {
+                                id: format!("call_evon_native_{idx}"),
+                                r#type: "function".into(),
+                                function: FunctionCall {
+                                    name: call.name,
+                                    arguments: args_json,
+                                },
+                            }
                         })
                         .collect(),
                 )
@@ -1742,6 +1706,41 @@ mod tests {
     }
 
     #[test]
+    fn issue39_sse_framer_emits_no_stub_on_invalid_tool_call() {
+        let schemas = vec![ToolSchemaRef {
+            name: "forest_growth_forecast".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["include_human_impact", "years"],
+                "properties": {
+                    "include_human_impact": {"type": "boolean"},
+                    "years": {"type": "integer"}
+                }
+            }),
+        }];
+        let mut f_bad = QwenSseFramer::new("test".into(), true, schemas.clone(), false);
+        let s1 = f_bad.push("<tool_call>\n<function=forest_growth_forecast>\n<parameter=include_human_impact>\nTrue\n</parameter>\n");
+        let s2 = f_bad.push("<parameter=years>\nfive\n</parameter>\n</function>\n</tool_call>");
+        let s3 = f_bad.finish("stop", 10, 20, 0);
+        let combined = format!("{s1}{s2}{s3}");
+        assert!(
+            !combined.contains("\"tool_calls\""),
+            "must emit zero stub tool_calls: {combined}"
+        );
+        assert!(combined.contains("\"finish_reason\":\"stop\""));
+
+        let mut f_ok = QwenSseFramer::new("test".into(), true, schemas, false);
+        let o1 = f_ok.push("<tool_call>\n<function=forest_growth_forecast>\n<parameter=include_human_impact>\nTrue\n</parameter>\n<parameter=years>\n5\n</parameter>\n</function>\n</tool_call>");
+        let o2 = f_ok.finish("stop", 10, 20, 0);
+        let ok_all = format!("{o1}{o2}");
+        assert!(ok_all.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(
+            ok_all.contains(r#"\"include_human_impact\":true,\"years\":5"#),
+            "{ok_all}"
+        );
+    }
+
+    #[test]
     fn sse_framer_separates_think_and_tool_calls_before_finish_reason() {
         let schemas = vec![ToolSchemaRef {
             name: "read".to_string(),
@@ -1768,8 +1767,8 @@ mod tests {
             raw.push_str(&chunk);
         }
         assert!(
-            streamed_early_header,
-            "must stream tool header delta before </tool_call>"
+            !streamed_early_header,
+            "Issue #39: must not stream partial tool header delta before validation"
         );
         raw.push_str(&f.finish("stop", 120, 32, 96));
         assert!(raw.ends_with("data: [DONE]\n\n"));

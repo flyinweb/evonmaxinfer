@@ -68,16 +68,16 @@ docs/
 ├── TTFT_FRAMEWORK.md  # Open <2s cold-session TTFT framework design & extension guide
 └── CICD_MIGRATION.md  # Self-hosted M2 Max macOS + Linux Tart VM runner setup & security hardening
 experiments/
-├── manifest.json  # Machine-readable index of dual-host v0.1.35 metrics, gates, and JSON artifacts
+├── manifest.json  # Machine-readable index of dual-host v0.1.36 metrics, gates, and JSON artifacts
 ├── data/          # Sanitized reproducible benchmark & qualification JSON/JSONL records
 ├── scripts/       # Historical Wave 0–9 Python evaluation & parity scripts (preserved for archive)
-└── REPORT.md      # Pure-Rust dual-host v0.1.35 report + Historical Waves 0–9 M1 Max archive
+└── REPORT.md      # Pure-Rust dual-host v0.1.36 report + Historical Waves 0–9 M1 Max archive
 ```
 
 ## How to Add or Modify a Metal Kernel (Required Checklist)
 
 1. Keep exact CPU reference math in `crates/evon-core/src/ops.rs` (or `iq.rs`/`qwen4.rs`).
-2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/` (`BATCH_MAX=128`, `QSA_CHUNK_MAX=64`, `200` live PSOs as of `v0.1.35`: `Batch=81, Moe=45, QsaPle=52, Mega=11, Persistent=3, Context=8`; preserve `ChipProfile::{M2Max38c, M1Pro14c}` specialization).
+2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/` (`BATCH_MAX=128`, `PREFILL_BATCH_MAX=1024`, `QSA_CHUNK_MAX=64`, `229` live PSOs as of `v0.1.36`: `Batch=93, Moe=58, QsaPle=56, Mega=11, Persistent=3, Context=8`; preserve `ChipProfile::{M2Max38c, M1Pro14c}` specialization and gate single-slot `h16` prefill strictly on `batch.batch_cap > BATCH_MAX && n_tok >= BATCH_MAX`).
    - `FRN-049` / `LAW-062`: `EngramPleCache` uses an `O(1)` flat-slab intrusive doubly-linked-list LRU + `HashMap<u32, u32>` capped at `917,504` rows (`hashbrown 1M` bucket ceiling) with `QD=8` parallel deduplicated `pread` (`misses >= 8`, deterministic sequential-order LRU commit) and `F_NOCACHE` kept OFF in production. Static `<think>` MTP width caps (`FRN-047`, skipped `v0.1.34`, `LAW-061`) are proven dead ends vs live AIMD `adaptive_k5`.
    - `FRN-046` / `LAW-060`: Greedy constrained decoding (`json_schema`, `json_object`, `ban_tool_calls`, `temperature <= 0.0`) runs unified `blk.40` MTP (`k=5`, adaptive) + spaced/compact FSM syntax drafting + `O(1)` GPU-argmax fast path (`logits_slot_slice`, `100% LAW-010` exact parity); stochastic (`temperature > 0.0`) and `force_target_only: true` stay `target_only`. Naive prompt-lookup Dual SAM (`min_match ∈ {2,3,6,8}`) is a proven dead end (`LAW-060`: `65.3%–80.9%` vs `85.8%` native `blk.40` MTP).
    - `LAW-053` / `LAW-056`: `IQ2_XXS` `32x8` single-buffered 16B-aligned `float4` MoE MMA (`c>=6`) runs strictly on full `n_tok == BATCH_MAX` (`128`) chunks (never `n_tok >= 64` so partial tails stay `0.000e0` scalar-exact across prefix-cache splits).
