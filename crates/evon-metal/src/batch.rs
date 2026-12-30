@@ -638,16 +638,12 @@ mod macos {
                         1u64,
                         256u64,
                     ),
-                    _ if args.n_tok >= 33
-                        && self.chip_profile == crate::ChipProfile::M1Pro14c =>
-                    {
-                        (
-                            &self.hc_down_q8_0_mma_sk4_bt32_b64,
-                            u64::from(total_n.div_ceil(8)),
-                            u64::from(args.n_tok.div_ceil(32)),
-                            128u64,
-                        )
-                    }
+                    _ if args.n_tok >= 33 && self.chip_profile == crate::ChipProfile::M1Pro14c => (
+                        &self.hc_down_q8_0_mma_sk4_bt32_b64,
+                        u64::from(total_n.div_ceil(8)),
+                        u64::from(args.n_tok.div_ceil(32)),
+                        128u64,
+                    ),
                     _ => (
                         &self.hc_down_q8_0_mma_sk4_fused_b32,
                         u64::from(total_n.div_ceil(8)),
@@ -7560,36 +7556,76 @@ mod tests {
                 let e6 = cb6.new_compute_command_encoder();
                 let total_n = df.n_lo + df.hc_mult;
                 e6.set_compute_pipeline_state(&bt.hc_down_q8_0_mma_sk4_fused_b32);
-                e6.set_bytes(0, mem::size_of::<EvbHcDownArgs>() as u64, (&df as *const EvbHcDownArgs).cast());
+                e6.set_bytes(
+                    0,
+                    mem::size_of::<EvbHcDownArgs>() as u64,
+                    (&df as *const EvbHcDownArgs).cast(),
+                );
                 e6.set_buffer(1, Some(&w_hd_buf), 0);
                 e6.set_buffer(2, Some(&x_buf), 0);
                 e6.set_buffer(3, Some(&lo_a), 0);
                 e6.set_buffer(4, Some(&inj_a), 0);
                 e6.dispatch_thread_groups(
-                    MTLSize::new(u64::from(total_n.div_ceil(8)), u64::from(nt.div_ceil(16)), 1),
+                    MTLSize::new(
+                        u64::from(total_n.div_ceil(8)),
+                        u64::from(nt.div_ceil(16)),
+                        1,
+                    ),
                     MTLSize::new(128, 1, 1),
                 );
                 e6.set_compute_pipeline_state(&bt.hc_down_q8_0_mma_sk4_bt32_b64);
-                e6.set_bytes(0, mem::size_of::<EvbHcDownArgs>() as u64, (&df as *const EvbHcDownArgs).cast());
+                e6.set_bytes(
+                    0,
+                    mem::size_of::<EvbHcDownArgs>() as u64,
+                    (&df as *const EvbHcDownArgs).cast(),
+                );
                 e6.set_buffer(1, Some(&w_hd_buf), 0);
                 e6.set_buffer(2, Some(&x_buf), 0);
                 e6.set_buffer(3, Some(&lo_b), 0);
                 e6.set_buffer(4, Some(&inj_b), 0);
                 e6.dispatch_thread_groups(
-                    MTLSize::new(u64::from(total_n.div_ceil(8)), u64::from(nt.div_ceil(32)), 1),
+                    MTLSize::new(
+                        u64::from(total_n.div_ceil(8)),
+                        u64::from(nt.div_ceil(32)),
+                        1,
+                    ),
                     MTLSize::new(128, 1, 1),
                 );
                 e6.end_encoding();
                 cb6.commit();
                 cb6.wait_until_completed();
                 unsafe {
-                    let la = std::slice::from_raw_parts(lo_a.contents().cast::<f32>(), (nt * 256) as usize);
-                    let lb = std::slice::from_raw_parts(lo_b.contents().cast::<f32>(), (nt * 256) as usize);
-                    let ia = std::slice::from_raw_parts(inj_a.contents().cast::<f32>(), (nt * 4) as usize);
-                    let ib = std::slice::from_raw_parts(inj_b.contents().cast::<f32>(), (nt * 4) as usize);
-                    let dl = la.iter().zip(lb.iter()).filter(|(a, b)| !a.is_finite() || a.to_bits() != b.to_bits()).count();
-                    let di = ia.iter().zip(ib.iter()).filter(|(a, b)| !a.is_finite() || a.to_bits() != b.to_bits()).count();
-                    assert_eq!(dl + di, 0, "hc_down bt32 vs bt16 nt={nt} diff_lo={dl} diff_inj={di}");
+                    let la = std::slice::from_raw_parts(
+                        lo_a.contents().cast::<f32>(),
+                        (nt * 256) as usize,
+                    );
+                    let lb = std::slice::from_raw_parts(
+                        lo_b.contents().cast::<f32>(),
+                        (nt * 256) as usize,
+                    );
+                    let ia = std::slice::from_raw_parts(
+                        inj_a.contents().cast::<f32>(),
+                        (nt * 4) as usize,
+                    );
+                    let ib = std::slice::from_raw_parts(
+                        inj_b.contents().cast::<f32>(),
+                        (nt * 4) as usize,
+                    );
+                    let dl = la
+                        .iter()
+                        .zip(lb.iter())
+                        .filter(|(a, b)| !a.is_finite() || a.to_bits() != b.to_bits())
+                        .count();
+                    let di = ia
+                        .iter()
+                        .zip(ib.iter())
+                        .filter(|(a, b)| !a.is_finite() || a.to_bits() != b.to_bits())
+                        .count();
+                    assert_eq!(
+                        dl + di,
+                        0,
+                        "hc_down bt32 vs bt16 nt={nt} diff_lo={dl} diff_inj={di}"
+                    );
                 }
             }
         }

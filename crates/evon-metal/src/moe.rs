@@ -2714,19 +2714,29 @@ mod tests {
         let mixed_v: Vec<f32> = (0..(nt * n_embd))
             .map(|i| ((i as f32) * 0.017).sin() * 0.15)
             .collect();
-        let mixed = dev.new_buffer_with_data(mixed_v.as_ptr().cast(), (mixed_v.len() * 4) as u64, opts);
+        let mixed =
+            dev.new_buffer_with_data(mixed_v.as_ptr().cast(), (mixed_v.len() * 4) as u64, opts);
         let shexp_v: Vec<f32> = (0..(nt * n_embd))
             .map(|i| ((i as f32) * 0.009).cos() * 0.05)
             .collect();
-        let shexp = dev.new_buffer_with_data(shexp_v.as_ptr().cast(), (shexp_v.len() * 4) as u64, opts);
+        let shexp =
+            dev.new_buffer_with_data(shexp_v.as_ptr().cast(), (shexp_v.len() * 4) as u64, opts);
 
         // Skewed router logits so hot experts hit c >= 6 (triggers MMA buckets + remainders).
         let mut rl_v = vec![0.0f32; nt * n_exp];
         let mut s = 0x2028_0128_CAFE_BABEu64;
         for b in 0..nt {
             for e in 0..n_exp {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let bias = if e < 16 { 4.0 } else if e < 48 { 1.5 } else { 0.0 };
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let bias = if e < 16 {
+                    4.0
+                } else if e < 48 {
+                    1.5
+                } else {
+                    0.0
+                };
                 rl_v[b * n_exp + e] = bias + ((s >> 40) as f32) / (1u64 << 24) as f32;
             }
         }
@@ -2762,39 +2772,95 @@ mod tests {
         // Test all 3 MMA flag modes incl. asymmetric (false, true) and (true, false)
         for (split_gu, split_dn) in [(true, true), (false, true), (true, false)] {
             unsafe {
-                std::slice::from_raw_parts_mut(mid_r.contents().cast::<f32>(), nt * top_k * n_ff).fill(f32::NAN);
-                std::slice::from_raw_parts_mut(mid_m.contents().cast::<f32>(), nt * top_k * n_ff).fill(f32::NAN);
-                std::slice::from_raw_parts_mut(out_r.contents().cast::<f32>(), nt * n_embd).fill(f32::NAN);
-                std::slice::from_raw_parts_mut(out_m.contents().cast::<f32>(), nt * n_embd).fill(f32::NAN);
+                std::slice::from_raw_parts_mut(mid_r.contents().cast::<f32>(), nt * top_k * n_ff)
+                    .fill(f32::NAN);
+                std::slice::from_raw_parts_mut(mid_m.contents().cast::<f32>(), nt * top_k * n_ff)
+                    .fill(f32::NAN);
+                std::slice::from_raw_parts_mut(out_r.contents().cast::<f32>(), nt * n_embd)
+                    .fill(f32::NAN);
+                std::slice::from_raw_parts_mut(out_m.contents().cast::<f32>(), nt * n_embd)
+                    .fill(f32::NAN);
             }
             let cb = ctx.queue().new_command_buffer();
             let enc = cb.new_compute_command_encoder();
             moe.encode_route_sort_5np_mma(
-                enc, (&rl, 0), (&exp_ids, 0), (&exp_w, 0), &grp_r, nt as u32, top_k as u32, n_exp as u32,
-                false, false, false,
+                enc,
+                (&rl, 0),
+                (&exp_ids, 0),
+                (&exp_w, 0),
+                &grp_r,
+                nt as u32,
+                top_k as u32,
+                n_exp as u32,
+                false,
+                false,
+                false,
             );
             enc.memory_barrier_with_resources(&[&grp_r, &exp_w]);
             moe.encode_gate_up_silu_split_m12_5n_presorted_mma_batch(
-                enc, &gu_args, (&wg, 0), (&wu, 0), (&mixed, 0), &grp_r, (&mid_r, 0), false,
+                enc,
+                &gu_args,
+                (&wg, 0),
+                (&wu, 0),
+                (&mixed, 0),
+                &grp_r,
+                (&mid_r, 0),
+                false,
             );
             enc.memory_barrier_with_resources(&[&mid_r]);
             moe.encode_down_merge_cap_5p_presorted_mma_batch(
-                enc, &dn_args, (&wd, 0), (&mid_r, 0), (&exp_w, 0), &grp_r, MOE_GRP_5P_OFF,
-                &part_r, (&shexp, 0), (&out_r, 0), nt as u32, false,
+                enc,
+                &dn_args,
+                (&wd, 0),
+                (&mid_r, 0),
+                (&exp_w, 0),
+                &grp_r,
+                MOE_GRP_5P_OFF,
+                &part_r,
+                (&shexp, 0),
+                (&out_r, 0),
+                nt as u32,
+                false,
             );
 
             moe.encode_route_sort_5np_mma(
-                enc, (&rl, 0), (&exp_ids, 0), (&exp_w, 0), &grp_m, nt as u32, top_k as u32, n_exp as u32,
-                false, split_gu, split_dn,
+                enc,
+                (&rl, 0),
+                (&exp_ids, 0),
+                (&exp_w, 0),
+                &grp_m,
+                nt as u32,
+                top_k as u32,
+                n_exp as u32,
+                false,
+                split_gu,
+                split_dn,
             );
             enc.memory_barrier_with_resources(&[&grp_m, &exp_w]);
             moe.encode_gate_up_silu_split_m12_5n_presorted_mma_batch(
-                enc, &gu_args, (&wg, 0), (&wu, 0), (&mixed, 0), &grp_m, (&mid_m, 0), split_gu,
+                enc,
+                &gu_args,
+                (&wg, 0),
+                (&wu, 0),
+                (&mixed, 0),
+                &grp_m,
+                (&mid_m, 0),
+                split_gu,
             );
             enc.memory_barrier_with_resources(&[&mid_m]);
             moe.encode_down_merge_cap_5p_presorted_mma_batch(
-                enc, &dn_args, (&wd, 0), (&mid_m, 0), (&exp_w, 0), &grp_m, MOE_GRP_5P_OFF,
-                &part_m, (&shexp, 0), (&out_m, 0), nt as u32, split_dn,
+                enc,
+                &dn_args,
+                (&wd, 0),
+                (&mid_m, 0),
+                (&exp_w, 0),
+                &grp_m,
+                MOE_GRP_5P_OFF,
+                &part_m,
+                (&shexp, 0),
+                (&out_m, 0),
+                nt as u32,
+                split_dn,
             );
             enc.end_encoding();
             cb.commit();
@@ -2804,18 +2870,27 @@ mod tests {
                 let gm = std::slice::from_raw_parts(grp_m.contents().cast::<u32>(), 6144);
                 let tot_mma = gm[(MOE_GRP_MMA_OFF as usize / 4) + 1024 + 1];
                 assert!(tot_mma > 0, "expected hot MMA buckets c>=6, got 0");
-                let check = |lbl: &str, a: &metal::BufferRef, b: &metal::BufferRef, n: usize, exact: bool| {
+                let check = |lbl: &str,
+                             a: &metal::BufferRef,
+                             b: &metal::BufferRef,
+                             n: usize,
+                             exact: bool| {
                     let sa = std::slice::from_raw_parts(a.contents().cast::<f32>(), n);
                     let sb = std::slice::from_raw_parts(b.contents().cast::<f32>(), n);
                     let mut mr = 0.0f32;
                     let mut db = 0usize;
                     for (&x, &y) in sa.iter().zip(sb.iter()) {
                         assert!(x.is_finite() && y.is_finite(), "{lbl} non-finite");
-                        if x.to_bits() != y.to_bits() { db += 1; }
+                        if x.to_bits() != y.to_bits() {
+                            db += 1;
+                        }
                         mr = mr.max((x - y).abs() / x.abs().max(y.abs()).max(1.0));
                     }
                     if exact {
-                        assert_eq!(db, 0, "{lbl} ({split_gu},{split_dn}) expected bit-exact, got db={db}");
+                        assert_eq!(
+                            db, 0,
+                            "{lbl} ({split_gu},{split_dn}) expected bit-exact, got db={db}"
+                        );
                     } else {
                         assert!(mr < 1e-4, "{lbl} ({split_gu},{split_dn}) max_rel={mr:.3e}");
                     }
@@ -2830,17 +2905,43 @@ mod tests {
             let cb = ctx.queue().new_command_buffer();
             let enc = cb.new_compute_command_encoder();
             moe.encode_route_sort_5np_mma(
-                enc, (&rl, 0), (&exp_ids, 0), (&exp_w, 0), &grp_m, nt as u32, top_k as u32, n_exp as u32,
-                false, true, true,
+                enc,
+                (&rl, 0),
+                (&exp_ids, 0),
+                (&exp_w, 0),
+                &grp_m,
+                nt as u32,
+                top_k as u32,
+                n_exp as u32,
+                false,
+                true,
+                true,
             );
             enc.memory_barrier_with_resources(&[&grp_m, &exp_w]);
             moe.encode_gate_up_silu_split_m12_5n_presorted_mma_batch(
-                enc, &gu_args, (&wg, 0), (&wu, 0), (&mixed, 0), &grp_m, (mid_buf, 0), true,
+                enc,
+                &gu_args,
+                (&wg, 0),
+                (&wu, 0),
+                (&mixed, 0),
+                &grp_m,
+                (mid_buf, 0),
+                true,
             );
             enc.memory_barrier_with_resources(&[mid_buf]);
             moe.encode_down_merge_cap_5p_presorted_mma_batch(
-                enc, &dn_args, (&wd, 0), (mid_buf, 0), (&exp_w, 0), &grp_m, MOE_GRP_5P_OFF,
-                &part_m, (&shexp, 0), (out_buf, 0), nt as u32, true,
+                enc,
+                &dn_args,
+                (&wd, 0),
+                (mid_buf, 0),
+                (&exp_w, 0),
+                &grp_m,
+                MOE_GRP_5P_OFF,
+                &part_m,
+                (&shexp, 0),
+                (out_buf, 0),
+                nt as u32,
+                true,
             );
             enc.end_encoding();
             cb.commit();
@@ -2850,13 +2951,19 @@ mod tests {
         for rep in 1..50 {
             run_mma(&mid_m, &out_m);
             unsafe {
-                let mr = std::slice::from_raw_parts(mid_r.contents().cast::<u32>(), nt * top_k * n_ff);
-                let mm = std::slice::from_raw_parts(mid_m.contents().cast::<u32>(), nt * top_k * n_ff);
+                let mr =
+                    std::slice::from_raw_parts(mid_r.contents().cast::<u32>(), nt * top_k * n_ff);
+                let mm =
+                    std::slice::from_raw_parts(mid_m.contents().cast::<u32>(), nt * top_k * n_ff);
                 let or_ = std::slice::from_raw_parts(out_r.contents().cast::<u32>(), nt * n_embd);
                 let om = std::slice::from_raw_parts(out_m.contents().cast::<u32>(), nt * n_embd);
                 let d_gu = mr.iter().zip(mm.iter()).filter(|(a, b)| a != b).count();
                 let d_dn = or_.iter().zip(om.iter()).filter(|(a, b)| a != b).count();
-                assert_eq!(d_gu + d_dn, 0, "non-deterministic MMA sort/dispatch at rep={rep}: d_gu={d_gu} d_dn={d_dn}");
+                assert_eq!(
+                    d_gu + d_dn,
+                    0,
+                    "non-deterministic MMA sort/dispatch at rep={rep}: d_gu={d_gu} d_dn={d_dn}"
+                );
             }
         }
     }
