@@ -236,6 +236,8 @@ mod macos {
         pub hc_post_norm_batch: ComputePipelineState,
         pub hc_down_q8_0_b1: ComputePipelineState,
         pub hc_down_q8_0_mma_sk4_fused_b32: ComputePipelineState,
+        pub hc_down_q8_0_mma_sk4_bt32_b64: ComputePipelineState,
+        pub chip_profile: crate::ChipProfile,
         pub hc_down_q4_k_batch: ComputePipelineState,
         pub hc_up_mix_q4_k_batch: ComputePipelineState,
         pub hc_up_mix_q4_k_b1_s64: ComputePipelineState,
@@ -312,6 +314,8 @@ mod macos {
                 hc_post_norm_batch: p("kernel_evon_hc_post_norm_batch")?,
                 hc_down_q8_0_b1: p("kernel_evon_hc_down_q8_0_batch_b1")?,
                 hc_down_q8_0_mma_sk4_fused_b32: p("kernel_evon_hc_down_q8_0_mma_sk4_fused_b32")?,
+                hc_down_q8_0_mma_sk4_bt32_b64: p("kernel_evon_hc_down_q8_0_mma_sk4_bt32_b64")?,
+                chip_profile: crate::ChipProfile::detect(device.name()),
                 hc_down_q4_k_batch: p("kernel_evon_hc_down_q4_k_batch")?,
                 hc_up_mix_q4_k_batch: p("kernel_evon_hc_up_mix_q4_k_batch")?,
                 hc_up_mix_q4_k_b1_s64: p("kernel_evon_hc_up_mix_q4_k_b1_s64")?,
@@ -634,6 +638,16 @@ mod macos {
                         1u64,
                         256u64,
                     ),
+                    _ if args.n_tok >= 33
+                        && self.chip_profile == crate::ChipProfile::M1Pro14c =>
+                    {
+                        (
+                            &self.hc_down_q8_0_mma_sk4_bt32_b64,
+                            u64::from(total_n.div_ceil(8)),
+                            u64::from(args.n_tok.div_ceil(32)),
+                            128u64,
+                        )
+                    }
                     _ => (
                         &self.hc_down_q8_0_mma_sk4_fused_b32,
                         u64::from(total_n.div_ceil(8)),
@@ -2960,12 +2974,12 @@ mod macos {
                         && n_expert <= 256
                         && desc.n_ff_exp == 512
                         && matches!(desc.moe_down_dtype, 16 | 17);
+                    let split_gu_mma = use_5n_gu && n_tok == 64 && desc.moe_gate_dtype == 16;
+                    let split_dn_mma = use_5p_dn && n_tok == 64 && desc.moe_down_dtype == 16;
                     if use_5n_gu && use_5p_dn {
-                        // v0.1.4: Fused 1-TG top-8 routing + unified 5N/5P sort (-80 barriers/40L, -1 PSO).
-                        // Co-schedule shexp_down on the 37 idle cores BEFORE bm(moe_grp, exp_w):
-                        // 16-pair interleaved A/B proved (C) beats post-barrier (B) by -0.622 ms (16/16)
-                        // and unfused v0.1.3 (A) by -0.582 ms (min -0.795..max -0.457, 0 bit diffs)!
-                        moe.encode_route_sort_5np(
+                        // v0.1.4 + v0.1.28: Fused 1-TG top-8 routing + unified 5N/5P/MMA sort (-80 barriers/40L).
+                        // Co-schedule shexp_down on the idle cores BEFORE bm(moe_grp, exp_w).
+                        moe.encode_route_sort_5np_mma(
                             enc,
                             (&batch.router_logits, 0),
                             (&batch.exp_ids, 0),
@@ -2975,6 +2989,8 @@ mod macos {
                             top_k_exp,
                             n_expert,
                             false,
+                            split_gu_mma,
+                            split_dn_mma,
                         );
                         bt.encode_ffn_shexp_down_batch(
                             enc,
@@ -2986,7 +3002,7 @@ mod macos {
                             (&batch.blk_out, 0),
                         );
                         bm(enc, &[&batch.moe_grp, &batch.exp_w]);
-                        moe.encode_gate_up_silu_split_m12_5n_presorted_batch(
+                        moe.encode_gate_up_silu_split_m12_5n_presorted_mma_batch(
                             enc,
                             &gu_args,
                             weights.weight_slice(desc.ffn_gate_exps_off),
@@ -2994,6 +3010,7 @@ mod macos {
                             (&batch.mixed, 0),
                             &batch.moe_grp,
                             (&batch.moe_mid, 0),
+                            split_gu_mma,
                         );
                         bm(enc, &[&batch.moe_mid, &batch.blk_out]);
                     } else {
@@ -3096,7 +3113,8 @@ mod macos {
                     && matches!(desc.moe_gate_dtype, 16 | 19 | 29)
                     && matches!(desc.moe_down_dtype, 16 | 17);
                 if use_5n_5p_dn {
-                    moe.encode_down_merge_cap_5p_presorted_batch(
+                    let split_dn_mma = n_tok == 64 && desc.moe_down_dtype == 16;
+                    moe.encode_down_merge_cap_5p_presorted_mma_batch(
                         enc,
                         &dn_args,
                         weights.weight_slice(desc.ffn_down_exps_off),
@@ -3108,6 +3126,7 @@ mod macos {
                         (&batch.blk_out, 0),
                         (&batch.blk_out, 0),
                         nt,
+                        split_dn_mma,
                     );
                     bm(enc, &[&batch.blk_out, &batch.moe_grp, &batch.moe_dn_part]);
                 } else if (min_5np..=64).contains(&n_tok)
@@ -5399,10 +5418,12 @@ mod macos {
                     && n_expert <= 256
                     && desc.n_ff_exp == 512
                     && matches!(desc.moe_down_dtype, 16 | 17);
+                let split_gu_mma = use_5n_gu && n_tok == 64 && desc.moe_gate_dtype == 16;
+                let split_dn_mma = use_5p_dn && n_tok == 64 && desc.moe_down_dtype == 16;
                 if use_5n_gu && use_5p_dn {
-                    // v0.1.4: Fused 1-TG top-8 routing + unified 5N/5P sort (-80 barriers/40L, -1 PSO).
-                    // Co-schedule shexp_down on the 37 idle cores BEFORE bm(moe_grp, exp_w) (-0.582 ms vs A, -0.622 ms vs B).
-                    moe.encode_route_sort_5np(
+                    // v0.1.4 + v0.1.28: Fused 1-TG top-8 routing + unified 5N/5P/MMA sort (-80 barriers/40L).
+                    // Co-schedule shexp_down on the idle cores BEFORE bm(moe_grp, exp_w).
+                    moe.encode_route_sort_5np_mma(
                         enc,
                         (&batch.router_logits, 0),
                         (&batch.exp_ids, 0),
@@ -5412,6 +5433,8 @@ mod macos {
                         top_k_exp,
                         n_expert,
                         false,
+                        split_gu_mma,
+                        split_dn_mma,
                     );
                     bt.encode_ffn_shexp_down_batch(
                         enc,
@@ -5423,7 +5446,7 @@ mod macos {
                         (&batch.blk_out, 0),
                     );
                     bm(enc, &[&batch.moe_grp, &batch.exp_w]);
-                    moe.encode_gate_up_silu_split_m12_5n_presorted_batch(
+                    moe.encode_gate_up_silu_split_m12_5n_presorted_mma_batch(
                         enc,
                         &gu_args,
                         weights.weight_slice(desc.ffn_gate_exps_off),
@@ -5431,6 +5454,7 @@ mod macos {
                         (&batch.mixed, 0),
                         &batch.moe_grp,
                         (&batch.moe_mid, 0),
+                        split_gu_mma,
                     );
                     bm(enc, &[&batch.moe_mid, &batch.blk_out]);
                 } else {
@@ -5533,7 +5557,8 @@ mod macos {
                 && matches!(desc.moe_gate_dtype, 16 | 19 | 29)
                 && matches!(desc.moe_down_dtype, 16 | 17);
             if use_5n_5p_dn {
-                moe.encode_down_merge_cap_5p_presorted_batch(
+                let split_dn_mma = n_tok == 64 && desc.moe_down_dtype == 16;
+                moe.encode_down_merge_cap_5p_presorted_mma_batch(
                     enc,
                     &dn_args,
                     weights.weight_slice(desc.ffn_down_exps_off),
@@ -5545,6 +5570,7 @@ mod macos {
                     (&batch.blk_out, 0),
                     (&batch.blk_out, 0),
                     nt,
+                    split_dn_mma,
                 );
                 bm(enc, &[&batch.blk_out, &batch.moe_grp, &batch.moe_dn_part]);
             } else if (min_5np..=64).contains(&n_tok)
@@ -7526,6 +7552,45 @@ mod tests {
                     max_abs < 1e-4,
                     "mm_bf16_mma_b32 2-stripe vs scalar nt={nt} max_abs={max_abs:.3e}"
                 );
+            }
+
+            // 6. v0.1.28 FRN-036: hc_down_q8_0_mma_sk4_bt32_b64 vs bt16 exact bit-parity
+            if nt == 48 || nt == 64 {
+                let cb6 = ctx.queue().new_command_buffer();
+                let e6 = cb6.new_compute_command_encoder();
+                let total_n = df.n_lo + df.hc_mult;
+                e6.set_compute_pipeline_state(&bt.hc_down_q8_0_mma_sk4_fused_b32);
+                e6.set_bytes(0, mem::size_of::<EvbHcDownArgs>() as u64, (&df as *const EvbHcDownArgs).cast());
+                e6.set_buffer(1, Some(&w_hd_buf), 0);
+                e6.set_buffer(2, Some(&x_buf), 0);
+                e6.set_buffer(3, Some(&lo_a), 0);
+                e6.set_buffer(4, Some(&inj_a), 0);
+                e6.dispatch_thread_groups(
+                    MTLSize::new(u64::from(total_n.div_ceil(8)), u64::from(nt.div_ceil(16)), 1),
+                    MTLSize::new(128, 1, 1),
+                );
+                e6.set_compute_pipeline_state(&bt.hc_down_q8_0_mma_sk4_bt32_b64);
+                e6.set_bytes(0, mem::size_of::<EvbHcDownArgs>() as u64, (&df as *const EvbHcDownArgs).cast());
+                e6.set_buffer(1, Some(&w_hd_buf), 0);
+                e6.set_buffer(2, Some(&x_buf), 0);
+                e6.set_buffer(3, Some(&lo_b), 0);
+                e6.set_buffer(4, Some(&inj_b), 0);
+                e6.dispatch_thread_groups(
+                    MTLSize::new(u64::from(total_n.div_ceil(8)), u64::from(nt.div_ceil(32)), 1),
+                    MTLSize::new(128, 1, 1),
+                );
+                e6.end_encoding();
+                cb6.commit();
+                cb6.wait_until_completed();
+                unsafe {
+                    let la = std::slice::from_raw_parts(lo_a.contents().cast::<f32>(), (nt * 256) as usize);
+                    let lb = std::slice::from_raw_parts(lo_b.contents().cast::<f32>(), (nt * 256) as usize);
+                    let ia = std::slice::from_raw_parts(inj_a.contents().cast::<f32>(), (nt * 4) as usize);
+                    let ib = std::slice::from_raw_parts(inj_b.contents().cast::<f32>(), (nt * 4) as usize);
+                    let dl = la.iter().zip(lb.iter()).filter(|(a, b)| !a.is_finite() || a.to_bits() != b.to_bits()).count();
+                    let di = ia.iter().zip(ib.iter()).filter(|(a, b)| !a.is_finite() || a.to_bits() != b.to_bits()).count();
+                    assert_eq!(dl + di, 0, "hc_down bt32 vs bt16 nt={nt} diff_lo={dl} diff_inj={di}");
+                }
             }
         }
     }

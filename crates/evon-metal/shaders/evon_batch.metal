@@ -3388,9 +3388,10 @@ kernel void kernel_evon_hc_up_mix_q4_k_mma16_b32(
 // v0.1.26 (EXP-036-03): tg_x stride 12->9 (9.00 KiB SRAM, -1.5 KiB, 3 TG/c, TRUE 1-way 32/32 banks!)
 // beats sk4_s12 16/16 on both M2 Max (-0.419 ms, -12.24%) and M1 Pro (-1.067 ms, -10.46%) with diff_bits==0!
 // ZERO threadgroup_barrier inside K-loop; single threadgroup_barrier at end fuses reduction directly into lo_out/inj_out.
-// v0.1.27 (EXP-037-02, LAW-047): contiguous N_SG=4 split-K upgraded in-place to BT=32 (4 accs/SG)
-// with EXACT 9.00 KiB SRAM (tg_w[4][8*36] + tg_x[4][32*9], sequential tg_x reuse, max_tg=832).
-// Stage-1 16/16 dual-host wins (diff_bits=0/0): B=32 -20.95% M2 / -24.75% M1; B=64 -23.86% M2 / -24.44% M1.
+// v0.1.27 (LAW-049): default path uses BT=16 (<4u, 2u>, 66 TGs @ B=32) to avoid 38c single-wave
+// starvation (9.00 KiB SRAM, max_tg=1024).
+// v0.1.28 (FRN-036): chip-specialized BT=32 (<4u, 4u>, 66 TGs @ B=64) added strictly for M1Pro14c
+// at n_tok >= 33 (diff_bits=0/0, -10.96% / -2.023 ms 16/16; M2Max38c keeps BT=16).
 template <uint N_SG, uint BT_TILES>
 kernel void kernel_evon_hc_down_q8_0_mma_sk_fused_t(
         constant EvbHcDownArgs &args [[buffer(0)]],
@@ -5166,3 +5167,9 @@ kernel void kernel_evon_hc_up_mix_q4_k_32x8_k64_reg_b64(
         }
     }
 }
+
+// v0.1.28 (FRN-036): chip-specialized BT=32 (<4u, 4u>, 9.00 KiB SRAM, max_tg=832) for M1Pro14c B>=33.
+template [[host_name("kernel_evon_hc_down_q8_0_mma_sk4_bt32_b64")]]
+kernel void kernel_evon_hc_down_q8_0_mma_sk_fused_t<4u, 4u>(
+    constant EvbHcDownArgs&, device const uchar*, device const float*,
+    device float*, device float*, uint2, uint, uint, uint);

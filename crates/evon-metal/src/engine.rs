@@ -2168,7 +2168,7 @@ mod macos {
             self.slot_histories[0].reserve(extra + 64);
 
             // Capture checkpoints strictly on 64-token (`1 * BATCH_MAX`) phase boundaries so
-            // resumed prefill executes the exact same B=32 chunk sequence (diff_bits == 0).
+            // resumed prefill executes the exact same B=64 chunk sequence (diff_bits == 0).
             let c_end = (tokens.len() - 1) & !63;
             let capture_enabled = self.paged_kv.is_none() && self.nvme_index.is_some();
             let c_sys = if capture_enabled {

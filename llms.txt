@@ -1,6 +1,6 @@
 # EvonMaxInfer
 
-> Production pure-Rust + bare-metal Apple Metal 3.2/4 local inference engine and OpenAI-compatible HTTP server (`main`: `v0.1.27`; frozen LTS branch `lts/v0.1.25` / tag `v0.1.25-lts`, `evonwork-v1` contract) for Qwen4-35B-A3B (`MemoryLake-Agent-IQ1`) across 16 GB Apple M1 Pro (`M1Pro14c`) and 96 GB Apple M2 Max (`M2Max38c`) under a hard 12.0 GiB Active Core ceiling, 0.00 MB swap, 80K context (64K input + 16K output), `BATCH_MAX=64` prefill (`195` live Metal PSOs), Paged-KV CoW, grafted `blk.40` MTP speculative decoding, strict JSON Schema constrained decoding, authoritative `weights-manifest.json`, opt-in per-request decode provenance, and `< 2.0 s` Turn-1 agent TTFT via `EvonTtftFramework` + `EVONSNAP` v2.
+> Production pure-Rust + bare-metal Apple Metal 3.2/4 local inference engine and OpenAI-compatible HTTP server (`main`: `v0.1.28`; frozen LTS branch `lts/v0.1.25` / tag `v0.1.25-lts`, `evonwork-v1` contract) for Qwen4-35B-A3B (`MemoryLake-Agent-IQ1`) across 16 GB Apple M1 Pro (`M1Pro14c`) and 96 GB Apple M2 Max (`M2Max38c`) under a hard 12.0 GiB Active Core ceiling, 0.00 MB swap, 80K context (64K input + 16K output), `BATCH_MAX=64` prefill (`198` live Metal PSOs, `469.0 / 206.0 tok/s` 4K prefill), Paged-KV CoW, grafted `blk.40` MTP speculative decoding, strict JSON Schema constrained decoding, authoritative `weights-manifest.json`, opt-in per-request decode provenance, and `< 2.0 s` Turn-1 agent TTFT via `EvonTtftFramework` + `EVONSNAP` v2.
 
 ## Governance, Design & Operations Guides
 - [AGENTS.md](AGENTS.md): Canonical coding-agent playbook, hard invariants, 8-shader map, acceptance suites, and forbidden patterns.
@@ -8,7 +8,7 @@
 - [ARCHITECTURE.md](ARCHITECTURE.md): Dual-host system design, 12 GiB memory accounting, and ADRs (`ADR-001`–`ADR-011`).
 - [docs/TTFT_FRAMEWORK.md](docs/TTFT_FRAMEWORK.md): Open `< 2 s` cold-session TTFT framework (`pi-agent`, `deepseek-harness`, `evonwork`), `EVONSNAP` v2 `F_NOCACHE`, and extension APIs.
 - [docs/CICD_MIGRATION.md](docs/CICD_MIGRATION.md): Self-hosted M2 Max macOS + Linux ARM64 Tart VM CI/CD runners and security hardening.
-- [CHANGELOG.md](CHANGELOG.md): Full semantic-version release history (`v0.1.0` through `v0.1.27`, incl. frozen LTS `v0.1.23-lts`, `v0.1.24-lts`, `v0.1.25-lts`).
+- [CHANGELOG.md](CHANGELOG.md): Full semantic-version release history (`v0.1.0` through `v0.1.28`, incl. frozen LTS `v0.1.23-lts`, `v0.1.24-lts`, `v0.1.25-lts`).
 - [weights-manifest.json](weights-manifest.json): Authoritative `iq1-research-v1` / `MemoryLake-Agent-IQ1` weights manifest (`revision 6b9bcef569dab934c21786cc4ac90adbb8a5062a`).
 - [CONTRIBUTING.md](CONTRIBUTING.md): Branch, PR, and dual-host benchmark submission standards.
 
@@ -29,5 +29,5 @@
 - `crates/evon-server`: `evonmaxinfer-server` (`axum` + `tokio` + `clap`), `NativeMetalBackend` (primary `--model-dir` backend), optional `SidecarBackend`, `EvonTtftFramework` (`pi-agent`, `deepseek-harness`, `evonwork` cartridges + `/v1/ttft/warmup` + `/v1/ttft/status`), `queue.rs` (bounded admission, `429`/`503`, 2:1 tool-followup fast-lane, RAII SSE guards), `auth.rs` (`evk_` SHA-256 digests, `0o600`, per-key quotas, tenant-scoped `prompt_cache_key`), frozen `evonwork-v1` contract (`tests/lts_evonwork_contract.rs`), `/health`, `/v1/models`, `/v1/chat/completions`, `/admin/keys`, `/admin/usage`, `/metrics`.
 
 ## Experiments
-- [experiments/manifest.json](experiments/manifest.json): Machine-readable index of verified dual-host `v0.1.27` metrics, hardware specs, hard gates, and JSON artifacts.
-- [experiments/REPORT.md](experiments/REPORT.md): Dual-host `v0.1.27` pure-Rust performance report, evolution milestones (`v0.1.0–v0.1.27`), reproduction commands, and archived historical Waves 0–9 Apple M1 Max reference.
+- [experiments/manifest.json](experiments/manifest.json): Machine-readable index of verified dual-host `v0.1.28` metrics, hardware specs, hard gates, and JSON artifacts.
+- [experiments/REPORT.md](experiments/REPORT.md): Dual-host `v0.1.28` pure-Rust performance report, evolution milestones (`v0.1.0–v0.1.28`), reproduction commands, and archived historical Waves 0–9 Apple M1 Max reference.
