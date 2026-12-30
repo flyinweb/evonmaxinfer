@@ -401,36 +401,40 @@ pub struct MoePipelines {
 pub const MOE_GRP_BYTES: u64 = 49_152;
 
 #[cfg(target_os = "macos")]
-/// Total `moe_grp` buffer size (`128 KiB = 131,072 B`) when `batch_cap > 128` (`<= 1024`).
-pub const MOE_GRP_B1024_BYTES: u64 = 131_072;
+/// Total `moe_grp` buffer size (`192 KiB = 196,608 B`) when `batch_cap > 128` (`<= 2048`).
+pub const MOE_GRP_B1024_BYTES: u64 = 196_608;
 
 #[cfg(target_os = "macos")]
-/// 256-byte-aligned disjoint offset inside `moe_grp` (`128 KiB`) for `B=129..1024` `M_TILE=16` sort.
+/// Alias for `v0.1.37` `B <= 2048` `moe_grp` buffer size (`192 KiB = 196,608 B`).
+pub const MOE_GRP_B2048_BYTES: u64 = MOE_GRP_B1024_BYTES;
+
+#[cfg(target_os = "macos")]
+/// 256-byte-aligned disjoint offset inside `moe_grp` (`192 KiB`) for `B=129..2048` `M_TILE=16` sort.
 pub const MOE_GRP_B1024_OFF: u64 = 65_536;
 
 #[cfg(target_os = "macos")]
-/// Relative offset inside the `B1024` region for `pks[8192]` (`u32`, `32,768 B`).
-pub const MOE_GRP_B1024_PKS_OFF: u64 = 16_384;
+/// Relative offset inside the `B2048` region for `pks[16384]` (`u32`, `65,536 B`).
+pub const MOE_GRP_B1024_PKS_OFF: u64 = 65_536;
 
 #[cfg(target_os = "macos")]
-/// Relative offset inside the `B1024` region for hybrid small-tile descriptors (`+8,192 B`).
-pub const MOE_GRP_B1024_DESCS_SM_OFF: u64 = 8_192;
+/// Relative offset inside the `B2048` region for hybrid small-tile descriptors (`descs_sm[512]`, `+32,768 B`).
+pub const MOE_GRP_B1024_DESCS_SM_OFF: u64 = 32_768;
 
 #[cfg(target_os = "macos")]
-/// Relative offset inside the `B1024` region for GU indirect dispatch args (`16 B`).
-pub const MOE_GRP_B1024_IND_GU_OFF: u64 = 49_152;
+/// Relative offset inside the `B2048` region for GU indirect dispatch args (`16 B`).
+pub const MOE_GRP_B1024_IND_GU_OFF: u64 = 40_960;
 
 #[cfg(target_os = "macos")]
-/// Relative offset inside the `B1024` region for hybrid small-tile GU indirect dispatch args (`16 B`).
-pub const MOE_GRP_B1024_IND_GU_SM_OFF: u64 = 49_184;
+/// Relative offset inside the `B2048` region for hybrid small-tile GU indirect dispatch args (`16 B`).
+pub const MOE_GRP_B1024_IND_GU_SM_OFF: u64 = 40_992;
 
 #[cfg(target_os = "macos")]
-/// Relative offset inside the `B1024` region for hybrid small-tile DN indirect dispatch args (`16 B`).
-pub const MOE_GRP_B1024_IND_DN_SM_OFF: u64 = 49_200;
+/// Relative offset inside the `B2048` region for hybrid small-tile DN indirect dispatch args (`16 B`).
+pub const MOE_GRP_B1024_IND_DN_SM_OFF: u64 = 41_008;
 
 #[cfg(target_os = "macos")]
-/// Relative offset inside the `B1024` region for DN indirect dispatch args (`16 B`).
-pub const MOE_GRP_B1024_IND_DN_OFF: u64 = 49_168;
+/// Relative offset inside the `B2048` region for DN indirect dispatch args (`16 B`).
+pub const MOE_GRP_B1024_IND_DN_OFF: u64 = 40_976;
 
 #[cfg(target_os = "macos")]
 /// Disjoint offset inside `moe_grp` for `5N` `singles[256]` (`uint4`, `+8,192..+12,288 B`).
@@ -620,7 +624,7 @@ impl MoePipelines {
         n_expert: u32,
         mode: u32,
     ) {
-        debug_assert!((1..=1024).contains(&n_tok) && top_k == 8 && n_expert <= 256 && mode <= 2);
+        debug_assert!((1..=2048).contains(&n_tok) && top_k == 8 && n_expert <= 256 && mode <= 2);
         debug_assert!(moe_grp.length() >= MOE_GRP_B1024_BYTES);
         let top_k_packed = top_k | (mode << 16);
         let ps_args: [u32; 4] = [
@@ -3983,7 +3987,7 @@ mod tests {
         let opts = MTLResourceOptions::StorageModeShared;
         let grp = dev.new_buffer(MOE_GRP_B1024_BYTES, opts);
 
-        for &nt in &[129usize, 256, 512, 1024] {
+        for &nt in &[129usize, 256, 512, 1024, 2048] {
             let mut rng: u64 = 0x1234_5678_9abc_def0u64 ^ (nt as u64);
             let mut next_u = || {
                 rng ^= rng << 13;
@@ -4035,8 +4039,8 @@ mod tests {
                         .contents()
                         .cast::<u32>()
                         .add((MOE_GRP_B1024_OFF / 4) as usize);
-                    let ind_gu = std::slice::from_raw_parts(base.add(12288), 4);
-                    let ind_dn = std::slice::from_raw_parts(base.add(12292), 4);
+                    let ind_gu = std::slice::from_raw_parts(base.add(10240), 4);
+                    let ind_dn = std::slice::from_raw_parts(base.add(10244), 4);
                     let td = ref_descs.len() as u32;
                     let exp_gx_gu = if tile32 {
                         if td >= 256 {
@@ -4090,7 +4094,7 @@ mod tests {
                             "nt={nt} tile32={tile32} desc[{i}]"
                         );
                     }
-                    let got_pks = std::slice::from_raw_parts(base.add(4096), nt * 8);
+                    let got_pks = std::slice::from_raw_parts(base.add(16384), nt * 8);
                     assert_eq!(
                         got_pks,
                         ref_pks.as_slice(),
@@ -4461,14 +4465,13 @@ pub fn iq1_b01_gu_cfg(n_tok: usize, dtype: u32) -> Option<(&'static str, u64)> {
     iq1_b01_gu_cfg_for(crate::ChipProfile::M2Max38c, n_tok, dtype)
 }
 
-/// Chip-profile-aware MoE `h16` dispatch mode:
-/// - `0`: `32x16` (`M_TILE=16`, `K_STEP=32`, L1 LUT, fused `IQ2_XXS` GU) — M2 Max `38c` winner (`12.27 s` vs `13.85 s` hybrid).
-/// - `2`: adaptive hybrid (`16x32` `K_STEP=64` for `m_tok > 16` + `32x16` for remainder `1..=16`) — M1 Pro `14c` winner (`33.48 s` vs `36.08 s` `32x16`).
+/// Chip-profile-aware MoE `h16` dispatch mode (`v0.1.37` `B=2048`):
+/// - `2`: adaptive hybrid (`16x32` `K_STEP=64` for `m_tok > 16` + `32x16` for remainder `1..=16`) —
+///   wins on both M1 Pro `14c` (`B=1024`: `-5.72 s`) and M2 Max `38c` (`B=2048`: `38.884` vs `39.198 s`).
 #[must_use]
 pub fn moe_h16_mode(profile: crate::ChipProfile) -> u32 {
     match profile {
-        crate::ChipProfile::M1Pro14c => 2,
-        _ => 0,
+        crate::ChipProfile::M1Pro14c | crate::ChipProfile::M2Max38c => 2,
     }
 }
 

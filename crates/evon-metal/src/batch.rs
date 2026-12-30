@@ -5,7 +5,7 @@
 pub const BATCH_MAX: usize = 128;
 
 /// Maximum token batch width supported by single-slot aliased prefill (`v0.1.36`, `FRN-050`).
-pub const PREFILL_BATCH_MAX: usize = 1024;
+pub const PREFILL_BATCH_MAX: usize = 2048;
 
 /// Maximum tokens processed per QSA `idx_score -> selvec -> gqa_grouped` wave so QSA scratch
 /// (`part_o`, `part_ml`, `idx_scores`, `sel_idxs`) stays capped at `64` tokens (`~21.6 MiB` saved).
@@ -323,6 +323,11 @@ mod macos {
         pub argmax_f32_reduce: ComputePipelineState,
         pub mm_q5_k_frspec_l1_nr2_b1: ComputePipelineState,
         pub argmax_frspec_part: ComputePipelineState,
+        pub deq_q4_k_f16: ComputePipelineState,
+        pub deq_q5_k_f16: ComputePipelineState,
+        pub mm_f16_sram_64x64_s8_k32: ComputePipelineState,
+        pub mm_q4_k_h16_sram_64x64_s8: ComputePipelineState,
+        pub mm_q5_k_h16_sram_64x64_s8: ComputePipelineState,
     }
 
     impl BatchPipelines {
@@ -441,6 +446,11 @@ mod macos {
                 argmax_f32_reduce: p("kernel_evon_argmax_f32_reduce")?,
                 mm_q5_k_frspec_l1_nr2_b1: p("kernel_evon_mm_q5_k_frspec_l1_nr2_b1")?,
                 argmax_frspec_part: p("kernel_evon_argmax_frspec_part")?,
+                deq_q4_k_f16: p("kernel_evon_deq_q4_k_f16")?,
+                deq_q5_k_f16: p("kernel_evon_deq_q5_k_f16")?,
+                mm_f16_sram_64x64_s8_k32: p("kernel_evon_mm_f16_sram_64x64_s8_k32")?,
+                mm_q4_k_h16_sram_64x64_s8: p("kernel_evon_mm_q4_k_h16_sram_64x64_s8")?,
+                mm_q5_k_h16_sram_64x64_s8: p("kernel_evon_mm_q5_k_h16_sram_64x64_s8")?,
             })
         }
 
@@ -1520,6 +1530,110 @@ mod macos {
             self.encode_mm_q4_k_h16_dx_mode(enc, 1, n_tok, k, n, w, x_f16, y);
         }
 
+        /// v0.1.37 (`FRN-051`, `PRIN-PERF-SPECIALIZE`):
+        /// - On `M1Pro14c` (`panel = Some`), uses dequant-once `48.00 MiB` F16 dense weight panel +
+        ///   TG-SRAM `64x64_s8_k32` (`-6.10 s` vs `sram64`, `-9.39 s` vs `v0.1.36` cold32k).
+        /// - On `M2Max38c` (`panel = None`), uses zero-panel in-kernel TG-SRAM `64x64_s8_k64`
+        ///   (`-48 MiB` VRAM, zero `RAW`/`WAR` barriers, `38.758 / 40.899 s` cold32k).
+        ///
+        /// Both paths are `diff_bits == 0` vs `mm_k_h16_32x128`.
+        #[allow(clippy::too_many_arguments)]
+        fn encode_mm_k_f16_panel(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            is_q5k: bool,
+            n_tok: u32,
+            k: u32,
+            n: u32,
+            w: (&BufferRef, u64),
+            x_f16: (&BufferRef, u64),
+            y: (&BufferRef, u64),
+            panel: Option<&Buffer>,
+        ) {
+            if n_tok >= 256 && n >= 512 && k.is_multiple_of(256) {
+                if let Some(w_panel) = panel.filter(|p| (n as u64) * (k as u64) * 2 <= p.length()) {
+                    let kn: [u32; 2] = [k, n];
+                    let deq_pso = if is_q5k {
+                        &self.deq_q5_k_f16
+                    } else {
+                        &self.deq_q4_k_f16
+                    };
+                    enc.set_compute_pipeline_state(deq_pso);
+                    enc.set_bytes(0, 8, kn.as_ptr().cast());
+                    enc.set_buffer(1, Some(w.0), w.1);
+                    enc.set_buffer(2, Some(w_panel), 0);
+                    enc.dispatch_threads(
+                        MTLSize::new(u64::from((k / 256) * 32), u64::from(n), 1),
+                        MTLSize::new(32, 8, 1),
+                    );
+                    enc.memory_barrier_with_resources(&[w_panel]);
+                    let args = EvbMmArgs {
+                        n_tok,
+                        k,
+                        n,
+                        _pad: 0,
+                    };
+                    enc.set_compute_pipeline_state(&self.mm_f16_sram_64x64_s8_k32);
+                    enc.set_bytes(
+                        0,
+                        mem::size_of::<EvbMmArgs>() as u64,
+                        (&args as *const EvbMmArgs).cast(),
+                    );
+                    enc.set_buffer(1, Some(w_panel), 0);
+                    enc.set_buffer(2, Some(x_f16.0), x_f16.1);
+                    enc.set_buffer(3, Some(y.0), y.1);
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(u64::from(n.div_ceil(64)), u64::from(n_tok.div_ceil(64)), 1),
+                        MTLSize::new(256, 1, 1),
+                    );
+                    // WAR hazard guard: ensure this GEMM finishes reading `w_panel` before any
+                    // subsequent projection inside a Concurrent encoder overwrites it.
+                    enc.memory_barrier_with_resources(&[w_panel]);
+                    return;
+                }
+                let pso = if is_q5k {
+                    &self.mm_q5_k_h16_sram_64x64_s8
+                } else {
+                    &self.mm_q4_k_h16_sram_64x64_s8
+                };
+                self.encode_mm_h16_dx_tiled(enc, pso, 64, 64, 256, n_tok, k, n, w, x_f16, y);
+            } else if is_q5k {
+                self.encode_mm_q5_k_h16_dx(enc, n_tok, k, n, w, x_f16, y);
+            } else {
+                self.encode_mm_q4_k_h16_dx(enc, n_tok, k, n, w, x_f16, y);
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_mm_q4_k_f16_panel(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            n_tok: u32,
+            k: u32,
+            n: u32,
+            w: (&BufferRef, u64),
+            x_f16: (&BufferRef, u64),
+            y: (&BufferRef, u64),
+            panel: Option<&Buffer>,
+        ) {
+            self.encode_mm_k_f16_panel(enc, false, n_tok, k, n, w, x_f16, y, panel);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_mm_q5_k_f16_panel(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            n_tok: u32,
+            k: u32,
+            n: u32,
+            w: (&BufferRef, u64),
+            x_f16: (&BufferRef, u64),
+            y: (&BufferRef, u64),
+            panel: Option<&Buffer>,
+        ) {
+            self.encode_mm_k_f16_panel(enc, true, n_tok, k, n, w, x_f16, y, panel);
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub fn encode_mm_q5_k_h16_dx(
             &self,
@@ -1742,6 +1856,9 @@ mod macos {
         pub moe_grp: Buffer,
         /// Disjoint phase-aliased arena backing GDN, QSA, and MoE temporaries.
         pub phase_arena: Buffer,
+        /// Reusable `48.00 MiB` (`12,288 x 2,048` half) dequant-once F16 dense weight panel,
+        /// allocated ONLY for single-slot `batch_cap > BATCH_MAX` (`0 B` on 4-slot concurrent).
+        pub w_panel_f16: Option<Buffer>,
         // QSA chunk-wave temporaries (fixed to QSA_CHUNK_MAX = 64)
         pub part_o: Buffer,
         pub part_ml: Buffer,
@@ -1791,7 +1908,17 @@ mod macos {
             let b = batch_cap as u64;
             let qsa_b = QSA_CHUNK_MAX as u64;
             let n_pools_max = (max_ctx / 4).max(1);
-            let moe_grp_bytes = crate::moe::MOE_GRP_B1024_BYTES;
+            let moe_grp_bytes = if batch_cap > BATCH_MAX {
+                crate::moe::MOE_GRP_B2048_BYTES
+            } else {
+                crate::moe::MOE_GRP_BYTES
+            };
+            // v0.1.37 (`PRIN-PERF-SPECIALIZE`): M1 Pro 14c wins -6.10 s with the 48 MiB
+            // dequant-once F16 panel; M2 Max 38c wins with zero-panel `sram64` (-48 MiB VRAM).
+            let chip_profile = crate::ChipProfile::detect(device.name());
+            let use_panel =
+                batch_cap > BATCH_MAX && matches!(chip_profile, crate::ChipProfile::M1Pro14c);
+            let w_panel_f16 = use_panel.then(|| zero_shared(device, 12_288 * 2_048 * 2));
             let arena_per_tok = if batch_cap >= 256 {
                 Self::PHASE_ARENA_FLOATS_PER_TOK
             } else {
@@ -1810,6 +1937,7 @@ mod macos {
                 blk_out: zero_shared(device, b * 2048 * 4),
                 moe_grp: zero_shared(device, moe_grp_bytes),
                 phase_arena: zero_shared(device, b * arena_per_tok * 4),
+                w_panel_f16,
                 part_o: zero_shared(device, qsa_b * 65_536 * 4),
                 part_ml: zero_shared(device, qsa_b * 512 * 4),
                 idx_scores: zero_shared(device, qsa_b * (n_pools_max as u64) * 4),
@@ -2858,7 +2986,7 @@ mod macos {
                                 batch.qkvz(),
                             );
                         } else if use_h16_dense {
-                            bt.encode_mm_q4_k_h16_dx(
+                            bt.encode_mm_q4_k_f16_panel(
                                 enc,
                                 nt,
                                 2048,
@@ -2866,6 +2994,7 @@ mod macos {
                                 weights.weight_slice(desc.attn_qkv_gate_off),
                                 batch.gdn_mixed_f16(),
                                 batch.qkvz(),
+                                batch.w_panel_f16.as_ref(),
                             );
                             bt.encode_mm_q8_0_h16_dx(
                                 enc,
@@ -2942,7 +3071,7 @@ mod macos {
                                 batch.gdn_out_f16(),
                             );
                             b1(enc, &batch.phase_arena);
-                            bt.encode_mm_q4_k_h16_dx(
+                            bt.encode_mm_q4_k_f16_panel(
                                 enc,
                                 nt,
                                 4096,
@@ -2950,6 +3079,7 @@ mod macos {
                                 weights.weight_slice(desc.ssm_out_off),
                                 batch.gdn_out_f16(),
                                 (&batch.blk_out, 0),
+                                batch.w_panel_f16.as_ref(),
                             );
                         } else {
                             bt.encode_mm(
@@ -3084,6 +3214,7 @@ mod macos {
                                 (&batch.mixed, 0),
                                 batch.idx_q_raw(),
                             );
+                            // Keep small n=512 K/V projections concurrent with Q's panel dequant/GEMM.
                             bt.encode_mm_q5_k_h16_dx(
                                 enc,
                                 nt,
@@ -3102,7 +3233,7 @@ mod macos {
                                 batch.qsa_mixed_f16(),
                                 batch.v(),
                             );
-                            bt.encode_mm_q5_k_h16_dx(
+                            bt.encode_mm_q5_k_f16_panel(
                                 enc,
                                 nt,
                                 2048,
@@ -3110,6 +3241,7 @@ mod macos {
                                 weights.weight_slice(q.attn_q_off),
                                 batch.qsa_mixed_f16(),
                                 batch.q_full(),
+                                batch.w_panel_f16.as_ref(),
                             );
                         } else if n_tok <= 3 || n_tok >= 9 {
                             bt.encode_mm(
@@ -3606,7 +3738,7 @@ mod macos {
                             batch.qsa_attn_gated_f16(),
                         );
                         b1(enc, &batch.phase_arena);
-                        bt.encode_mm_q5_k_h16_dx(
+                        bt.encode_mm_q5_k_f16_panel(
                             enc,
                             nt,
                             4096,
@@ -3614,6 +3746,7 @@ mod macos {
                             weights.weight_slice(q.attn_out_off),
                             batch.qsa_attn_gated_f16(),
                             (&batch.blk_out, 0),
+                            batch.w_panel_f16.as_ref(),
                         );
                     } else {
                         bt.encode_mm(
@@ -4670,7 +4803,8 @@ mod macos {
                 (&mb.eh_buf, 0),
             );
             b1(enc, &mb.eh_buf);
-            let use_mtp_h16 = !compute_last_logits && n_tok >= BATCH_MAX;
+            let use_mtp_h16 =
+                mb.token_ids_cap > BATCH_MAX && !compute_last_logits && n_tok >= BATCH_MAX;
             if use_mtp_h16 {
                 moe.encode_cast_f32_to_f16(enc, nt * 10_240, (&mb.eh_buf, 0), (&mb.part_o, 0));
                 b1(enc, &mb.part_o);
@@ -10103,5 +10237,141 @@ mod tests {
         let rel = (se / sr.max(1e-30)).sqrt();
         eprintln!("  mtp_eh_proj_h16: rel_rms={rel:.3e}");
         assert!(rel < 2e-3, "mtp_eh_proj_h16 rel_rms={rel:.3e} >= 2e-3");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn v0137_f16_panel_bit_exact_parity() {
+        let Some(ctx) = crate::EvonMetalContext::new().ok() else {
+            return;
+        };
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        let opts = MTLResourceOptions::StorageModeShared;
+        let k = 2048u32;
+        let n = 512u32;
+        let nb = (k / 256) as usize;
+        let w_panel = dev.new_buffer((n as u64) * (k as u64) * 2, opts);
+        let mut rng: u64 = 0x5137_cafe_babe_0001u64;
+        let mut next_u8 = || -> u8 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as u8
+        };
+        for &(is_q5k, blk_sz) in &[(false, 144usize), (true, 176usize)] {
+            let mut w_host = vec![0u8; n as usize * nb * blk_sz];
+            for blk in w_host.chunks_exact_mut(blk_sz) {
+                blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+                blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
+                for b in &mut blk[4..16] {
+                    *b = 0x15;
+                }
+                for b in &mut blk[16..blk_sz] {
+                    *b = next_u8();
+                }
+            }
+            let w_buf = dev.new_buffer_with_data(w_host.as_ptr().cast(), w_host.len() as u64, opts);
+            for &nt in &[269u32, 2048u32] {
+                let x_host: Vec<u16> = (0..(nt * k) as usize)
+                    .map(|i| evon_core::ops::f32_to_f16(((i % 17) as f32 - 8.0) * 0.04))
+                    .collect();
+                let x_f16 = dev.new_buffer_with_data(
+                    x_host.as_ptr().cast(),
+                    (x_host.len() * 2) as u64,
+                    opts,
+                );
+                let y_ref = dev.new_buffer((nt * n * 4) as u64, opts);
+                let y_new = dev.new_buffer((nt * n * 4) as u64, opts);
+                let cb = ctx.queue().new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                if is_q5k {
+                    bt.encode_mm_q5_k_h16_dx(enc, nt, k, n, (&w_buf, 0), (&x_f16, 0), (&y_ref, 0));
+                    bt.encode_mm_q5_k_f16_panel(
+                        enc,
+                        nt,
+                        k,
+                        n,
+                        (&w_buf, 0),
+                        (&x_f16, 0),
+                        (&y_new, 0),
+                        Some(&w_panel),
+                    );
+                } else {
+                    bt.encode_mm_q4_k_h16_dx(enc, nt, k, n, (&w_buf, 0), (&x_f16, 0), (&y_ref, 0));
+                    bt.encode_mm_q4_k_f16_panel(
+                        enc,
+                        nt,
+                        k,
+                        n,
+                        (&w_buf, 0),
+                        (&x_f16, 0),
+                        (&y_new, 0),
+                        Some(&w_panel),
+                    );
+                }
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                let mut diff_bits = 0usize;
+                unsafe {
+                    let a = y_ref.contents().cast::<f32>();
+                    let b = y_new.contents().cast::<f32>();
+                    for i in 0..(nt * n) as usize {
+                        if (*a.add(i)).to_bits() != (*b.add(i)).to_bits() {
+                            diff_bits += 1;
+                        }
+                    }
+                }
+                assert_eq!(
+                    diff_bits, 0,
+                    "is_q5k={is_q5k} nt={nt}: f16_panel diff_bits={diff_bits} != 0"
+                );
+                // Verify zero-panel `sram64` (`M2Max38c` production path) is also bit-exact.
+                let y_s64 = dev.new_buffer((nt * n * 4) as u64, opts);
+                let cb_s = ctx.queue().new_command_buffer();
+                let enc_s = cb_s.new_compute_command_encoder();
+                if is_q5k {
+                    bt.encode_mm_q5_k_f16_panel(
+                        enc_s,
+                        nt,
+                        k,
+                        n,
+                        (&w_buf, 0),
+                        (&x_f16, 0),
+                        (&y_s64, 0),
+                        None,
+                    );
+                } else {
+                    bt.encode_mm_q4_k_f16_panel(
+                        enc_s,
+                        nt,
+                        k,
+                        n,
+                        (&w_buf, 0),
+                        (&x_f16, 0),
+                        (&y_s64, 0),
+                        None,
+                    );
+                }
+                enc_s.end_encoding();
+                cb_s.commit();
+                cb_s.wait_until_completed();
+                let mut diff_s64 = 0usize;
+                unsafe {
+                    let a = y_ref.contents().cast::<f32>();
+                    let b = y_s64.contents().cast::<f32>();
+                    for i in 0..(nt * n) as usize {
+                        if (*a.add(i)).to_bits() != (*b.add(i)).to_bits() {
+                            diff_s64 += 1;
+                        }
+                    }
+                }
+                assert_eq!(
+                    diff_s64, 0,
+                    "is_q5k={is_q5k} nt={nt}: sram64 diff_bits={diff_s64} != 0"
+                );
+            }
+        }
     }
 }

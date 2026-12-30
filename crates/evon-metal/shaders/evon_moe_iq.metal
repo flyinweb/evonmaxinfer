@@ -7112,18 +7112,21 @@ kernel void kernel_evon_moe_sort_mma16_b1024(
     const uint sg_end = min(sg_start + chunk, n_total);
     const uint n_rounds = (chunk + 31u) >> 5u;
 
-    // Layout inside moe_grp_out + out_off_u32:
-    //   descs[1024]  at +0       (4096 u32 = 16384 B)
-    //   pks[8192]    at +4096    (8192 u32 = 32768 B)
-    //   ind_gu[4]    at +12288   (4 u32 = 16 B)
-    //   ind_dn[4]    at +12292   (4 u32 = 16 B)
+    // Layout inside moe_grp_out + out_off_u32 (v0.1.37 B<=2048, 128 KiB upper region):
+    //   descs[2048]    at +0       ( 8192 u32 = 32,768 B)
+    //   descs_sm[512]  at +8192    ( 2048 u32 =  8,192 B)
+    //   ind_gu[4]      at +10240   (    4 u32 =     16 B)
+    //   ind_dn[4]      at +10244   (    4 u32 =     16 B)
+    //   ind_gu_sm[4]   at +10248   (    4 u32 =     16 B)
+    //   ind_dn_sm[4]   at +10252   (    4 u32 =     16 B)
+    //   pks[16384]     at +16384   (16384 u32 = 65,536 B)
     device EvonMoeMmaDesc *descs = (device EvonMoeMmaDesc *)(moe_grp_out + out_off_u32);
-    device uint *pks = moe_grp_out + out_off_u32 + 4096u;
-    device EvonMoeMmaDesc *descs_sm = descs + 512u; // +8,192 B (hybrid mode 2 remainder 1..=16)
-    device uint *ind_gu = moe_grp_out + out_off_u32 + 12288u;
-    device uint *ind_dn = moe_grp_out + out_off_u32 + 12292u;
-    device uint *ind_gu_sm = moe_grp_out + out_off_u32 + 12296u;
-    device uint *ind_dn_sm = moe_grp_out + out_off_u32 + 12300u;
+    device EvonMoeMmaDesc *descs_sm = descs + 2048u; // +32,768 B (hybrid mode 2 remainder 1..=16)
+    device uint *pks = moe_grp_out + out_off_u32 + 16384u;
+    device uint *ind_gu = moe_grp_out + out_off_u32 + 10240u;
+    device uint *ind_dn = moe_grp_out + out_off_u32 + 10244u;
+    device uint *ind_gu_sm = moe_grp_out + out_off_u32 + 10248u;
+    device uint *ind_dn_sm = moe_grp_out + out_off_u32 + 10252u;
 
     threadgroup ushort sg_cnt[8][256];   // 4,096 B
     threadgroup uint tg_off[256];        // 1,024 B

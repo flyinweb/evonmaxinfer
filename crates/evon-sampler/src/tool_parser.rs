@@ -295,8 +295,7 @@ fn parse_qwen_xml_call(
         let trimmed_nl = strip_single_outer_newlines(raw_val);
         let expected_type = props
             .and_then(|p| p.get(key))
-            .and_then(|ps| ps.get("type"))
-            .and_then(Value::as_str);
+            .and_then(schema_prop_expected_type);
         let value = parse_xml_param_value(trimmed_nl, expected_type);
         if let Some(slot) = args_ordered.iter_mut().find(|(k, _)| k == key) {
             slot.1 = value.clone();
@@ -312,6 +311,42 @@ fn parse_qwen_xml_call(
         arguments: Value::Object(args),
         arguments_ordered: args_ordered,
     })
+}
+
+/// Determines the preferred XML coercion type for a JSON Schema property, supporting both
+/// scalar `"type": "string"` and union arrays such as `"type": ["string", "null"]`.
+fn schema_prop_expected_type(prop: &Value) -> Option<&str> {
+    match prop.get("type")? {
+        Value::String(s) => Some(s.as_str()),
+        Value::Array(items) => {
+            let mut has_string = false;
+            let mut has_typed_non_string = false;
+            let mut single_non_null: Option<&str> = None;
+            let mut non_null_count = 0usize;
+            for item in items {
+                if let Some(t) = item.as_str() {
+                    if t == "null" {
+                        continue;
+                    }
+                    non_null_count += 1;
+                    single_non_null = Some(t);
+                    if t == "string" {
+                        has_string = true;
+                    } else if matches!(t, "boolean" | "integer" | "number" | "object" | "array") {
+                        has_typed_non_string = true;
+                    }
+                }
+            }
+            if has_string && !has_typed_non_string {
+                Some("string")
+            } else if non_null_count == 1 {
+                single_non_null
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn strip_single_outer_newlines(s: &str) -> &str {
@@ -591,6 +626,28 @@ mod tests {
         assert!(validate_tool_call_against_schema(c160, &schemas).is_ok());
         assert_eq!(c160.arguments["detail"], json!(false));
         assert_eq!(c160.arguments["label"], json!("True"));
+    }
+
+    #[test]
+    fn xml_preserves_string_for_union_type_arrays() {
+        let schemas = vec![ToolSchemaRef {
+            name: "search_notes".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": ["string", "null"]},
+                    "flag": {"type": ["boolean", "null"]},
+                    "code": {"type": ["string", "null"]}
+                }
+            }),
+        }];
+        let raw = "<tool_call>\n<function=search_notes>\n<parameter=query>\nTrue\n</parameter>\n<parameter=flag>\nfalse\n</parameter>\n<parameter=code>\n123\n</parameter>\n</function>\n</tool_call>";
+        let parsed = parse_qwen_tool_calls_for_schemas(raw, &schemas).unwrap();
+        let c = &parsed.tool_calls[0];
+        assert!(validate_tool_call_against_schema(c, &schemas).is_ok());
+        assert_eq!(c.arguments["query"], json!("True"));
+        assert_eq!(c.arguments["flag"], json!(false));
+        assert_eq!(c.arguments["code"], json!("123"));
     }
 
     #[test]
