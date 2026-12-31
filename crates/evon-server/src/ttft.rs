@@ -866,7 +866,38 @@ impl TtftFramework {
             cached_tokens_total: self.cached_tokens_total.load(Ordering::Relaxed),
             adapter_hits: hits,
             startup_warmup_ms: warmup_raw.is_finite().then_some(warmup_raw),
+            effective_slots: None,
+            max_supported_slots: None,
+            warmup_ready: None,
+            multislot_prefix_warmup_supported: None,
+            slot_isolation_mode: None,
+            policy_schema_version: None,
+            policy: None,
         }
+    }
+
+    /// Returns a status snapshot enriched with effective memory policy and multi-slot metadata (`#42`, `#43`).
+    #[must_use]
+    pub fn status_snapshot_with_policy(
+        &self,
+        nvme_entries: usize,
+        pinned_cartridges: usize,
+        nvme_bytes: u64,
+        max_ssd_bytes: u64,
+        policy: &crate::policy::EffectiveMemoryPolicy,
+    ) -> TtftStatusResponse {
+        let mut snap =
+            self.status_snapshot(nvme_entries, pinned_cartridges, nvme_bytes, max_ssd_bytes);
+        let warmup_ready =
+            !policy.mandatory_pinned_presets || (pinned_cartridges >= 1 && nvme_entries >= 1);
+        snap.effective_slots = Some(policy.effective_slots);
+        snap.max_supported_slots = Some(policy.max_supported_slots);
+        snap.warmup_ready = Some(warmup_ready);
+        snap.multislot_prefix_warmup_supported = Some(policy.multislot_prefix_warmup_supported);
+        snap.slot_isolation_mode = Some(policy.slot_isolation_mode.clone());
+        snap.policy_schema_version = Some(policy.policy_schema_version.clone());
+        snap.policy = Some(policy.clone());
+        snap
     }
 }
 

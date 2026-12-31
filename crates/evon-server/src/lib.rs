@@ -13,6 +13,7 @@ pub mod backend;
 pub mod memory;
 #[cfg(target_os = "macos")]
 pub mod native_backend;
+pub mod policy;
 pub mod protocol;
 pub mod queue;
 pub mod routes;
@@ -28,10 +29,20 @@ pub use backend::{InferenceBackend, MockBackend, SidecarBackend};
 pub use memory::read_process_memory;
 #[cfg(target_os = "macos")]
 pub use native_backend::NativeMetalBackend;
+pub use policy::{
+    compute_recommendation_key, current_engine_digest, current_os_version,
+    detect_chip_profile_label, detect_host_ram_bytes, max_supported_slots_for_host,
+    parse_ssd_gb_to_bytes, plans_for_chip, resolve_execution_plan, validate_and_build_policy,
+    EffectiveMemoryPolicy, ExecutionPlanSelection, ExecutionPlanSpec, MemoryPolicyInput,
+    PolicyControlMeta, PolicyRejection, RecommendationKeyComponents, CANONICAL_WORKLOADS,
+    DEFAULT_SSD_BYTES, DIAGNOSTICS_SCHEMA_VERSION, EXECUTION_PLAN_SCHEMA_VERSION,
+    MIN_HOST_RAM_FOR_MULTISLOT_PRESETS_BYTES, MIN_METAL_LIMIT_MIB, MIN_SSD_BYTES_WHEN_PINNED,
+    POLICY_SCHEMA_VERSION,
+};
 pub use protocol::{
     ChatCompletionRequest, ChatCompletionResponse, CompletionChoice, CompletionMessage,
-    ContentPart, FunctionCall, FunctionDefinition, ImageUrlPart, MessageContent,
-    PromptTokensDetails, RequestProvenance, ToolCall, ToolChoice, ToolDefinition,
+    ContentPart, FunctionCall, FunctionDefinition, ImageUrlPart, LiveDiagnosticsSnapshot,
+    MessageContent, PromptTokensDetails, RequestProvenance, ToolCall, ToolChoice, ToolDefinition,
     TtftStatusResponse, TtftWarmupRequest, Usage,
 };
 pub use queue::{

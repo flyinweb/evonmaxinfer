@@ -111,6 +111,53 @@ pub struct WarmupReport {
     pub file_bytes: u64,
 }
 
+/// Live hardware, KV, recurrent, and prefix memory measurements (`Issue #41`).
+#[derive(Debug, Clone, Default)]
+pub struct LiveEngineDiagnostics {
+    /// Live `MTLDevice::currentAllocatedSize()` in bytes.
+    pub metal_allocated_bytes: u64,
+    /// `MTLDevice::recommendedMaxWorkingSetSize()` in bytes.
+    pub metal_recommended_max_working_set_bytes: u64,
+    /// `MTLDevice::maxBufferLength()` in bytes.
+    pub metal_max_buffer_length_bytes: u64,
+    /// Whether device uses Apple unified memory.
+    pub has_unified_memory: bool,
+    /// Sum of engine-allocated `MTLBuffer`s (KV + recurrent + scratch + paged/prefix).
+    pub metal_engine_buffers_bytes: u64,
+    /// Zero-copy mmap Shard 1 weight bytes.
+    pub mapped_weights_bytes: u64,
+    /// Total allocated KV + recurrent GPU buffers (slots + paged pool + MTP).
+    pub kv_allocated_bytes: u64,
+    /// Allocated QSA + MTP KV + pooled indexer bytes (excluding recurrent state).
+    pub qsa_mtp_kv_allocated_bytes: u64,
+    /// Allocated recurrent state bytes (SSM + conv + PLE conv + idx ring).
+    pub recurrent_allocated_bytes: u64,
+    /// Live valid KV + active recurrent bytes (`0` when idle/reset).
+    pub kv_valid_bytes: u64,
+    /// Live valid tokens resident across active slots.
+    pub kv_valid_tokens: usize,
+    /// Number of slots holding live sequence history (`> 0` tokens).
+    pub resident_slots: usize,
+    /// Maximum slots allocated by this engine.
+    pub max_slots: usize,
+    /// Hot in-RAM prefix pool bytes currently occupied (`0` in single-slot disk-backed mode).
+    pub prefix_hot_used_bytes: u64,
+    /// Hot in-RAM prefix pool capacity (`0` in single-slot disk-backed mode).
+    pub prefix_hot_budget_bytes: u64,
+    /// Bounded Engram/PLE flat-slab LRU capacity (`64 MiB`).
+    pub ple_lru_slab_bytes: u64,
+    /// Disk-backed `EVONSNAP` v2 bytes currently indexed.
+    pub prefix_disk_used_bytes: u64,
+    /// Configured SSD ceiling in bytes.
+    pub prefix_disk_budget_bytes: u64,
+    /// Indexed `.evonsnap` v2 file count.
+    pub nvme_entries: usize,
+    /// Pinned startup cartridge count.
+    pub pinned_cartridges: usize,
+    /// Whether engine runs in multi-slot paged KV mode.
+    pub paged_kv_mode: bool,
+}
+
 /// Lightweight telemetry snapshot of the prefix checkpoint store.
 #[derive(Debug, Clone, Default)]
 pub struct PrefixCacheStats {
@@ -190,9 +237,10 @@ mod macos {
 
     use crate::{
         encode_full_40l_forward_multislot_paged, BatchLogitsMode, BatchSlotRun, BatchTokenEntry,
-        EvonMetalContext, MetalError, ModelHeadOffsets, MtpBatchScratch, MtpLayerOffsets,
-        MtpMetalState, PagedKvGpuPool, PersistentMoeLayerDesc, PleLayerOffsets, QsaLayerOffsets,
-        Qwen4BatchScratch, Qwen4MetalState, RecurrentPrefixCache, BATCH_MAX, MAX_LOGITS_SLOTS,
+        EvonMetalContext, LiveEngineDiagnostics, MetalError, ModelHeadOffsets, MtpBatchScratch,
+        MtpLayerOffsets, MtpMetalState, PagedKvGpuPool, PersistentMoeLayerDesc, PleLayerOffsets,
+        QsaLayerOffsets, Qwen4BatchScratch, Qwen4MetalState, RecurrentPrefixCache, BATCH_MAX,
+        MAX_LOGITS_SLOTS,
     };
 
     use super::{
@@ -840,6 +888,106 @@ mod macos {
         #[must_use]
         pub fn max_slots(&self) -> usize {
             self.slots.len()
+        }
+
+        /// Returns live Metal, KV, recurrent, and prefix memory measurements (`< 2 µs`, Issue `#41`).
+        #[must_use]
+        pub fn live_diagnostics(&self) -> LiveEngineDiagnostics {
+            let (
+                metal_allocated_bytes,
+                metal_recommended_max_working_set_bytes,
+                metal_max_buffer_length_bytes,
+                has_unified_memory,
+            ) = self.ctx.metal_memory_info();
+            let recurrent_per_slot = |s: &Qwen4MetalState| -> u64 {
+                s.ssm_state.length()
+                    + s.conv_a.length()
+                    + s.conv_b.length()
+                    + s.ple_conv_state.length()
+                    + s.idx_k_ring.length()
+                    + s.page_table.length()
+            };
+            let recurrent_allocated_bytes: u64 =
+                self.slots.iter().map(recurrent_per_slot).sum::<u64>()
+                    + self.mtp_state.idx_k_ring.length();
+            let qsa_mtp_kv_allocated_bytes = if let Some(ref gp) = self.paged_kv {
+                gp.gpu_bytes()
+                    + self.mtp_state.kv_k.length()
+                    + self.mtp_state.kv_v.length()
+                    + self.mtp_state.idx_k_pooled.length()
+            } else {
+                self.slots
+                    .iter()
+                    .map(|s| s.kv_k.length() + s.kv_v.length() + s.idx_k_pooled.length())
+                    .sum::<u64>()
+                    + self.mtp_state.kv_k.length()
+                    + self.mtp_state.kv_v.length()
+                    + self.mtp_state.idx_k_pooled.length()
+            };
+            let kv_allocated_bytes = qsa_mtp_kv_allocated_bytes + recurrent_allocated_bytes;
+            let metal_engine_buffers_bytes = self.state_bytes();
+
+            let (
+                kv_valid_bytes,
+                kv_valid_tokens,
+                resident_slots,
+                prefix_hot_used_bytes,
+                prefix_hot_budget_bytes,
+            ) = if let Some(ref gp) = self.paged_kv {
+                let res_slots = self.slot_histories.iter().filter(|h| !h.is_empty()).count();
+                let valid_toks: usize = self.slot_histories.iter().map(Vec::len).sum();
+                let active_kv_bytes = (gp.pool.active_pages()
+                    * evon_kv::PAGE_TOKENS
+                    * self.meta.n_qsa_layers()
+                    * 640) as u64;
+                let rec_active = (res_slots as u64) * evon_kv::RECURRENT_SLOT_BYTES;
+                let hot_used = (gp.pool.cached_prefix_pages()
+                    * evon_kv::PAGE_TOKENS
+                    * self.meta.n_qsa_layers()
+                    * 640) as u64;
+                (
+                    active_kv_bytes + rec_active,
+                    valid_toks,
+                    res_slots,
+                    hot_used,
+                    gp.gpu_bytes(),
+                )
+            } else {
+                let valid = usize::from(self.seq_pos > 0);
+                let kv_v = if self.seq_pos > 0 {
+                    let qsa_b = (self.seq_pos * self.meta.n_qsa_layers() * 640) as u64;
+                    let mtp_b = (self.mtp_pos * 640) as u64;
+                    qsa_b + mtp_b + evon_kv::CHECKPOINT_FIXED_STATE_BYTES
+                } else {
+                    0
+                };
+                (kv_v, self.seq_pos, valid, 0, 0)
+            };
+
+            let pst = self.prefix_cache_stats();
+            LiveEngineDiagnostics {
+                metal_allocated_bytes,
+                metal_recommended_max_working_set_bytes,
+                metal_max_buffer_length_bytes,
+                has_unified_memory,
+                metal_engine_buffers_bytes,
+                mapped_weights_bytes: self.shard1_bytes,
+                kv_allocated_bytes,
+                qsa_mtp_kv_allocated_bytes,
+                recurrent_allocated_bytes,
+                kv_valid_bytes,
+                kv_valid_tokens,
+                resident_slots,
+                max_slots: self.slots.len(),
+                prefix_hot_used_bytes,
+                prefix_hot_budget_bytes,
+                ple_lru_slab_bytes: 64 * 1024 * 1024,
+                prefix_disk_used_bytes: pst.nvme_bytes,
+                prefix_disk_budget_bytes: pst.max_ssd_bytes,
+                nvme_entries: pst.nvme_entries,
+                pinned_cartridges: pst.pinned_cartridges,
+                paged_kv_mode: self.paged_kv.is_some(),
+            }
         }
 
         /// Returns the total KV + recurrent + batch scratch + snapshot memory in bytes.
@@ -1566,6 +1714,345 @@ mod macos {
             Ok(n_tok)
         }
 
+        /// Streams `slot_id` + its `PagedKvGpuPool` pages into an `EVONSNAP` v2 file (`has_mtp=false`).
+        /// Used for multi-slot startup cartridge warmup and scoped tenant persistence (`Issue #42`).
+        fn save_paged_slot_checkpoint_nvme(
+            &mut self,
+            slot_id: usize,
+            tokens: &[u32],
+            scope: Option<&str>,
+            label: &str,
+            pinned: bool,
+            is_anchor: bool,
+        ) -> Result<u64, MetalError> {
+            let Some(ref gpu_pool) = self.paged_kv else {
+                return Ok(0);
+            };
+            let n_tok = tokens.len();
+            if n_tok < evon_kv::PAGE_TOKENS || !n_tok.is_multiple_of(evon_kv::PAGE_TOKENS) {
+                return Ok(0);
+            }
+            let n_pages = n_tok / evon_kv::PAGE_TOKENS;
+            if self.slot_page_tables[slot_id].len() < n_pages {
+                return Ok(0);
+            }
+            let tag = self.kv_mode_tag();
+            let expected_payload = evon_kv::expected_v2_payload_bytes(n_tok as u32, tag, false)
+                .map_err(|e| MetalError::Runtime(e.to_string()))?;
+            let needed = evon_kv::SNAPSHOT_V2_HEADER_BYTES + (n_tok as u64) * 4 + expected_payload;
+            let (filename, path) = {
+                let Some(ref mut idx) = self.nvme_index else {
+                    return Ok(0);
+                };
+                idx.evict_for_bytes(needed);
+                let fname = idx.filename_for(scope, label, tokens, is_anchor);
+                let p = idx.path_for(&fname);
+                (fname, p)
+            };
+
+            let t0 = Instant::now();
+            let slot = &self.slots[slot_id];
+            let live_conv = if !slot.conv_flip {
+                &slot.conv_a
+            } else {
+                &slot.conv_b
+            };
+            let elem = gpu_pool.kv_elem_bytes as usize;
+            let phys_max_ctx = gpu_pool.phys_max_ctx();
+            let kv_layer_bytes = gpu_pool.kv_layer_bytes() as usize;
+            let head_stride = phys_max_ctx * elem;
+            let pool_layer_bytes = gpu_pool.pooled_layer_bytes() as usize;
+            let page_kv_bytes = evon_kv::PAGE_TOKENS * elem;
+            let page_pool_bytes = (evon_kv::PAGE_TOKENS / 4) * 256;
+            let n_qsa = gpu_pool.n_qsa;
+            let page_table = &self.slot_page_tables[slot_id][..n_pages];
+
+            let ssm_ptr = slot.ssm_state.contents().cast::<u8>();
+            let conv_ptr = live_conv.contents().cast::<u8>();
+            let ple_ptr = slot.ple_conv_state.contents().cast::<u8>();
+            let ring_ptr = slot.idx_k_ring.contents().cast::<u8>();
+            let kv_k_ptr = gpu_pool.kv_k.contents().cast::<u8>();
+            let kv_v_ptr = gpu_pool.kv_v.contents().cast::<u8>();
+            let pool_ptr = gpu_pool.idx_k_pooled.contents().cast::<u8>();
+
+            let (_hdr, file_bytes) = evon_kv::write_v2_streaming_0600(
+                &path,
+                self.model_fingerprint,
+                tag,
+                false,
+                pinned,
+                tokens,
+                expected_payload,
+                |sink| {
+                    unsafe {
+                        sink.write_all(std::slice::from_raw_parts(
+                            ssm_ptr,
+                            evon_kv::CHECKPOINT_SSM_BYTES as usize,
+                        ))?;
+                        sink.write_all(std::slice::from_raw_parts(
+                            conv_ptr,
+                            evon_kv::CHECKPOINT_CONV_BYTES as usize,
+                        ))?;
+                        sink.write_all(std::slice::from_raw_parts(
+                            ple_ptr,
+                            evon_kv::CHECKPOINT_PLE_CONV_BYTES as usize,
+                        ))?;
+                        sink.write_all(std::slice::from_raw_parts(
+                            ring_ptr,
+                            evon_kv::CHECKPOINT_QSA_RING_BYTES as usize,
+                        ))?;
+                        for qs in 0..n_qsa {
+                            for kh in 0..2 {
+                                let base = qs * kv_layer_bytes + kh * head_stride;
+                                for &pid in page_table {
+                                    let off = base + (pid as usize) * page_kv_bytes;
+                                    sink.write_all(std::slice::from_raw_parts(
+                                        kv_k_ptr.add(off),
+                                        page_kv_bytes,
+                                    ))?;
+                                }
+                            }
+                        }
+                        for qs in 0..n_qsa {
+                            for kh in 0..2 {
+                                let base = qs * kv_layer_bytes + kh * head_stride;
+                                for &pid in page_table {
+                                    let off = base + (pid as usize) * page_kv_bytes;
+                                    sink.write_all(std::slice::from_raw_parts(
+                                        kv_v_ptr.add(off),
+                                        page_kv_bytes,
+                                    ))?;
+                                }
+                            }
+                        }
+                        for qs in 0..n_qsa {
+                            let base = qs * pool_layer_bytes;
+                            for &pid in page_table {
+                                let off = base + (pid as usize) * page_pool_bytes;
+                                sink.write_all(std::slice::from_raw_parts(
+                                    pool_ptr.add(off),
+                                    page_pool_bytes,
+                                ))?;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| MetalError::Runtime(format!("save paged EVONSNAP v2: {e}")))?;
+
+            self.prefix_stats.last_save_ms = t0.elapsed().as_secs_f64() * 1e3;
+            if let Some(ref mut idx) = self.nvme_index {
+                idx.register(
+                    filename,
+                    evon_kv::NvmeCheckpointEntry {
+                        path,
+                        scope: scope.map(evon_kv::canonical_scope_tag),
+                        label: label.to_string(),
+                        tokens: tokens.to_vec(),
+                        has_mtp_kv: false,
+                        pinned,
+                        is_anchor,
+                        file_bytes,
+                        last_access: 0,
+                        created_ms: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0),
+                    },
+                );
+                self.prefix_stats.nvme_entries = idx.len();
+                self.prefix_stats.pinned_cartridges = idx.pinned_count();
+                self.prefix_stats.nvme_bytes = idx.total_disk_bytes();
+            }
+            Ok(file_bytes)
+        }
+
+        /// Restores an `EVONSNAP` v2 entry (either `has_mtp=false` or `has_mtp=true`) into
+        /// `slot_id`'s freshly allocated `PagedKvGpuPool` pages with CRC32 verification (`Issue #42`).
+        pub fn restore_paged_slot_checkpoint_nvme(
+            &mut self,
+            slot_id: usize,
+            entry: &evon_kv::NvmeCheckpointEntry,
+        ) -> Result<usize, MetalError> {
+            if self.paged_kv.is_none() {
+                return Ok(0);
+            }
+            let n_tok = entry.tokens.len();
+            if n_tok < evon_kv::PAGE_TOKENS || !n_tok.is_multiple_of(evon_kv::PAGE_TOKENS) {
+                return Ok(0);
+            }
+            let t0 = Instant::now();
+            self.reset_slot(slot_id);
+            self.ensure_slot_writable_pages(slot_id, 0, n_tok)?;
+            let n_pages = n_tok / evon_kv::PAGE_TOKENS;
+            let tag = self.kv_mode_tag();
+            let target_bytes = evon_kv::expected_v2_payload_bytes(n_tok as u32, tag, false)
+                .map_err(|e| MetalError::Runtime(e.to_string()))?;
+
+            let gpu_pool = self.paged_kv.as_ref().unwrap();
+            let slot = &self.slots[slot_id];
+            let elem = gpu_pool.kv_elem_bytes as usize;
+            let phys_max_ctx = gpu_pool.phys_max_ctx();
+            let kv_layer_bytes = gpu_pool.kv_layer_bytes() as usize;
+            let head_stride = phys_max_ctx * elem;
+            let pool_layer_bytes = gpu_pool.pooled_layer_bytes() as usize;
+            let page_kv_bytes = evon_kv::PAGE_TOKENS * elem;
+            let page_pool_bytes = (evon_kv::PAGE_TOKENS / 4) * 256;
+            let n_qsa = gpu_pool.n_qsa;
+            let page_table = &self.slot_page_tables[slot_id][..n_pages];
+
+            let ssm_ptr = slot.ssm_state.contents().cast::<u8>();
+            let conv_a_ptr = slot.conv_a.contents().cast::<u8>();
+            let ple_ptr = slot.ple_conv_state.contents().cast::<u8>();
+            let ring_ptr = slot.idx_k_ring.contents().cast::<u8>();
+            let kv_k_ptr = gpu_pool.kv_k.contents().cast::<u8>();
+            let kv_v_ptr = gpu_pool.kv_v.contents().cast::<u8>();
+            let pool_ptr = gpu_pool.idx_k_pooled.contents().cast::<u8>();
+
+            let res = evon_kv::read_v2_streaming_verified(
+                &entry.path,
+                &self.model_fingerprint,
+                tag,
+                |src, total_payload_len| {
+                    unsafe {
+                        src.read_exact(std::slice::from_raw_parts_mut(
+                            ssm_ptr,
+                            evon_kv::CHECKPOINT_SSM_BYTES as usize,
+                        ))?;
+                        src.read_exact(std::slice::from_raw_parts_mut(
+                            conv_a_ptr,
+                            evon_kv::CHECKPOINT_CONV_BYTES as usize,
+                        ))?;
+                        src.read_exact(std::slice::from_raw_parts_mut(
+                            ple_ptr,
+                            evon_kv::CHECKPOINT_PLE_CONV_BYTES as usize,
+                        ))?;
+                        src.read_exact(std::slice::from_raw_parts_mut(
+                            ring_ptr,
+                            evon_kv::CHECKPOINT_QSA_RING_BYTES as usize,
+                        ))?;
+                        for qs in 0..n_qsa {
+                            for kh in 0..2 {
+                                let base = qs * kv_layer_bytes + kh * head_stride;
+                                for &pid in page_table {
+                                    let off = base + (pid as usize) * page_kv_bytes;
+                                    src.read_exact(std::slice::from_raw_parts_mut(
+                                        kv_k_ptr.add(off),
+                                        page_kv_bytes,
+                                    ))?;
+                                }
+                            }
+                        }
+                        for qs in 0..n_qsa {
+                            for kh in 0..2 {
+                                let base = qs * kv_layer_bytes + kh * head_stride;
+                                for &pid in page_table {
+                                    let off = base + (pid as usize) * page_kv_bytes;
+                                    src.read_exact(std::slice::from_raw_parts_mut(
+                                        kv_v_ptr.add(off),
+                                        page_kv_bytes,
+                                    ))?;
+                                }
+                            }
+                        }
+                        for qs in 0..n_qsa {
+                            let base = qs * pool_layer_bytes;
+                            for &pid in page_table {
+                                let off = base + (pid as usize) * page_pool_bytes;
+                                src.read_exact(std::slice::from_raw_parts_mut(
+                                    pool_ptr.add(off),
+                                    page_pool_bytes,
+                                ))?;
+                            }
+                        }
+                    }
+                    let extra = (total_payload_len as u64).saturating_sub(target_bytes);
+                    if extra > 0 {
+                        src.skip_exact(extra)?;
+                    }
+                    Ok(())
+                },
+            );
+
+            let (_hdr, tokens) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(ref mut idx) = self.nvme_index {
+                        idx.remove_by_path(&entry.path);
+                    }
+                    self.reset_slot(slot_id);
+                    return Err(MetalError::Runtime(format!(
+                        "corrupt paged EVONSNAP v2 dropped: {e}"
+                    )));
+                }
+            };
+
+            self.slots[slot_id].conv_flip = false;
+            self.slot_histories[slot_id] = tokens.iter().map(|&t| t as i32).collect();
+            self.prefix_stats.last_restore_ms = t0.elapsed().as_secs_f64() * 1e3;
+            Ok(n_tok)
+        }
+
+        /// Looks up and restores the longest strictly-matching scoped `EVONSNAP` v2 prefix
+        /// into `slot_id` in paged multi-slot mode (`Issue #42`).
+        pub fn restore_paged_slot_lcp_nvme(
+            &mut self,
+            slot_id: usize,
+            tokens: &[u32],
+            scope: Option<&str>,
+        ) -> usize {
+            if self.paged_kv.is_none() || tokens.len() < evon_kv::PAGE_TOKENS + 1 {
+                return 0;
+            }
+            let lcp_opt = self
+                .nvme_index
+                .as_mut()
+                .and_then(|idx| idx.find_lcp_key(tokens, scope, false, true))
+                .filter(|ent| ent.tokens.len().is_multiple_of(BATCH_MAX));
+            let Some(entry) = lcp_opt else {
+                return 0;
+            };
+            match self.restore_paged_slot_checkpoint_nvme(slot_id, &entry) {
+                Ok(restored) if restored > 0 => {
+                    self.prefix_stats.cache_hits_total += 1;
+                    self.prefix_stats.cached_tokens_total += restored as u64;
+                    restored
+                }
+                _ => 0,
+            }
+        }
+
+        /// Captures an aligned `EVONSNAP` v2 checkpoint from `slot_id` in paged multi-slot mode
+        /// (`scope = None` only for approved public system/tools anchors; private turns carry `Some(scope)`).
+        pub fn capture_paged_slot_nvme(
+            &mut self,
+            slot_id: usize,
+            scope: Option<&str>,
+            label: &str,
+            is_anchor: bool,
+        ) -> Result<u64, MetalError> {
+            if self.paged_kv.is_none() || self.nvme_index.is_none() {
+                return Ok(0);
+            }
+            let hist_len = self.slot_histories[slot_id].len();
+            if hist_len < BATCH_MAX || !hist_len.is_multiple_of(BATCH_MAX) {
+                return Ok(0);
+            }
+            let toks: Vec<u32> = self.slot_histories[slot_id]
+                .iter()
+                .map(|&t| t as u32)
+                .collect();
+            if self
+                .nvme_index
+                .as_ref()
+                .is_some_and(|idx| idx.find_exact(&toks, scope, false).is_some())
+            {
+                return Ok(0);
+            }
+            self.save_paged_slot_checkpoint_nvme(slot_id, &toks, scope, label, false, is_anchor)
+        }
+
         /// Eagerly pre-warms starter/custom prefix cartridges into pinned `EVONSNAP` v2 files on
         /// NVMe SSD so brand-new user sessions start with `< 2 s` TTFT from request #1.
         pub fn warmup_prefixes(
@@ -1573,7 +2060,7 @@ mod macos {
             specs: &[WarmupPrefixSpec],
         ) -> Result<Vec<WarmupReport>, MetalError> {
             let mut reports = Vec::with_capacity(specs.len());
-            if self.nvme_index.is_none() || self.paged_kv.is_some() {
+            if self.nvme_index.is_none() {
                 for spec in specs {
                     reports.push(WarmupReport {
                         name: spec.name.clone(),
@@ -1585,6 +2072,7 @@ mod macos {
                 }
                 return Ok(reports);
             }
+            let is_paged = self.paged_kv.is_some();
 
             for spec in specs {
                 let t0 = Instant::now();
@@ -1603,7 +2091,7 @@ mod macos {
                 let existing = self
                     .nvme_index
                     .as_ref()
-                    .and_then(|idx| idx.find_exact(prefix, None, true).cloned());
+                    .and_then(|idx| idx.find_exact(prefix, None, !is_paged).cloned());
                 if let Some(ent) = existing {
                     reports.push(WarmupReport {
                         name: spec.name.clone(),
@@ -1619,18 +2107,45 @@ mod macos {
                 let start_off = if let Some(lcp) = self
                     .nvme_index
                     .as_mut()
-                    .and_then(|idx| idx.find_lcp_key(prefix, None, true, true))
+                    .and_then(|idx| idx.find_lcp_key(prefix, None, !is_paged, true))
                     .filter(|ent| ent.tokens.len().is_multiple_of(BATCH_MAX))
                 {
-                    self.restore_slot0_checkpoint_nvme(&lcp).unwrap_or(0)
+                    if is_paged {
+                        self.restore_paged_slot_checkpoint_nvme(0, &lcp)
+                            .unwrap_or(0)
+                    } else {
+                        self.restore_slot0_checkpoint_nvme(&lcp).unwrap_or(0)
+                    }
                 } else {
                     self.reset_slot(0);
                     0
                 };
-                self.prefill_chunks_range(prefix, start_off, true, BatchLogitsMode::None)?;
-                let file_bytes =
-                    self.save_slot0_checkpoint_nvme(prefix, true, None, &spec.name, true, true)?;
-                self.reset_slot(0);
+                let file_bytes = if is_paged {
+                    let mut off = start_off;
+                    while off < prefix.len() {
+                        let nb = (prefix.len() - off).min(BATCH_MAX);
+                        let entries: Vec<BatchTokenEntry> = (0..nb)
+                            .map(|j| BatchTokenEntry {
+                                slot_id: 0,
+                                token_id: prefix[off + j],
+                                seq_pos: (off + j) as u32,
+                                wants_logits: false,
+                            })
+                            .collect();
+                        let _ = self.step_multislot(&entries, false)?;
+                        off += nb;
+                    }
+                    let b = self
+                        .save_paged_slot_checkpoint_nvme(0, prefix, None, &spec.name, true, true)?;
+                    self.reset_slot(0);
+                    b
+                } else {
+                    self.prefill_chunks_range(prefix, start_off, true, BatchLogitsMode::None)?;
+                    let b = self
+                        .save_slot0_checkpoint_nvme(prefix, true, None, &spec.name, true, true)?;
+                    self.reset_slot(0);
+                    b
+                };
                 reports.push(WarmupReport {
                     name: spec.name.clone(),
                     cached_tokens: aligned,

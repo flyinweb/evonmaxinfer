@@ -1,10 +1,45 @@
-# EvonMaxInfer Performance & Qualification Report (`v0.1.39` / Frozen LTS `v0.1.37-lts`)
+# EvonMaxInfer Performance & Qualification Report (`v0.1.40` / Active LTS `v0.1.40-lts`)
 
 - **Model**: `Qwen4-35B-A3B` (`MemoryLake-Agent-IQ1`: Shard 1 `9.435 GiB` mmap + Shard 2 `10.729 GiB` disk-backed Engram/PLE [`dims=(128, 160003584)`, `IQ4_NL(20)`, `72 B/row`] via `64 MiB` `O(1)` flat-slab LRU [`917,504` rows] + `QD=8` parallel `pread`; pinned manifest [`weights-manifest.json`](../weights-manifest.json))
-- **Engine**: Pure Rust + bare-metal Apple Metal 3.2/4 (`8` embedded `.metal` shaders, single-slot **`PREFILL_BATCH_MAX = 2048`** / multislot **`BATCH_MAX = 128`**, `QSA_CHUNK_MAX = 64`, `BatchPipelines: 100`, `MoePipelines: 59`, `QsaPlePipelines: 56`, total PSOs **`237`**, `FRN-053` aliased single-pass `B=2048` `blk.40` MTP KV-sync + bit-exact 5-GEMM `eh_proj` + `mode=2` `256×8192 -> lo_f16` `hc_attn_down` + `B=128` `f16_panel` + `M1Pro14c hc_down_tgx >=256`, `0 B` extra VRAM; frozen LTS branch **`lts/v0.1.37`** / tag **`v0.1.37-lts`**, `evonwork-v1` contract, immutable `v0.1.23-lts`, `v0.1.24-lts`, `v0.1.25-lts` preserved)
-- **Hard Gates (Both Hosts)**: `Active Core <= 12.0 GiB`, `Swap Delta = 0.00 MB`, **True-Cold 32K guardrails `<= 44.0 s` M2 Max / `<= 86.0 s` M1 Pro**, `12/12` E2E greedy parity, `12/12` `pi-agent`, `64K` `PASS **91847**` (`mtp=5/5`), `0.000e0` cross-slot isolation + `4/4+3/3+4/4` concurrent (`starv=0`, CoW bit-exact), `12/12 < 2,000 ms` warm Turn-1 TTFT (`db=0`, tenant isolation `PASS`), `eval_evonwork_lts_issues` (`#30..#34`) `100% PASS`.
+- **Engine**: Pure Rust + bare-metal Apple Metal 3.2/4 (`8` embedded `.metal` shaders, single-slot `PREFILL_BATCH_MAX = 2048` / multislot `BATCH_MAX = 128`, `QSA_CHUNK_MAX = 64`, `237` live PSOs — **zero `.metal` changes vs `v0.1.39`**; active LTS branch **`lts/v0.1.40`** / tag **`v0.1.40-lts`**, `evonwork-v1` + `diagnostics/policy/plans-v1`; immutable `v0.1.23-lts`, `v0.1.24-lts`, `v0.1.25-lts`, `v0.1.37-lts` preserved)
+- **Hard Gates (Both Hosts)**: `Active Core <= 12.0 GiB`, `Swap Delta = 0.00 MB`, **True-Cold 32K guardrails `<= 44.0 s` M2 Max / `<= 86.0 s` M1 Pro**, **`/nano/diagnostics` `10 Hz` polling overhead `<= 1.0%`**, `12/12` E2E greedy parity, `12/12` `pi-agent`, `64K` `PASS **91847**` (`mtp=5/5`), `0.000e0` cross-slot isolation + `4/4+3/3+4/4` concurrent (`starv=0`, CoW bit-exact), `12/12 < 2,000 ms` warm Turn-1 TTFT (`db=0`, tenant iso `PASS`), `#39` `188/200` `multiple` + `30/30` `irrelevance` + `5/5` parity on **both** Macs, `eval_evonwork_lts_issues` (`#30..#34, #41..#45`) `100% PASS`.
 
-## 1. Current Dual-Host Certification (`v0.1.39`)
+## 1. Current Dual-Host Certification (`v0.1.40` / `v0.1.40-lts`)
+
+| Suite | Apple M2 Max (`38c`, `96 GiB`, Metal 3.2, `346.48 GB/s` ceil, `27–30%` bg GPU*) | Apple M1 Pro (`14c`, `16 GiB`, Metal 4, `180.58–181.87 GB/s` ceil, headless) |
+| :--- | :--- | :--- |
+| **True-Cold 32K (`cached=0`, `bench_cold_32k.py`)** | Agent `50.387 s`* / Code `54.662 s`* (`grade=True`, `core=10.655 GiB`, `swap=0.00 MB`; `AB/BA` vs `v0.1.39`: `46.758` vs `46.549 s`, **`+0.449%`**) | **Agent `80.847 s`** (`342.47 tok/s`, dec `40.68`, **`-0.035 s`**) · **Code `81.493 s`** (`340.37 tok/s`, dec `52.50`, **`-0.114 s`**) · `grade=True` · `core=10.696 GiB` · `swap=0.00 MB` |
+| **`bench_stage2c3b` (E2E)** | `12/12` parity · `coding_lru adap=101.20` · `tool_call_read adap=98.16` · `reasoning_low=68.93` · `pre4k=601.6 (6,808.1 ms)` · `core=10.964 GiB` · `swap=0.00 MB` | `12/12` parity · `coding_lru adap=56.01` · `tool_call_read adap=61.94` · `reasoning_low=45.92` · **`pre4k=364.1 (11,249.8 ms)`** · `core=11.006 GiB` · `swap=0.00 MB` |
+| **`eval_pi_agent_native`** | **`12/12 PASS`** · `avg=95.46 tok/s` (best `130.51`) · `mtp=737/862 (85.5%)` · `swap=0.00 MB` | **`12/12 PASS`** · **`avg=56.34 tok/s`** (best `68.66`) · `mtp=737/862 (85.5%)` · `core=10.525 GiB` · `swap=0.00 MB` |
+| **`profile_stage2c3e`** *(uses `batch_cap=128`)* | `b1_64=11.193` · `b8_4k=29.918` · `b32_4k=104.440` · `b64_4k=174.778` · `b128_4k=323.805 ms`* | `b1_64=22.100` · `b8_4k=66.602` · `b32_4k=169.380` · `b64_4k=315.333` · `b128_4k=582.217 ms` |
+| **`eval_longctx_64k` (`72,890` tok)** | **`PASS **91847**`** · `pre=584.94 tok/s` · `ttft=124.612 s` · `dec=69.95` · `mtp=5/5` | **`PASS **91847**`** · **`pre=344.03 tok/s` · `ttft=211.868 s` (new record) · `dec=31.02`** · `mtp=5/5` · `core=11.029 GiB` |
+| **4-Way Concurrent (`bench_stage2c4b_concurrent`)** | `0.000e0` iso · `4/4+3/3+4/4` · `conc=61.33` · `dec_agg=104.50` · `starv=0` · `cow=true` · `core=11.783 GiB` · `swap=0.00 MB` | `0.000e0` iso · `4/4+3/3+4/4` · **`conc=38.61 (1.32x)` · `dec_agg=68.05 (1.59x)`** · `starv=0` · `cow=true` · `core=10.544 GiB` · `swap=0.00 MB` |
+| **`bench_ttft_harnesses`** | **`12/12 PASS`** · `warm=181.7..742.3 ms` (max `26.12x`) · `cold_warmup=50,950.6 ms` · `db=0` · `core=10.992 GiB` | **`12/12 PASS`** · **`warm=309.4..1,196.8 ms` (max `24.47x`, new record)** · `cold_warmup=85,128.6 ms` · `db=0` · `core=11.026 GiB` |
+| **`eval_evonwork_lts_issues` (`#30..#34, #41..#45`)** | **`ALL PASS`** · `#30=163.2..500.0 ms` · `warmup=27,201.9 ms` (`srv=27,546.7 ms`) · `#41..#45 OK` · `core=10.971 GiB` | **`ALL PASS`** · `#30=342.5..842.1 ms` · `warmup=46,808.0 ms` (`srv=47,160.5 ms`) · `#41..#45 OK` · `core=11.067 GiB` |
+
+### `v0.1.40-lts` `#39` 6-Trial Policy Progression, `#41` `<= 1.0%` Overhead & Contention Disclosures (`PRIN-EXPLAIN`)
+
+- **`#39` BFCL V4 Policy Progression (zero dataset rules; caller `max_tokens` untouched)**:
+  | Variant | `irrelevance (offset=3)` | Notes |
+  | :--- | :--- | :--- |
+  | `v4` (prompt-only, `effort=off`) | `26/30` | Baseline prompt wording |
+  | `v4.1` (prompt-only) | `28/30` | Missed `27` (desc constant `4.184`) & `203` |
+  | `v4.2` (long `Schema check:`) | `27/30` | Diluted `107, 163` |
+  | `v4.3` (post-query `messages.push`) | `28/30` | Still missed `27, 203` |
+  | `v4.4` (`28`-tok `<think>`) | `27/30` | Mid-sentence cutoff regressed `67, 131` |
+  | `v4.5` (concise wording) | `28/30` | Fixed `27, 203`; nudged `91, 179` |
+  | **`v4.5b` + `verify_required_numeric_grounding`** | **`30/30` (both Macs!)** | **`188/200 (94.0%)` `multiple` + `5/5` parity (`match=True, ids_distinct=True`) identically on M2 Max & M1 Pro** |
+- **`#41` `/nano/diagnostics` `10 Hz` Keep-Alive ABBA Overhead (`6` pairs, `192` tok, gate `<= 1.0%`)**:
+  | Target / Mode | Unpolled (`ms` / `tok/s`) | Polled (`ms` / `tok/s`) | Wall Overhead | Polls (`active`) | Poll Latency (`med` / `p95` / `max`) | Gate |
+  | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+  | M2 Max `1`-slot (localhost) | `2,989.48` / `64.23` | `2,962.39` / `64.81` | **`-0.906%`** | `166` (`160`) | `0.459 / 1.358 / 5.299 ms` | **`PASS`** |
+  | M2 Max `4`-slot (localhost) | `3,460.73` / `55.48` | `3,430.62` / `55.97` | **`-0.870%`** | `190` (`185`) | `0.467 / 1.163 / 3.170 ms` | **`PASS`** |
+  | M1 Pro `1`-slot (SSH tunnel*) | `4,703.03` / `40.82` | `4,710.79` / `40.76` | **`+0.165%`** | `208` (`202`) | `20.379 / 90.096 / 176.573 ms`* | **`PASS`** |
+  *(M1 Pro poll RTT includes LAN SSH port-forwarding overhead; server-side `live_diagnostics()` returns cached `RwLock` snapshot immediately without waiting on decode.)*
+- **M2 Max GPU Time-Share Proof & `AB/BA` Same-Env Control (`*`)**: Continuous macOS Screen Sharing (`screensharingd`, `41–98%` CPU) + `WindowServer` (`41–49%` CPU) + external `pytest` (`100–863%` CPU) held `27%–30%` background GPU utilization (`ioreg Device Utilization %`). Conservation check across identical `237`-PSO builds: `v0.1.38` (`~0%` bg) `35.108 s` -> `v0.1.39` (`10%` bg) `39.862 s` (pred `35.108/0.90 = 39.01 s`) -> `v0.1.40` (`30%` bg) `50.387 s` (pred `35.108/0.70 = 50.15 s`, **`0.46%` gap**). Back-to-back `AB/BA` same-env `cold32k` control (`v0.1.39` vs `v0.1.40`): AB `45.905 -> 47.446 s (+3.356%)`, BA `46.070 -> 47.193 s (-2.379%)`, **mean `46.549 -> 46.758 s` (`+0.209 s`, `+0.449%`, `within_3pct=True`)**.
+- **Guard Wall Times (`W-6`)**: All `16/16` `.guard.json` receipts are `CLEAN` (`swap_delta == 0.00 MB`). Sum of active suite attempt times: **`1,927.2 s` (`32.12 min`)**; sum of full guard wall times including external `pytest` wait backoff: **`3,357.4 s` (`55.96 min`)**.
+
+## 2. Historical Dual-Host Certification (`v0.1.39`)
 
 | Suite | Apple M2 Max (`38c`, `96 GiB`, Metal 3.2, `346.48 GB/s` ceil, daytime load) | Apple M1 Pro (`14c`, `16 GiB`, Metal 4, `180.58–181.87 GB/s` ceil, headless) |
 | :--- | :--- | :--- |

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::body::{Body, BodyDataStream, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -22,12 +22,23 @@ use serde_json::{json, Value};
 use crate::auth::{scoped_cache_key, AuthError, CreateKeyRequest, KeySlotGuard, KeyStore};
 use crate::backend::InferenceBackend;
 use crate::memory::read_process_memory;
+use crate::policy::{
+    compute_recommendation_key, EffectiveMemoryPolicy, ExecutionPlanSelection,
+    DIAGNOSTICS_SCHEMA_VERSION,
+};
 use crate::protocol::{
     ChatCompletionRequest, ChatCompletionResponse, MessageContent, TtftWarmupRequest,
 };
 use crate::queue::{ExecutionPermit, QueueError, QueuePriority, RequestScheduler};
 use crate::ttft::{CartridgeSpec, TtftFramework};
 use crate::ServerError;
+
+/// Optional query parameters for `GET /v1/execution-plans`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ExecutionPlansQuery {
+    /// Optional workload key (`default`, `agent-tools`, `long-iteration`, `cold-32k`, `bfcl-v4`, or custom).
+    pub workload: Option<String>,
+}
 
 /// Atomic Prometheus counters tracking native tool-call reliability, multimodal traffic, and guardrails.
 #[derive(Debug, Default)]
@@ -65,6 +76,10 @@ pub struct AppState {
     pub key_store: Arc<KeyStore>,
     /// Open TTFT acceleration framework (`pi-agent`, `deepseek-harness`, `evonwork`, custom).
     pub ttft: Arc<TtftFramework>,
+    /// Validated versioned memory & cache policy (`Issue #43`).
+    pub policy: EffectiveMemoryPolicy,
+    /// Resolved chip/weights/workload execution plan selection (`Issue #44`).
+    pub execution_plan: ExecutionPlanSelection,
 }
 
 impl From<AuthError> for ServerError {
@@ -218,6 +233,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/requests/{id}/provenance", get(request_provenance))
         .route("/v1/ttft/status", get(ttft_status))
         .route("/v1/ttft/warmup", post(ttft_warmup))
+        .route("/v1/policy", get(memory_policy))
+        .route("/v1/execution-plans", get(execution_plans))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/admin/keys", get(admin_list_keys).post(admin_create_key))
         .route("/admin/keys/{id}", delete(admin_revoke_key))
@@ -256,6 +273,13 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "backend": state.backend.name(),
         "model": state.backend.model_alias(),
         "active_core_limit_gib": state.budget.max_active_core_gib,
+        "policy_schema_version": state.policy.policy_schema_version,
+        "execution_plan": {
+            "schema_version": state.execution_plan.schema_version,
+            "requested_plan_id": state.execution_plan.requested_plan_id,
+            "effective_plan_id": state.execution_plan.effective_plan_id,
+            "fallback_applied": state.execution_plan.fallback_applied,
+        },
         "native_tool_calling": true,
         "multimodal_protocol": true,
         "mmproj_configured": state.mmproj_path.is_some(),
@@ -330,26 +354,150 @@ async fn nano_diagnostics(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ServerError> {
     let _caller = state.key_store.authenticate(auth_header(&headers))?;
-    let (nvme_entries, pinned, nvme_bytes, max_ssd_bytes) =
-        state.backend.prefix_cache_stats().await;
+    let live = state.backend.live_diagnostics().await;
+    let (nvme_entries, pinned, nvme_bytes, max_ssd_bytes) = if let Some(ref d) = live {
+        (
+            d.nvme_entries,
+            d.pinned_cartridges,
+            d.prefix_disk_used_bytes,
+            d.prefix_disk_budget_bytes,
+        )
+    } else {
+        state.backend.prefix_cache_stats().await
+    };
+    let (fallback_gen, fallback_id) = state.backend.worker_identity();
     let ctx = state.backend.max_ctx();
+    let sample_ts_ms = live.as_ref().map_or_else(
+        || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64)
+        },
+        |d| d.sample_ts_ms,
+    );
+    let worker_generation = live.as_ref().map_or(fallback_gen, |d| d.worker_generation);
+    let worker_id = live
+        .as_ref()
+        .map_or_else(|| fallback_id.clone(), |d| d.worker_id.clone());
+    let native_live = live.as_ref().is_some_and(|d| d.native_live);
+    let metal_alloc = live.as_ref().and_then(|d| d.metal_allocated_bytes);
+    let metal_rec = live
+        .as_ref()
+        .and_then(|d| d.metal_recommended_max_working_set_bytes);
+    let kv_alloc = live.as_ref().and_then(|d| d.kv_allocated_bytes);
+    let kv_valid = live.as_ref().and_then(|d| d.kv_valid_bytes);
+    let resident_slots = live.as_ref().and_then(|d| d.resident_slots);
+    let active_gen_slots = live.as_ref().and_then(|d| d.active_generating_slots);
+    let hot_used = live.as_ref().and_then(|d| d.prefix_hot_used_bytes);
+    let hot_budget = live.as_ref().and_then(|d| d.prefix_hot_budget_bytes);
+    let max_slots = live
+        .as_ref()
+        .map_or(state.policy.effective_slots, |d| d.max_slots);
+    let disk_used = live
+        .as_ref()
+        .map_or(nvme_bytes, |d| d.prefix_disk_used_bytes);
+    let disk_budget = live
+        .as_ref()
+        .map_or(max_ssd_bytes, |d| d.prefix_disk_budget_bytes);
+    let live_nvme_entries = live.as_ref().map_or(nvme_entries, |d| d.nvme_entries);
+    let live_pinned = live.as_ref().map_or(pinned, |d| d.pinned_cartridges);
+
     Ok(Json(json!({
+        "diagnostics_schema_version": DIAGNOSTICS_SCHEMA_VERSION,
+        "policy_schema_version": state.policy.policy_schema_version,
+        "execution_plan_id": state.execution_plan.effective_plan_id,
+        "worker_generation": worker_generation,
+        "worker_id": worker_id,
         "model": state.backend.model_alias(),
         "context": ctx,
         "engine_profile": {
             "context": ctx,
             "max_tokens": 4096.min(ctx.saturating_sub(1)),
-            "disk_backed": true,
+            "disk_backed": state.backend.disk_backed(),
             "backend": state.backend.name(),
+            "max_slots": max_slots,
+            "paged_kv_mode": live.as_ref().is_some_and(|d| d.paged_kv_mode),
         },
         "agent_prefix": {
-            "enabled": nvme_entries > 0 || max_ssd_bytes > 0,
-            "nvme_entries": nvme_entries,
-            "pinned_cartridges": pinned,
-            "nvme_bytes": nvme_bytes,
-            "max_ssd_bytes": max_ssd_bytes,
+            "enabled": live_nvme_entries > 0 || disk_budget > 0,
+            "nvme_entries": live_nvme_entries,
+            "pinned_cartridges": live_pinned,
+            "nvme_bytes": disk_used,
+            "max_ssd_bytes": disk_budget,
         },
+        // EvonWork views.js flat live native memory snapshot (#41).
+        "native": {
+            "native_live": native_live,
+            "metal_allocated_bytes": metal_alloc,
+            "metal_recommended_bytes": metal_rec,
+            "metal_max_buffer_length_bytes": live.as_ref().and_then(|d| d.metal_max_buffer_length_bytes),
+            "has_unified_memory": live.as_ref().and_then(|d| d.has_unified_memory),
+            "metal_engine_buffers_bytes": live.as_ref().and_then(|d| d.metal_engine_buffers_bytes),
+            "mapped_weights_bytes": live.as_ref().and_then(|d| d.mapped_weights_bytes),
+            "kv_allocated_bytes": kv_alloc,
+            "qsa_mtp_kv_allocated_bytes": live.as_ref().and_then(|d| d.qsa_mtp_kv_allocated_bytes),
+            "recurrent_allocated_bytes": live.as_ref().and_then(|d| d.recurrent_allocated_bytes),
+            "kv_valid_bytes": kv_valid,
+            "kv_valid_tokens": live.as_ref().and_then(|d| d.kv_valid_tokens),
+            "resident_slots": resident_slots,
+            "active_generating_slots": active_gen_slots,
+            "sampled_at": sample_ts_ms,
+            "prefix_storage_bytes": hot_used,
+            "prefix_budget_bytes": hot_budget,
+            "ple_lru_slab_bytes": live.as_ref().and_then(|d| d.ple_lru_slab_bytes),
+            "prefix_disk_bytes": disk_used,
+            "prefix_disk_limit": disk_budget,
+            "parked_ring_bytes": 0u64,
+            "admission_capacity": max_slots,
+        },
+        "availability": {
+            "live_metal": if native_live { "live" } else { "unavailable_non_native_backend" },
+            "kv_valid": if kv_valid.is_some() { "live" } else { "unavailable_non_native_backend" },
+            "hot_prefix_ram": if max_slots == 1 { "disabled_disk_backed" } else { "shared_paged_kv_pool" },
+            "resident_slots": if resident_slots.is_some() { "live" } else { "unavailable_non_native_backend" },
+            "active_generating_slots": if active_gen_slots.is_some() { "live" } else { "unavailable_non_native_backend" },
+        },
+        "memory_overlaps": {
+            "metal_allocated_includes_engine_buffers": true,
+            "mapped_weights_is_zero_copy_mmap": true,
+            "kv_allocated_includes_qsa_mtp_and_recurrent": true,
+            "ple_lru_slab_is_bounded_host_ram": true,
+            "prefix_disk_bytes_is_nvme_not_ram": true,
+        },
+        "policy": state.policy,
     })))
+}
+
+async fn memory_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    Ok(Json(
+        serde_json::to_value(&state.policy).map_err(|e| ServerError::Backend(e.to_string()))?,
+    ))
+}
+
+async fn execution_plans(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ExecutionPlansQuery>,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let mut sel = state.execution_plan.clone();
+    if let Some(wl) = query
+        .workload
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sel.workload = wl.to_string();
+        sel.key_components.workload = wl.to_string();
+        sel.recommendation_key = compute_recommendation_key(&sel.key_components);
+    }
+    Ok(Json(
+        serde_json::to_value(&sel).map_err(|e| ServerError::Backend(e.to_string()))?,
+    ))
 }
 
 async fn models(
@@ -397,9 +545,13 @@ async fn ttft_status(
     let _caller = state.key_store.authenticate(auth_header(&headers))?;
     let (nvme_entries, pinned, nvme_bytes, max_ssd_bytes) =
         state.backend.prefix_cache_stats().await;
-    let snap = state
-        .ttft
-        .status_snapshot(nvme_entries, pinned, nvme_bytes, max_ssd_bytes);
+    let snap = state.ttft.status_snapshot_with_policy(
+        nvme_entries,
+        pinned,
+        nvme_bytes,
+        max_ssd_bytes,
+        &state.policy,
+    );
     Ok(Json(
         serde_json::to_value(snap).map_err(|e| ServerError::Backend(e.to_string()))?,
     ))
@@ -891,6 +1043,33 @@ mod tests {
     use std::time::Duration;
     use tower::ServiceExt;
 
+    fn default_test_policy(max_slots: usize) -> EffectiveMemoryPolicy {
+        crate::policy::validate_and_build_policy(&crate::policy::MemoryPolicyInput {
+            max_ssd_bytes: 20 << 30,
+            hot_ram_mib: 0,
+            metal_limit_mib: 0,
+            max_slots,
+            max_ctx: 82_944,
+            max_active_core_gib: 12.0,
+            mandatory_pinned_presets: false,
+            host_ram_bytes: 96 << 30,
+            shard1_gib: 9.435,
+        })
+        .expect("default test policy")
+    }
+
+    fn default_test_plan(max_slots: usize) -> ExecutionPlanSelection {
+        crate::policy::resolve_execution_plan(
+            "auto",
+            "m2max-38c",
+            max_slots,
+            96 << 30,
+            "default",
+            "test-digest".into(),
+            "macOS test".into(),
+        )
+    }
+
     fn test_app() -> Router {
         build_router(AppState {
             backend: Arc::new(MockBackend::new("qwen4-35b-a3b-iq1")),
@@ -902,6 +1081,8 @@ mod tests {
             scheduler: RequestScheduler::new(SchedulerConfig::default()),
             key_store: KeyStore::open_dev(),
             ttft: Arc::new(TtftFramework::from_config(crate::ttft::TtftConfig::default()).unwrap()),
+            policy: default_test_policy(1),
+            execution_plan: default_test_plan(1),
         })
     }
 
@@ -1296,6 +1477,8 @@ mod tests {
             }),
             key_store: KeyStore::open_dev(),
             ttft: Arc::new(TtftFramework::disabled()),
+            policy: default_test_policy(1),
+            execution_plan: default_test_plan(1),
         });
 
         let payload = chat_req_json().to_string();
@@ -1377,6 +1560,8 @@ mod tests {
             }),
             key_store: KeyStore::open_dev(),
             ttft: Arc::new(TtftFramework::disabled()),
+            policy: default_test_policy(1),
+            execution_plan: default_test_plan(1),
         });
         let p = chat_req_json().to_string();
         let a1 = app.clone();
@@ -1432,6 +1617,8 @@ mod tests {
             scheduler: Arc::clone(&sched),
             key_store: KeyStore::open_dev(),
             ttft: Arc::new(TtftFramework::disabled()),
+            policy: default_test_policy(1),
+            execution_plan: default_test_plan(1),
         });
         let stream_req = json!({
             "model": "qwen4-35b-a3b-iq1",
@@ -1499,6 +1686,8 @@ mod tests {
             scheduler: RequestScheduler::new(SchedulerConfig::default()),
             key_store,
             ttft: Arc::new(TtftFramework::disabled()),
+            policy: default_test_policy(1),
+            execution_plan: default_test_plan(1),
         });
 
         // Unauthenticated call -> 401.

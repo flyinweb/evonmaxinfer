@@ -7,8 +7,11 @@ use std::sync::Arc;
 use clap::Parser;
 use evon_core::{MemoryBudget, Qwen4Config};
 use evon_server::{
-    build_router, AppState, InferenceBackend, KeyStore, MockBackend, RequestScheduler,
-    SchedulerConfig, ServerMetrics, SidecarBackend, TtftConfig, TtftFramework, WeightsManifest,
+    build_router, current_engine_digest, current_os_version, detect_chip_profile_label,
+    detect_host_ram_bytes, parse_ssd_gb_to_bytes, resolve_execution_plan,
+    validate_and_build_policy, AppState, InferenceBackend, KeyStore, MemoryPolicyInput,
+    MockBackend, RequestScheduler, SchedulerConfig, ServerMetrics, SidecarBackend, TtftConfig,
+    TtftFramework, WeightsManifest,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -77,6 +80,15 @@ struct Args {
     /// Maximum NVMe SSD pool size in GiB for `EVONSNAP` v2 cartridges/checkpoints.
     #[arg(long, default_value_t = 20.0, env = "EVON_TTFT_SSD_GB")]
     ttft_ssd_gb: f64,
+    /// Optional hot in-RAM prefix tier budget in MiB (`0` = disabled in single-slot disk-backed mode).
+    #[arg(long, default_value_t = 0, env = "EVON_TTFT_HOT_MIB")]
+    ttft_hot_mib: u64,
+    /// Optional independent Metal allocation limit in MiB (`0` = automatic device/active-core cap).
+    #[arg(long, default_value_t = 0, env = "EVON_METAL_LIMIT_MIB")]
+    metal_limit_mib: u64,
+    /// Engine-owned execution plan ID (`auto` by default; invalid/cross-chip plans fall back safely).
+    #[arg(long, default_value = "auto", env = "EVON_EXECUTION_PLAN")]
+    execution_plan: String,
     /// Print effective JSON configuration and exit (code-agent friendly introspection).
     #[arg(long)]
     print_config_json: bool,
@@ -124,6 +136,7 @@ async fn shutdown_signal(scheduler: Arc<RequestScheduler>) {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
         .init();
 
@@ -167,7 +180,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .and_then(|_| default_ttft_cache_dir())
     });
-    let max_ssd_bytes = (args.ttft_ssd_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64;
+    let max_ssd_bytes = match parse_ssd_gb_to_bytes(args.ttft_ssd_gb) {
+        Ok(b) => b,
+        Err(rej) => {
+            eprintln!("{}", serde_json::to_string_pretty(&rej)?);
+            std::process::exit(2);
+        }
+    };
+    let mandatory_pinned_presets = !enabled_presets.is_empty() && !args.no_ttft_warmup;
+    let host_ram_bytes = detect_host_ram_bytes();
+    let shard1_gib = args
+        .model_dir
+        .as_deref()
+        .and_then(|d| std::fs::metadata(d.join("evon-00001-of-00002.gguf")).ok())
+        .map_or(9.435, |m| m.len() as f64 / 1_073_741_824.0);
+    // Validate memory/cache/slot policy BEFORE touching cache directories or allocating Metal.
+    let policy = match validate_and_build_policy(&MemoryPolicyInput {
+        max_ssd_bytes,
+        hot_ram_mib: args.ttft_hot_mib,
+        metal_limit_mib: args.metal_limit_mib,
+        max_slots: sched_cfg.effective_max_concurrent(),
+        max_ctx: args.max_ctx,
+        max_active_core_gib: args.max_active_core_gib,
+        mandatory_pinned_presets,
+        host_ram_bytes,
+        shard1_gib,
+    }) {
+        Ok(p) => p,
+        Err(rej) => {
+            eprintln!("{}", serde_json::to_string_pretty(&rej)?);
+            std::process::exit(2);
+        }
+    };
+    let chip_profile = detect_chip_profile_label();
+    let execution_plan = resolve_execution_plan(
+        &args.execution_plan,
+        &chip_profile,
+        policy.effective_slots,
+        host_ram_bytes,
+        "default",
+        current_engine_digest(),
+        current_os_version(),
+    );
+    if execution_plan.fallback_applied {
+        tracing::warn!(
+            requested = %execution_plan.requested_plan_id,
+            effective = %execution_plan.effective_plan_id,
+            reason = ?execution_plan.rejection_reason,
+            "requested execution plan unavailable; fell back to automatic"
+        );
+    }
+
     let ttft_cfg = TtftConfig {
         enabled_presets,
         manifest_path: args.ttft_config.clone(),
@@ -185,6 +248,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "lts": true,
             "release_channel": "lts",
             "contract_version": "evonwork-v1",
+            "policy_schema_version": policy.policy_schema_version,
             "model": args.model,
             "host": args.host,
             "port": args.port,
@@ -200,6 +264,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "max_ssd_bytes": ttft.config().max_ssd_bytes,
                 "configured_cartridges": ttft.startup_cartridges().len(),
             },
+            "policy": policy,
+            "execution_plan": execution_plan,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -210,13 +276,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend: Arc<dyn InferenceBackend> = if let Some(dir) = args.model_dir {
         #[cfg(target_os = "macos")]
         {
-            let nb = evon_server::NativeMetalBackend::load_with_ttft(
+            if policy.effective_slots == 1 && std::env::var_os("EVON_PREFILL_BATCH_CAP").is_none() {
+                std::env::set_var(
+                    "EVON_PREFILL_BATCH_CAP",
+                    execution_plan.effective_plan.prefill_batch_cap.to_string(),
+                );
+            }
+            let nb = evon_server::NativeMetalBackend::load_with_ttft_and_plan(
                 dir,
                 args.model.clone(),
                 args.max_ctx,
                 evon_core::QsaKvMode::HadamardQ4_0,
                 sched_cfg.effective_max_concurrent(),
                 Arc::clone(&ttft),
+                execution_plan.effective_plan.mtp_draft_k,
             )?;
             if active_shard_bytes == 0 {
                 active_shard_bytes = nb.active_shard_bytes();
@@ -245,6 +318,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         scheduler: Arc::clone(&scheduler),
         key_store,
         ttft,
+        policy,
+        execution_plan,
     };
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;

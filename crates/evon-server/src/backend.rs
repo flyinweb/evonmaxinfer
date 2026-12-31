@@ -31,6 +31,21 @@ pub trait InferenceBackend: Send + Sync {
         (0, 0, 0, 0)
     }
 
+    /// Returns a non-blocking snapshot of live Metal, KV, recurrent, and prefix memory (`Issue #41`).
+    async fn live_diagnostics(&self) -> Option<crate::protocol::LiveDiagnosticsSnapshot> {
+        None
+    }
+
+    /// Returns `(worker_generation, worker_id)` identifying the active backend worker (`Issue #41`).
+    fn worker_identity(&self) -> (u64, String) {
+        (0, "mock-0".to_string())
+    }
+
+    /// Returns `true` when this backend runs native disk-backed GGUF inference (`Issue #41`).
+    fn disk_backed(&self) -> bool {
+        false
+    }
+
     /// Dynamically compiles or loads one prefix cartridge into the NVMe SSD pool.
     /// Returns `(cached_tokens, source, elapsed_ms, file_bytes)`.
     async fn warmup_cartridge(

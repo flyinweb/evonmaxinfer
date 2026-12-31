@@ -1,0 +1,437 @@
+{
+  "all_passed": true,
+  "chip_profile": "m2max-38c",
+  "device_name": "Apple M2 Max",
+  "load_ms": 250.19108400000002,
+  "max_ctx": 82944,
+  "memory": {
+    "active_core_gib": 10.992029070854187,
+    "active_core_limit_gib": 12.0,
+    "peak_phys_footprint_gib": 1.556550770998001,
+    "shard1_gib": 9.435478299856186,
+    "swap_after_mb": 0.0,
+    "swap_before_mb": 0.0,
+    "swap_delta_mb": 0.0
+  },
+  "nvme_restore_samples": [
+    {
+      "cached_tokens": 1024,
+      "effective_gb_s": 2.4534353299957017,
+      "payload_mb": 70.02069091796875,
+      "restore_ms": 29.926208,
+      "scenario": "pi_agent_new_session1_turn1"
+    },
+    {
+      "cached_tokens": 1024,
+      "effective_gb_s": 3.824636032739278,
+      "payload_mb": 70.02069091796875,
+      "restore_ms": 19.197125,
+      "scenario": "pi_agent_new_session2_auto_anchor"
+    },
+    {
+      "cached_tokens": 1152,
+      "effective_gb_s": 3.174150725225682,
+      "payload_mb": 70.88006591796875,
+      "restore_ms": 23.415125,
+      "scenario": "pi_agent_turn2_think_stripped_tool"
+    },
+    {
+      "cached_tokens": 1408,
+      "effective_gb_s": 3.825884300100832,
+      "payload_mb": 72.59881591796875,
+      "restore_ms": 19.897458999999998,
+      "scenario": "pi_agent_turn3_followup"
+    },
+    {
+      "cached_tokens": 1408,
+      "effective_gb_s": 3.933407951888083,
+      "payload_mb": 72.59881591796875,
+      "restore_ms": 19.353542,
+      "scenario": "pi_agent_tree_branch"
+    },
+    {
+      "cached_tokens": 4864,
+      "effective_gb_s": 2.9142911517261387,
+      "payload_mb": 95.80194091796875,
+      "restore_ms": 34.47,
+      "scenario": "dsh_23t_new_session1_turn1"
+    },
+    {
+      "cached_tokens": 4992,
+      "effective_gb_s": 3.281405512420792,
+      "payload_mb": 96.66131591796875,
+      "restore_ms": 30.888208,
+      "scenario": "dsh_23t_turn2_think_stripped_tool"
+    },
+    {
+      "cached_tokens": 5120,
+      "effective_gb_s": 3.0799669370996177,
+      "payload_mb": 97.52069091796875,
+      "restore_ms": 33.200959000000005,
+      "scenario": "evonwork_standard_new_session1_turn1"
+    },
+    {
+      "cached_tokens": 1024,
+      "effective_gb_s": 3.450242172906803,
+      "payload_mb": 70.02069091796875,
+      "restore_ms": 21.280250000000002,
+      "scenario": "evonwork_essentials_new_session1_turn1"
+    },
+    {
+      "cached_tokens": 5120,
+      "effective_gb_s": 2.8678468143936957,
+      "payload_mb": 97.52069091796875,
+      "restore_ms": 35.656665999999994,
+      "scenario": "evonwork_4k_tail_edit_turn3"
+    },
+    {
+      "cached_tokens": 128,
+      "effective_gb_s": 3.629665419861422,
+      "payload_mb": 64.00506591796875,
+      "restore_ms": 18.490458,
+      "scenario": "custom_mcp_new_session1_turn1"
+    }
+  ],
+  "scenarios": [
+    {
+      "cached_prompt_tokens": 1024,
+      "cold_0cache_ttft_ms": 2149.587417,
+      "decode_tok_s": 86.61058400390856,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 129.860167,
+      "mtp_accepted": 13,
+      "mtp_drafted": 16,
+      "prompt_tokens": 1183,
+      "restore_gb_s": 2.4534353299957017,
+      "restore_ms": 29.926208,
+      "scenario": "pi_agent_new_session1_turn1",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 4.342800804274608,
+      "uncached_tail_tokens": 159,
+      "warm_ttft_ms": 494.977208
+    },
+    {
+      "cached_prompt_tokens": 1024,
+      "cold_0cache_ttft_ms": 2139.9315840000004,
+      "decode_tok_s": 78.01034043342864,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 108.6395,
+      "mtp_accepted": 11,
+      "mtp_drafted": 17,
+      "prompt_tokens": 1170,
+      "restore_gb_s": 3.824636032739278,
+      "restore_ms": 19.197125,
+      "scenario": "pi_agent_new_session2_auto_anchor",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 4.562886876279187,
+      "uncached_tail_tokens": 146,
+      "warm_ttft_ms": 468.986333
+    },
+    {
+      "cached_prompt_tokens": 1152,
+      "cold_0cache_ttft_ms": 2564.176084,
+      "decode_tok_s": 81.16072769865877,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 105.256625,
+      "mtp_accepted": 11,
+      "mtp_drafted": 17,
+      "prompt_tokens": 1422,
+      "restore_gb_s": 3.174150725225682,
+      "restore_ms": 23.415125,
+      "scenario": "pi_agent_turn2_think_stripped_tool",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 3.537169865509718,
+      "uncached_tail_tokens": 270,
+      "warm_ttft_ms": 724.923083
+    },
+    {
+      "cached_prompt_tokens": 1408,
+      "cold_0cache_ttft_ms": 2746.643375,
+      "decode_tok_s": 67.48770189947335,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 402.78316600000005,
+      "mtp_accepted": 9,
+      "mtp_drafted": 16,
+      "prompt_tokens": 1532,
+      "restore_gb_s": 3.825884300100832,
+      "restore_ms": 19.897458999999998,
+      "scenario": "pi_agent_turn3_followup",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 7.483533808686891,
+      "uncached_tail_tokens": 124,
+      "warm_ttft_ms": 367.024917
+    },
+    {
+      "cached_prompt_tokens": 1408,
+      "cold_0cache_ttft_ms": 2651.1605830000003,
+      "decode_tok_s": 78.04609894633525,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 190.282792,
+      "mtp_accepted": 12,
+      "mtp_drafted": 17,
+      "prompt_tokens": 1460,
+      "restore_gb_s": 3.933407951888083,
+      "restore_ms": 19.353542,
+      "scenario": "pi_agent_tree_branch",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 14.589043920757312,
+      "uncached_tail_tokens": 52,
+      "warm_ttft_ms": 181.722709
+    },
+    {
+      "cached_prompt_tokens": 4864,
+      "cold_0cache_ttft_ms": 8901.253917,
+      "decode_tok_s": 88.22729770082884,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 150.908667,
+      "mtp_accepted": 13,
+      "mtp_drafted": 16,
+      "prompt_tokens": 5024,
+      "restore_gb_s": 2.9142911517261387,
+      "restore_ms": 34.47,
+      "scenario": "dsh_23t_new_session1_turn1",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 16.914842283239036,
+      "uncached_tail_tokens": 160,
+      "warm_ttft_ms": 526.2392500000001
+    },
+    {
+      "cached_prompt_tokens": 4992,
+      "cold_0cache_ttft_ms": 9314.087375,
+      "decode_tok_s": 99.47324247193637,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 111.358,
+      "mtp_accepted": 14,
+      "mtp_drafted": 15,
+      "prompt_tokens": 5264,
+      "restore_gb_s": 3.281405512420792,
+      "restore_ms": 30.888208,
+      "scenario": "dsh_23t_turn2_think_stripped_tool",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 12.548383558032324,
+      "uncached_tail_tokens": 272,
+      "warm_ttft_ms": 742.253959
+    },
+    {
+      "cached_prompt_tokens": 5120,
+      "cold_0cache_ttft_ms": 9318.515667,
+      "decode_tok_s": 95.17697585529372,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 147.563708,
+      "mtp_accepted": 14,
+      "mtp_drafted": 16,
+      "prompt_tokens": 5279,
+      "restore_gb_s": 3.0799669370996177,
+      "restore_ms": 33.200959000000005,
+      "scenario": "evonwork_standard_new_session1_turn1",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 17.168525774048227,
+      "uncached_tail_tokens": 159,
+      "warm_ttft_ms": 542.767375
+    },
+    {
+      "cached_prompt_tokens": 1024,
+      "cold_0cache_ttft_ms": 2373.573125,
+      "decode_tok_s": 81.45647722870898,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 325.914084,
+      "mtp_accepted": 13,
+      "mtp_drafted": 16,
+      "prompt_tokens": 1249,
+      "restore_gb_s": 3.450242172906803,
+      "restore_ms": 21.280250000000002,
+      "scenario": "evonwork_essentials_new_session1_turn1",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 3.4135632389603714,
+      "uncached_tail_tokens": 225,
+      "warm_ttft_ms": 695.335917
+    },
+    {
+      "cached_prompt_tokens": 0,
+      "cold_0cache_ttft_ms": 432.63495800000004,
+      "decode_tok_s": 86.42909707852968,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 62.867292000000006,
+      "mtp_accepted": 12,
+      "mtp_drafted": 16,
+      "prompt_tokens": 135,
+      "restore_gb_s": 0.0,
+      "restore_ms": 29.4435,
+      "scenario": "evonwork_chat_off_new_session1_turn1",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 1.0040735448811415,
+      "uncached_tail_tokens": 135,
+      "warm_ttft_ms": 430.87975
+    },
+    {
+      "cached_prompt_tokens": 5120,
+      "cold_0cache_ttft_ms": 9246.872416,
+      "decode_tok_s": 69.2691018018625,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 368.885792,
+      "mtp_accepted": 10,
+      "mtp_drafted": 16,
+      "prompt_tokens": 5228,
+      "restore_gb_s": 2.8678468143936957,
+      "restore_ms": 35.656665999999994,
+      "scenario": "evonwork_4k_tail_edit_turn3",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 26.121646522386428,
+      "uncached_tail_tokens": 108,
+      "warm_ttft_ms": 353.992709
+    },
+    {
+      "cached_prompt_tokens": 128,
+      "cold_0cache_ttft_ms": 761.6259170000001,
+      "decode_tok_s": 92.89662259465098,
+      "diff_bits": 0,
+      "exact_greedy_token_parity": true,
+      "gen_ttft_ms": 119.871042,
+      "mtp_accepted": 14,
+      "mtp_drafted": 16,
+      "prompt_tokens": 281,
+      "restore_gb_s": 3.629665419861422,
+      "restore_ms": 18.490458,
+      "scenario": "custom_mcp_new_session1_turn1",
+      "sla_under_2s": true,
+      "speedup_vs_cold_x": 1.5031542854154247,
+      "uncached_tail_tokens": 153,
+      "warm_ttft_ms": 506.68512499999997
+    }
+  ],
+  "startup": {
+    "cartridges": [
+      {
+        "cached_tokens": 1024,
+        "elapsed_ms": 1587.759334,
+        "file_bytes": 73426176,
+        "name": "pi-agent-off",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 1024,
+        "elapsed_ms": 1778.607084,
+        "file_bytes": 73426176,
+        "name": "pi-agent-low",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 4224,
+        "elapsed_ms": 7721.676167,
+        "file_bytes": 95966976,
+        "name": "dsh-tools23-low",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 4864,
+        "elapsed_ms": 1372.093125,
+        "file_bytes": 100475136,
+        "name": "dsh-23t-low",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 4864,
+        "elapsed_ms": 8445.658333000001,
+        "file_bytes": 100475136,
+        "name": "dsh-23t-off",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 1408,
+        "elapsed_ms": 2348.342791,
+        "file_bytes": 76131072,
+        "name": "dsh-core7-low",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 4480,
+        "elapsed_ms": 7753.419959000001,
+        "file_bytes": 97770240,
+        "name": "evonwork-tools23-low",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 5120,
+        "elapsed_ms": 1247.622375,
+        "file_bytes": 102278400,
+        "name": "evonwork-standard-low",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 1024,
+        "elapsed_ms": 1786.483167,
+        "file_bytes": 73426176,
+        "name": "evonwork-essentials-low",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 0,
+        "elapsed_ms": 0.000125,
+        "file_bytes": 0,
+        "name": "evonwork-chat-off",
+        "source": "skipped_short"
+      },
+      {
+        "cached_tokens": 5248,
+        "elapsed_ms": 9092.214625,
+        "file_bytes": 103180032,
+        "name": "evonwork-mixed-plugins-tools-low",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 1536,
+        "elapsed_ms": 2628.827959,
+        "file_bytes": 77032704,
+        "name": "evonwork-browser-focus-low",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 1152,
+        "elapsed_ms": 2012.0328340000003,
+        "file_bytes": 74327808,
+        "name": "evonwork-computer-focus-low",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 1664,
+        "elapsed_ms": 2818.957959,
+        "file_bytes": 77934336,
+        "name": "evonwork-essentials-plugins-tools-low",
+        "source": "compiled_to_nvme"
+      },
+      {
+        "cached_tokens": 128,
+        "elapsed_ms": 356.916458,
+        "file_bytes": 67114752,
+        "name": "custom-mcp-agent",
+        "source": "compiled_to_nvme"
+      }
+    ],
+    "cold_warmup_total_ms": 50950.637333000006,
+    "nvme_entries": 14,
+    "nvme_final_total_mb": 2040.390380859375,
+    "nvme_pinned_cartridges": 14,
+    "nvme_quota_gb": 20.0,
+    "nvme_total_mb": 1137.7001953125,
+    "warm_restart_entries_indexed": 14,
+    "warm_restart_index_scan_ms": 6.852333000000001,
+    "warm_restart_warmup_ms": 0.063042
+  },
+  "suite": "bench_ttft_harnesses",
+  "tenant_scope_isolation": {
+    "global_sys_bound": 1211,
+    "passed": true,
+    "tenant_b_cached_tokens": 1024
+  }
+}

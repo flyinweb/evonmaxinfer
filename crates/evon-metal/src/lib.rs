@@ -51,8 +51,9 @@ pub use scheduler::{BatchStepPlan, BatchTokenEntry, ContinuousBatchScheduler, Se
 
 #[cfg(target_os = "macos")]
 pub use engine::{
-    GenerateOptions, GenerateOutput, PrefillStats, PrefixCacheConfig, PrefixCacheStats,
-    Qwen4NativeEngine, WarmupPrefixSpec, WarmupReport, MAX_TOKEN_PROVENANCE_ENTRIES,
+    GenerateOptions, GenerateOutput, LiveEngineDiagnostics, PrefillStats, PrefixCacheConfig,
+    PrefixCacheStats, Qwen4NativeEngine, WarmupPrefixSpec, WarmupReport,
+    MAX_TOKEN_PROVENANCE_ENTRIES,
 };
 #[cfg(target_os = "macos")]
 pub use mega::{
@@ -417,6 +418,17 @@ mod macos_impl {
         #[must_use]
         pub fn device_name(&self) -> String {
             self.device.name().to_string()
+        }
+
+        /// Returns `(allocated_bytes, recommended_max_working_set_bytes, max_buffer_length_bytes, has_unified_memory)`.
+        #[must_use]
+        pub fn metal_memory_info(&self) -> (u64, u64, u64, bool) {
+            (
+                self.device.current_allocated_size(),
+                self.device.recommended_max_working_set_size(),
+                self.device.max_buffer_length(),
+                self.device.has_unified_memory(),
+            )
         }
 
         /// Runs `HyperHadamard-256` forward or inverse rotation on the GPU.

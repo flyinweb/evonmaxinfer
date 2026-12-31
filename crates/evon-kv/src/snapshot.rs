@@ -767,6 +767,20 @@ impl CrcReadSource<'_> {
         self.read_bytes = self.read_bytes.saturating_add(dst.len() as u64);
         Ok(())
     }
+
+    /// Reads and discards exactly `count` trailing bytes while still updating CRC32
+    /// (used when a target-only paged slot restores a checkpoint containing optional MTP KV).
+    pub fn skip_exact(&mut self, mut count: u64) -> Result<(), KvError> {
+        let mut scratch = [0u8; 16 * 1024];
+        while count > 0 {
+            let chunk = count.min(scratch.len() as u64) as usize;
+            self.reader.read_exact(&mut scratch[..chunk])?;
+            self.hasher.update(&scratch[..chunk]);
+            self.read_bytes = self.read_bytes.saturating_add(chunk as u64);
+            count -= chunk as u64;
+        }
+        Ok(())
+    }
 }
 
 /// Streams a v2 checkpoint directly from disk into caller-owned buffers while verifying CRC32.

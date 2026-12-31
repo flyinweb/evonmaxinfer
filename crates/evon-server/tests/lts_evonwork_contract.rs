@@ -18,16 +18,38 @@ use evon_kv::{
     SNAPSHOT_V2_HEADER_BYTES, SNAPSHOT_VERSION,
 };
 use evon_server::{
-    build_router, scoped_cache_key, AppState, AuthenticatedCaller, ChatCompletionRequest,
-    ChatCompletionResponse, CompletionChoice, CompletionMessage, InferenceBackend, KeyRole,
-    KeyStore, MockBackend, RequestScheduler, SchedulerConfig, ServerError, ServerMetrics,
-    TtftConfig, TtftFramework, Usage,
+    build_router, resolve_execution_plan, scoped_cache_key, validate_and_build_policy, AppState,
+    AuthenticatedCaller, ChatCompletionRequest, ChatCompletionResponse, CompletionChoice,
+    CompletionMessage, InferenceBackend, KeyRole, KeyStore, MemoryPolicyInput, MockBackend,
+    RequestScheduler, SchedulerConfig, ServerError, ServerMetrics, TtftConfig, TtftFramework,
+    Usage, DIAGNOSTICS_SCHEMA_VERSION, EXECUTION_PLAN_SCHEMA_VERSION, POLICY_SCHEMA_VERSION,
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 fn lts_test_router(backend: Arc<dyn InferenceBackend>, max_concurrent: usize) -> axum::Router {
+    let policy = validate_and_build_policy(&MemoryPolicyInput {
+        max_ssd_bytes: 20 << 30,
+        hot_ram_mib: 0,
+        metal_limit_mib: 0,
+        max_slots: max_concurrent,
+        max_ctx: 82_944,
+        max_active_core_gib: 12.0,
+        mandatory_pinned_presets: false,
+        host_ram_bytes: 96 << 30,
+        shard1_gib: 9.435,
+    })
+    .expect("valid lts policy");
+    let execution_plan = resolve_execution_plan(
+        "auto",
+        "m2max-38c",
+        max_concurrent,
+        96 << 30,
+        "default",
+        "test-digest".into(),
+        "macOS test".into(),
+    );
     build_router(AppState {
         backend,
         budget: MemoryBudget::default(),
@@ -48,6 +70,8 @@ fn lts_test_router(backend: Arc<dyn InferenceBackend>, max_concurrent: usize) ->
             })
             .expect("evonwork ttft config"),
         ),
+        policy,
+        execution_plan,
     })
 }
 
@@ -558,4 +582,170 @@ async fn lts_v0125_evonwork_issues_30_31_33_34_contract() {
     assert_eq!(pj["lookup_status"], "unsupported");
     assert!(pj["expert_path"].is_null());
     assert_eq!(pj["expert_routing_status"], "unavailable_gpu_resident");
+}
+
+#[tokio::test]
+async fn lts_v0140_evonwork_issues_41_42_43_44_contract() {
+    let app = lts_test_router(Arc::new(MockBackend::new("qwen4-35b-a3b-iq1")), 1);
+
+    // #41: /nano/diagnostics exposes schema version, worker identity, views.js native fields, availability, memory_overlaps
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/nano/diagnostics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let diag: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        diag["diagnostics_schema_version"],
+        DIAGNOSTICS_SCHEMA_VERSION
+    );
+    assert_eq!(diag["policy_schema_version"], POLICY_SCHEMA_VERSION);
+    assert!(diag["worker_generation"].is_u64());
+    assert!(diag["worker_id"].is_string());
+    assert_eq!(diag["engine_profile"]["disk_backed"], false);
+    for key in [
+        "metal_allocated_bytes",
+        "metal_recommended_bytes",
+        "kv_allocated_bytes",
+        "kv_valid_bytes",
+        "resident_slots",
+        "sampled_at",
+        "prefix_storage_bytes",
+        "prefix_budget_bytes",
+        "prefix_disk_bytes",
+        "prefix_disk_limit",
+        "parked_ring_bytes",
+        "admission_capacity",
+    ] {
+        assert!(
+            diag["native"].get(key).is_some(),
+            "missing native.{key} in /nano/diagnostics"
+        );
+    }
+    assert_eq!(
+        diag["availability"]["hot_prefix_ram"],
+        "disabled_disk_backed"
+    );
+    assert_eq!(
+        diag["memory_overlaps"]["prefix_disk_bytes_is_nvme_not_ram"],
+        true
+    );
+
+    // #43: GET /v1/policy + /v1/ttft/status policy/slot fields
+    let res = app
+        .clone()
+        .oneshot(Request::get("/v1/policy").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let pol: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pol["policy_schema_version"], POLICY_SCHEMA_VERSION);
+    assert_eq!(pol["restart_required"], true);
+    assert_eq!(pol["persistent_across_restart"], true);
+    assert_eq!(pol["zero_ssd_coexists_with_pinned_presets"], false);
+    assert_eq!(pol["hot_ram_budget_bytes"], 0);
+    assert_eq!(pol["hot_ram_budget_read_only"], true);
+    assert_eq!(pol["first_checkpoint_tokens"], 128);
+    assert_eq!(pol["first_checkpoint_read_only"], true);
+
+    let res = app
+        .clone()
+        .oneshot(Request::get("/v1/ttft/status").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let ttft: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ttft["effective_slots"], 1);
+    assert_eq!(ttft["policy_schema_version"], POLICY_SCHEMA_VERSION);
+    assert!(ttft["max_supported_slots"].as_u64().unwrap() >= 1);
+
+    // #44: GET /v1/execution-plans + workload query key differentiation
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/execution-plans?workload=agent-tools")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let p_agent: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(p_agent["schema_version"], EXECUTION_PLAN_SCHEMA_VERSION);
+    assert_eq!(p_agent["workload"], "agent-tools");
+    assert_eq!(p_agent["alternatives"].as_array().unwrap().len(), 3);
+
+    let res = app
+        .oneshot(
+            Request::get("/v1/execution-plans?workload=cold-32k")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let p_cold: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_ne!(p_agent["recommendation_key"], p_cold["recommendation_key"]);
+
+    // CLI pre-allocation rejection: --ttft-ssd-gb 0 with mandatory pinned presets fails BEFORE creating cache dir
+    let bin = env!("CARGO_BIN_EXE_evonmaxinfer-server");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let untouched = tmp.path().join("must_not_exist");
+    let rej = Command::new(bin)
+        .args([
+            "--ttft-presets",
+            "evonwork",
+            "--ttft-cache-dir",
+            untouched.to_str().unwrap(),
+            "--ttft-ssd-gb",
+            "0",
+            "--print-config-json",
+        ])
+        .output()
+        .expect("run zero ssd rejection");
+    assert!(
+        !rej.status.success(),
+        "zero SSD with pinned presets must fail"
+    );
+    assert!(
+        !untouched.exists(),
+        "cache dir must not be created on rejection"
+    );
+    let stderr_json: Value =
+        serde_json::from_slice(&rej.stderr).expect("structured PolicyRejection JSON on stderr");
+    assert_eq!(
+        stderr_json["code"],
+        "zero_ssd_incompatible_with_pinned_presets"
+    );
+
+    // Invalid execution plan falls back safely to automatic on --print-config-json
+    let fb = Command::new(bin)
+        .args([
+            "--ttft-presets",
+            "evonwork",
+            "--ttft-ssd-gb",
+            "12",
+            "--execution-plan",
+            "nonexistent-plan-xyz",
+            "--no-ttft-warmup",
+            "--print-config-json",
+        ])
+        .output()
+        .expect("run fallback plan");
+    assert!(
+        fb.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&fb.stderr)
+    );
+    let fb_json: Value = serde_json::from_slice(&fb.stdout).expect("valid config json");
+    assert_eq!(fb_json["policy"]["max_ssd_bytes"], 12u64 << 30);
+    assert_eq!(fb_json["execution_plan"]["fallback_applied"], true);
 }

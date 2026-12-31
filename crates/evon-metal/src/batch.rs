@@ -4815,7 +4815,7 @@ mod macos {
                     (&batch.res_hc, 0),
                 );
             }
-            enc.memory_barrier_with_resources(&[&batch.res_hc]);
+            enc.memory_barrier_with_resources(&[&batch.res_hc, h_in.0]);
 
             // Phase 3: Sequential non-overlapping phase_arena layout (<= 54 MiB @ B=2048 << 145 MiB).
             let hcd_panel_bytes = 256u64 * 8192 * 2; // 4.00 MiB

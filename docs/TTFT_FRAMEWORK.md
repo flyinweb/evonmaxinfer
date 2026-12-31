@@ -1,6 +1,6 @@
 # `EvonTtftFramework` — Open `< 2 s` Cold-Session TTFT Acceleration Framework
 
-`EvonTtftFramework` eliminates the 15–40 s+ first-turn stall when opening a brand-new session inside mainstream coding agent harnesses while strictly respecting the **16 GB Apple Silicon physical memory ceiling** (`Active Core <= 12.0 GiB`, `Swap Delta == 0.00 MB`) and maintaining **bit-exact parity (`diff_bits == 0`)** vs cold uncached prefill. Its `GET /v1/ttft/status` and `POST /v1/ttft/warmup` HTTP endpoints are frozen as part of the `evonwork-v1` LTS contract (`v0.1.23-lts`, current LTS branch `lts/v0.1.37` / `v0.1.37-lts`).
+`EvonTtftFramework` eliminates the 15–40 s+ first-turn stall when opening a brand-new session inside mainstream coding agent harnesses while strictly respecting the **16 GB Apple Silicon physical memory ceiling** (`Active Core <= 12.0 GiB`, `Swap Delta == 0.00 MB`) and maintaining **bit-exact parity (`diff_bits == 0`)** vs cold uncached prefill. Its `GET /v1/ttft/status` and `POST /v1/ttft/warmup` HTTP endpoints are frozen as part of the `evonwork-v1` LTS contract (`v0.1.23-lts`, current LTS branch `lts/v0.1.40` / `v0.1.40-lts`).
 
 ## Architecture Overview
 
@@ -42,7 +42,15 @@ Embedded verbatim (sanitized, zero local machine paths, `14` total embedded cart
 3. **Live HTTP Warmup & Introspection**:
    - `POST /v1/ttft/warmup` — compile and pin a dynamic workspace or MCP prefix cartridge at runtime.
    - `GET /v1/ttft/status` — inspect registered adapters, NVMe entry count, disk usage, `startup_warmup_ms` (separated from runtime `/v1/ttft/warmup` calls), and cache hit counters.
-   - `GET /nano/diagnostics` — compatibility summary consumed by `EvonWork`.
+   - `GET /nano/diagnostics` — live Metal, KV, prefix, and concurrency diagnostics (`evonwork-diagnostics-v1`, `#41`). Returns a cached `RwLock` snapshot immediately (`< 0.1 ms` server-side) whenever `active_generating_slots > 0` and throttles multi-slot updates to admission/completion boundaries or `<= 4 Hz`, keeping `10 Hz` polling overhead **`<= 1.0%`** (verified ABBA: M2 Max 1-slot `-0.906%`, 4-slot `-0.870%`; M1 Pro 1-slot `+0.165%`).
+   - `GET /v1/policy` — authenticated effective cache policy & supported Metal memory controls (`evonwork-policy-v1`, `#43`). Pre-allocation validation rejects unsupported multi-slot/hot-RAM/low-SSD configs with exit code `2` and structured JSON before touching cache dir or Metal.
+   - `GET /v1/execution-plans?workload=` — authenticated hardware/weights/workload-keyed execution plans (`evonwork-plans-v1`, `#44`).
+
+## Multi-Slot Warmup & Tenant Isolation (`#42`)
+
+- `engine.warmup_prefixes(...)` is enabled for **`max_slots >= 1`**, keeping startup cartridges warm in both single-slot and multi-slot (`2`/`4`-slot) modes.
+- Private unscoped prefix snapshots are eliminated; paged NVMe LCP restores use `restore_paged_slot_lcp_nvme(slot_id, &ids, cache_scope.as_deref())` so distinct tenants never share private prefix state while preserving warm TTFT reuse.
+- Successive completions emit globally distinct `chatcmpl-evon-{worker8}_{seq}` and `call_evon_{worker8}_{seq}_{idx}` IDs (`#45`) across both streaming and non-streaming responses without perturbing prompt tokens or warm prefix reuse.
 
 ## CLI Configuration
 
@@ -53,6 +61,9 @@ Embedded verbatim (sanitized, zero local machine paths, `14` total embedded cart
 | `--no-ttft-warmup` | `EVON_NO_TTFT_WARMUP` | `false` |
 | `--ttft-cache-dir` | `EVON_TTFT_CACHE_DIR` | `$HOME/.cache/evonmaxinfer/ttft_v2` |
 | `--ttft-ssd-gb` | `EVON_TTFT_SSD_GB` | `20.0` |
+| `--ttft-hot-mib` | _(CLI flag)_ | `0` |
+| `--metal-limit-mib` | _(CLI flag)_ | `0` (auto) |
+| `--execution-plan` | _(CLI flag)_ | `auto` |
 
 ## Future Tier-2 Reserve (Last-Resort Model Co-Design)
 

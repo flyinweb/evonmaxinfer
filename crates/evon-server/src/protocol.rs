@@ -487,4 +487,82 @@ pub struct TtftStatusResponse {
     /// Startup preset warmup duration in milliseconds (separated from runtime `/v1/ttft/warmup`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_warmup_ms: Option<f64>,
+    /// Effective concurrent conversation slots (`Issue #42`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_slots: Option<usize>,
+    /// Maximum supported concurrent conversation slots on this host/budget (`Issue #42`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_supported_slots: Option<usize>,
+    /// Whether mandatory pinned startup cartridges are warmed and ready (`Issue #42`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_ready: Option<bool>,
+    /// Whether multi-slot prefix warmup + isolation is supported on this host (`Issue #42`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multislot_prefix_warmup_supported: Option<bool>,
+    /// Active slot isolation mode (`Issue #42`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_isolation_mode: Option<String>,
+    /// Policy schema version (`"evonwork-policy-v1"`, `Issue #43`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_schema_version: Option<String>,
+    /// Effective validated memory & cache policy (`Issue #43`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::policy::EffectiveMemoryPolicy>,
+}
+
+/// Non-blocking snapshot of live Metal, KV, recurrent, and prefix memory (`Issue #41`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveDiagnosticsSnapshot {
+    /// Sample timestamp in Unix epoch milliseconds.
+    pub sample_ts_ms: u64,
+    /// Monotonic worker generation incremented on every worker spawn/restart.
+    pub worker_generation: u64,
+    /// Opaque random hex worker identity (no paths/PIDs/secrets).
+    pub worker_id: String,
+    /// Whether values come from live native Metal instrumentation.
+    pub native_live: bool,
+    /// Live `MTLDevice::currentAllocatedSize()` in bytes.
+    pub metal_allocated_bytes: Option<u64>,
+    /// `MTLDevice::recommendedMaxWorkingSetSize()` in bytes.
+    pub metal_recommended_max_working_set_bytes: Option<u64>,
+    /// `MTLDevice::maxBufferLength()` in bytes.
+    pub metal_max_buffer_length_bytes: Option<u64>,
+    /// Whether host uses unified memory.
+    pub has_unified_memory: Option<bool>,
+    /// Sum of engine-allocated `MTLBuffer`s (KV + recurrent + scratch).
+    pub metal_engine_buffers_bytes: Option<u64>,
+    /// Zero-copy mmap Shard 1 weight bytes.
+    pub mapped_weights_bytes: Option<u64>,
+    /// Allocated KV + recurrent GPU buffers.
+    pub kv_allocated_bytes: Option<u64>,
+    /// Allocated QSA + MTP KV + pooled indexer bytes.
+    pub qsa_mtp_kv_allocated_bytes: Option<u64>,
+    /// Allocated recurrent state bytes.
+    pub recurrent_allocated_bytes: Option<u64>,
+    /// Live valid KV + active recurrent bytes (`0` when idle/reset).
+    pub kv_valid_bytes: Option<u64>,
+    /// Live valid tokens resident across active slots.
+    pub kv_valid_tokens: Option<usize>,
+    /// Number of slots holding live sequence state.
+    pub resident_slots: Option<usize>,
+    /// Number of slots currently executing a request.
+    pub active_generating_slots: Option<usize>,
+    /// Maximum slots allocated by this worker.
+    pub max_slots: usize,
+    /// Hot in-RAM prefix cache bytes currently occupied.
+    pub prefix_hot_used_bytes: Option<u64>,
+    /// Hot in-RAM prefix cache capacity in bytes.
+    pub prefix_hot_budget_bytes: Option<u64>,
+    /// Bounded Engram/PLE flat-slab LRU bytes (`64 MiB`).
+    pub ple_lru_slab_bytes: Option<u64>,
+    /// Disk-backed `EVONSNAP` v2 bytes currently indexed.
+    pub prefix_disk_used_bytes: u64,
+    /// Configured SSD ceiling in bytes.
+    pub prefix_disk_budget_bytes: u64,
+    /// Number of indexed `.evonsnap` files.
+    pub nvme_entries: usize,
+    /// Number of pinned startup cartridges.
+    pub pinned_cartridges: usize,
+    /// Whether engine uses paged multi-slot KV pool.
+    pub paged_kv_mode: bool,
 }

@@ -1,0 +1,98 @@
+{
+  "device_name": "Apple M2 Max",
+  "kv_mode": "HadamardQ4_0",
+  "load_seconds": 0.302698166,
+  "max_slots": 4,
+  "measured_bw_ceiling_gbs": null,
+  "memory": {
+    "active_core_gib": 11.782541781663895,
+    "active_core_limit_gib": 12.0,
+    "peak_phys_footprint_gib": 2.3470634818077087,
+    "shard1_gib": 9.435478299856186,
+    "state_gib_4slots": 2.220904767513275,
+    "swap_after_mb": 0.0,
+    "swap_before_mb": 0.0,
+    "swap_delta_mb": 0.0
+  },
+  "nominal_bw_gbs": 400.0,
+  "slot_ctx": 82944,
+  "stage": "v0.1.40_m2max_concurrent",
+  "test0_cross_slot_isolation": {
+    "b1_vs_b4_max_abs": 0.000017642974853515625,
+    "b1_vs_b4_max_rel": 4.820775757252704e-6,
+    "cross_slot_max_abs": 0.0,
+    "passed": true
+  },
+  "test1_4way_concurrent": {
+    "concurrent_agg_tok_s": 61.32798679089515,
+    "concurrent_decode_agg_tok_s": 104.49628121264128,
+    "concurrent_total_ms": 2755.675,
+    "parity_passed": 4,
+    "parity_total": 4,
+    "serial_agg_tok_s": 55.63930181338836,
+    "serial_decode_tok_s": 72.70669590712002,
+    "serial_total_ms": 3037.421292,
+    "slots": [
+      {
+        "conc_tokens": 48,
+        "exact_match": true,
+        "name": "coding_lru",
+        "ref_tokens": 48
+      },
+      {
+        "conc_tokens": 25,
+        "exact_match": true,
+        "name": "tool_call_read",
+        "ref_tokens": 25
+      },
+      {
+        "conc_tokens": 48,
+        "exact_match": true,
+        "name": "reasoning_low",
+        "ref_tokens": 48
+      },
+      {
+        "conc_tokens": 48,
+        "exact_match": true,
+        "name": "binary_search",
+        "ref_tokens": 48
+      }
+    ],
+    "speedup_decode_vs_serial": 1.4372305041358393,
+    "speedup_total_vs_serial": 1.1022422063559745,
+    "steps": 60
+  },
+  "test2_no_decode_starvation": {
+    "decode_itl_max_ms": 94.532625,
+    "decode_itl_median_ms": 90.50058299999999,
+    "decode_itl_min_ms": 85.84658300000001,
+    "decode_parity_passed": 3,
+    "decode_parity_total": 3,
+    "overlap_steps": 32,
+    "prefill_tokens": 512,
+    "starvation_steps": 0
+  },
+  "test3_paged_kv_prefix_sharing_cow": {
+    "active_pages_while_shared": 3,
+    "attached_counts": [
+      192,
+      192,
+      192,
+      192
+    ],
+    "cow_bit_exact_all_10_qsa": true,
+    "cow_did_fork": true,
+    "cow_new_page_id": 3,
+    "cow_new_refcount": 1,
+    "cow_old_page_id": 16,
+    "cow_old_refcount": 3,
+    "parity_passed": 4,
+    "parity_total": 4,
+    "pool_capacity_tokens": 239872,
+    "sealed_pages": 3,
+    "shared_page0_refcount": 4,
+    "shared_prefix_tokens": 192,
+    "slot_ctx": 82944,
+    "total_pool_pages": 3748
+  }
+}

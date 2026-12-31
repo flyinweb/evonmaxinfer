@@ -24,7 +24,9 @@ mod macos_eval {
     use evon_core::{MemoryBudget, QsaKvMode};
     use evon_server::protocol::ChatCompletionResponse;
     use evon_server::{
-        build_router, AppState, KeyStore, NativeMetalBackend, RequestScheduler, SchedulerConfig,
+        build_router, current_engine_digest, current_os_version, detect_chip_profile_label,
+        detect_host_ram_bytes, resolve_execution_plan, validate_and_build_policy, AppState,
+        KeyStore, MemoryPolicyInput, NativeMetalBackend, RequestScheduler, SchedulerConfig,
         ServerMetrics, TtftConfig, TtftFramework, TtftManifestFile, WeightsManifest,
     };
     use serde_json::{json, Value};
@@ -72,6 +74,30 @@ mod macos_eval {
             queue_timeout_ms: 60_000,
         });
         let key_store = KeyStore::new(Some(ADMIN_KEY), None).expect("keystore");
+        let host_ram_bytes = detect_host_ram_bytes();
+        let shard1_gib = std::fs::metadata(model_dir.join("evon-00001-of-00002.gguf"))
+            .map_or(9.435, |m| m.len() as f64 / 1_073_741_824.0);
+        let policy = validate_and_build_policy(&MemoryPolicyInput {
+            max_ssd_bytes: 20 << 30,
+            hot_ram_mib: 0,
+            metal_limit_mib: 0,
+            max_slots: 1,
+            max_ctx: 82_944,
+            max_active_core_gib: 12.0,
+            mandatory_pinned_presets: true,
+            host_ram_bytes,
+            shard1_gib,
+        })
+        .expect("eval policy");
+        let execution_plan = resolve_execution_plan(
+            "auto",
+            &detect_chip_profile_label(),
+            1,
+            host_ram_bytes,
+            "default",
+            current_engine_digest(),
+            current_os_version(),
+        );
         let state = AppState {
             backend,
             budget: MemoryBudget::default(),
@@ -82,6 +108,8 @@ mod macos_eval {
             scheduler: Arc::clone(&scheduler),
             key_store,
             ttft,
+            policy,
+            execution_plan,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -249,8 +277,40 @@ mod macos_eval {
         0.0
     }
 
+    fn swap_used_mb() -> f64 {
+        #[cfg(target_os = "macos")]
+        {
+            #[repr(C)]
+            #[derive(Default)]
+            struct XswUsage {
+                xsu_total: u64,
+                xsu_avail: u64,
+                xsu_used: u64,
+                xsu_pagesize: u32,
+                xsu_encrypted: i32,
+            }
+            let mut usage = XswUsage::default();
+            let mut len = std::mem::size_of::<XswUsage>();
+            let name = b"vm.swapusage\0";
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    name.as_ptr().cast(),
+                    (&mut usage as *mut XswUsage).cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 {
+                return usage.xsu_used as f64 / (1024.0 * 1024.0);
+            }
+        }
+        0.0
+    }
+
     #[tokio::main]
     pub async fn run() {
+        let swap_start_mb = swap_used_mb();
         let args: Vec<String> = std::env::args().collect();
         let model_dir = PathBuf::from(
             arg_val(&args, "--model-dir").expect("usage: --model-dir <PATH> --out <JSON>"),
@@ -282,6 +342,46 @@ mod macos_eval {
             .json()
             .await
             .expect("health json");
+
+        // Issue #41..#44 live endpoint contract checks (while first server is active)
+        let diag_json: Value = client
+            .get(format!("{base}/nano/diagnostics"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .expect("diagnostics")
+            .json()
+            .await
+            .expect("diagnostics json");
+        let policy_json: Value = client
+            .get(format!("{base}/v1/policy"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .expect("policy")
+            .json()
+            .await
+            .expect("policy json");
+        let plans_json: Value = client
+            .get(format!("{base}/v1/execution-plans?workload=agent-tools"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .expect("execution plans")
+            .json()
+            .await
+            .expect("plans json");
+        let issue41_44_ok = diag_json["native"]["native_live"] == true
+            && diag_json["native"]["metal_allocated_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+            && diag_json["engine_profile"]["disk_backed"] == true
+            && policy_json["policy_schema_version"] == "evonwork-policy-v1"
+            && plans_json["schema_version"] == "evonwork-plans-v1"
+            && plans_json["recommendation_key"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64);
 
         // ===== ISSUE #30 =====
         let ttft_before: Value = client
@@ -917,6 +1017,131 @@ mod macos_eval {
             p_edit_mtp["ok"], p_edit_target["ok"], p_read_ctrl["ok"]
         );
 
+        // Issue #45: distinct tool_call IDs across successive turns, streaming, fresh replay,
+        // and preserved warm `evonwork` TTFT prefix cache reuse.
+        let mut seen_ids: Vec<String> = Vec::new();
+        let mut conv: Vec<Value> = vec![json!({
+            "role": "user",
+            "content": "Call read on step_0.txt."
+        })];
+        for step in 0..3usize {
+            if step > 0 {
+                conv.push(json!({
+                    "role": "user",
+                    "content": format!("Now call read on step_{step}.txt.")
+                }));
+            }
+            let r: ChatCompletionResponse = client
+                .post(format!("{base}/v1/chat/completions"))
+                .header("authorization", &auth)
+                .json(&json!({
+                    "model": "qwen4-35b-a3b-iq1",
+                    "reasoning_effort": "off",
+                    "temperature": 0.0,
+                    "max_tokens": 64,
+                    "tools": first_edit_tools(),
+                    "messages": conv
+                }))
+                .send()
+                .await
+                .expect("issue45 turn")
+                .json()
+                .await
+                .expect("issue45 json");
+            let tc = r.choices[0]
+                .message
+                .tool_calls
+                .as_ref()
+                .and_then(|v| v.first())
+                .cloned();
+            if let Some(call) = tc {
+                let id = call.id.clone();
+                seen_ids.push(id.clone());
+                conv.push(json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [call]
+                }));
+                conv.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": format!("contents of step_{step}.txt")
+                }));
+            }
+        }
+        // Streamed call in fresh session replay
+        let mut stream_ids: Vec<String> = Vec::new();
+        let mut sresp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", &auth)
+            .json(&json!({
+                "model": "qwen4-35b-a3b-iq1",
+                "stream": true,
+                "reasoning_effort": "off",
+                "temperature": 0.0,
+                "max_tokens": 64,
+                "tools": first_edit_tools(),
+                "messages": [{"role": "user", "content": "Call read on replay.txt."}]
+            }))
+            .send()
+            .await
+            .expect("issue45 stream");
+        let mut sbuf = String::new();
+        while let Some(chunk) = sresp.chunk().await.expect("issue45 chunk") {
+            sbuf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = sbuf.find("\n\n") {
+                let blk = sbuf[..pos].to_string();
+                sbuf.drain(..pos + 2);
+                for line in blk.lines() {
+                    if let Some(pl) = line.strip_prefix("data: ").filter(|s| *s != "[DONE]") {
+                        if let Ok(v) = serde_json::from_str::<Value>(pl) {
+                            if let Some(tcs) = v["choices"][0]["delta"]["tool_calls"].as_array() {
+                                for tc in tcs {
+                                    if let Some(id) = tc["id"].as_str() {
+                                        stream_ids.push(id.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        seen_ids.extend(stream_ids);
+        // Fresh replay non-stream
+        let replay_r: ChatCompletionResponse = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", &auth)
+            .json(&json!({
+                "model": "qwen4-35b-a3b-iq1",
+                "reasoning_effort": "off",
+                "temperature": 0.0,
+                "max_tokens": 64,
+                "tools": first_edit_tools(),
+                "messages": [{"role": "user", "content": "Call read on step_0.txt."}]
+            }))
+            .send()
+            .await
+            .expect("issue45 replay")
+            .json()
+            .await
+            .expect("issue45 replay json");
+        if let Some(call) = replay_r.choices[0]
+            .message
+            .tool_calls
+            .as_ref()
+            .and_then(|v| v.first())
+        {
+            seen_ids.push(call.id.clone());
+        }
+        let uniq_ids: std::collections::HashSet<&String> = seen_ids.iter().collect();
+        let issue45_ok = seen_ids.len() == 5
+            && uniq_ids.len() == 5
+            && seen_ids
+                .iter()
+                .all(|s| s.starts_with("call_evon_") && !s.ends_with("_native_0"));
+        eprintln!("[#45] ok={issue45_ok} ids={seen_ids:?}");
+
         // Shutdown first server and perform 1 fresh restart check for #32
         sched.close();
         server_handle.abort();
@@ -966,12 +1191,33 @@ mod macos_eval {
 
         let phys_gib = phys_footprint_gib();
         let active_core_gib = phys_gib + (shard1_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+        let swap_delta_mb = (swap_used_mb() - swap_start_mb).max(0.0);
         let report = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "server_startup_total_ms": total_server_startup_ms,
             "phys_footprint_gib": phys_gib,
             "active_core_gib": active_core_gib,
-            "all_issues_passed": issue30_all_ok && issue31_all_ok && issue32_all_ok && issue33_all_ok && issue34_all_ok,
+            "swap_delta_mb": swap_delta_mb,
+            "all_issues_passed": issue30_all_ok && issue31_all_ok && issue32_all_ok && issue33_all_ok && issue34_all_ok && issue41_44_ok && issue45_ok,
+            "issue_45_distinct_tool_ids": {
+                "ok": issue45_ok,
+                "ids": seen_ids,
+                "unique_count": uniq_ids.len(),
+                "evonwork_warm_ttft_preserved": work_preserved,
+            },
+            "issue_41_44_live_checks": {
+                "ok": issue41_44_ok,
+                "diagnostics_schema_version": diag_json["diagnostics_schema_version"],
+                "worker_generation": diag_json["worker_generation"],
+                "worker_id": diag_json["worker_id"],
+                "metal_allocated_bytes": diag_json["native"]["metal_allocated_bytes"],
+                "kv_allocated_bytes": diag_json["native"]["kv_allocated_bytes"],
+                "kv_valid_bytes": diag_json["native"]["kv_valid_bytes"],
+                "resident_slots": diag_json["native"]["resident_slots"],
+                "policy_schema_version": policy_json["policy_schema_version"],
+                "execution_plan_id": plans_json["effective_plan_id"],
+                "recommendation_key": plans_json["recommendation_key"],
+            },
             "issue_30_ttft_catalogs": {
                 "ok": issue30_all_ok,
                 "configured_cartridges": ttft_before["configured_cartridges"],
