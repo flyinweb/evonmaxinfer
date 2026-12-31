@@ -179,11 +179,24 @@ mod macos {
 
     #[inline]
     pub fn qsa_grouped_n_splits(n_tok: usize, max_n_sel: u32) -> u32 {
+        qsa_grouped_n_splits_chip(crate::ChipProfile::M2Max38c, n_tok, max_n_sel)
+    }
+
+    /// v0.1.38 (`FRN-052`, `WATCH-A2-01`): Chip-specialized QSA split count.
+    /// Deletes the dead `n_tok >= 128 -> 2` branch (`c_len <= 64` at all chunked callers).
+    /// At `max_n_sel > 512 && n_tok > 16`: `4` wins `-3.4%` (`16/16`) on `M1Pro14c`, `8` wins on `M2Max38c`.
+    #[inline]
+    pub fn qsa_grouped_n_splits_chip(
+        chip: crate::ChipProfile,
+        n_tok: usize,
+        max_n_sel: u32,
+    ) -> u32 {
         if max_n_sel > 512 {
-            if n_tok >= 128 {
-                2
-            } else if n_tok > 16 {
-                8
+            if n_tok > 16 {
+                match chip {
+                    crate::ChipProfile::M1Pro14c => 4,
+                    _ => 8,
+                }
             } else {
                 16
             }
@@ -253,6 +266,7 @@ mod macos {
         pub hc_down_q8_0_mma_sk4_bt32_b64: ComputePipelineState,
         pub hc_down_q8_0_dx_bt16: ComputePipelineState,
         pub hc_down_q8_0_h16_32x64: ComputePipelineState,
+        pub hc_down_q8_0_h16_tgx_32x64: ComputePipelineState,
         pub chip_profile: crate::ChipProfile,
         pub hc_down_q4_k_batch: ComputePipelineState,
         pub hc_up_mix_q4_k_batch: ComputePipelineState,
@@ -350,6 +364,7 @@ mod macos {
                 hc_down_q8_0_mma_sk4_bt32_b64: p("kernel_evon_hc_down_q8_0_mma_sk4_bt32_b64")?,
                 hc_down_q8_0_dx_bt16: p("kernel_evon_hc_down_q8_0_dx_bt16")?,
                 hc_down_q8_0_h16_32x64: p("kernel_evon_hc_down_q8_0_h16_32x64")?,
+                hc_down_q8_0_h16_tgx_32x64: p("kernel_evon_hc_down_q8_0_h16_tgx_32x64")?,
                 chip_profile: crate::ChipProfile::detect(device.name()),
                 hc_down_q4_k_batch: p("kernel_evon_hc_down_q4_k_batch")?,
                 hc_up_mix_q4_k_batch: p("kernel_evon_hc_up_mix_q4_k_batch")?,
@@ -1329,7 +1344,12 @@ mod macos {
                 } else {
                     0
                 };
-            enc.set_compute_pipeline_state(&self.hc_down_q8_0_h16_32x64);
+            let pso = if args.n_tok >= 512 {
+                &self.hc_down_q8_0_h16_tgx_32x64
+            } else {
+                &self.hc_down_q8_0_h16_32x64
+            };
+            enc.set_compute_pipeline_state(pso);
             enc.set_bytes(
                 0,
                 mem::size_of::<EvbHcDownArgs>() as u64,
@@ -3611,7 +3631,8 @@ mod macos {
                                 );
                             }
                         } else {
-                            let n_splits = qsa_grouped_n_splits(c_len, max_n_sel);
+                            let n_splits =
+                                qsa_grouped_n_splits_chip(ctx.chip_profile(), c_len, max_n_sel);
                             let attn_args = QsaAttnBatchArgs {
                                 max_ctx: kv_stride_ctx,
                                 n_head: 16,
@@ -4078,7 +4099,7 @@ mod macos {
                             batch.moe_mid(),
                             true,
                             0,
-                            crate::moe::MOE_GRP_B1024_IND_GU_OFF,
+                            crate::moe::MOE_GRP_B2048_IND_GU_OFF,
                         );
                         moe.encode_gu_h16_indirect_ex(
                             enc,
@@ -4089,8 +4110,8 @@ mod macos {
                             &batch.moe_grp,
                             batch.moe_mid(),
                             false,
-                            crate::moe::MOE_GRP_B1024_DESCS_SM_OFF,
-                            crate::moe::MOE_GRP_B1024_IND_GU_SM_OFF,
+                            crate::moe::MOE_GRP_B2048_DESCS_SM_OFF,
+                            crate::moe::MOE_GRP_B2048_IND_GU_SM_OFF,
                         );
                     } else {
                         moe.encode_gu_h16_32x16_indirect(
@@ -4116,7 +4137,7 @@ mod macos {
                             batch.moe_dn_part(),
                             true,
                             0,
-                            crate::moe::MOE_GRP_B1024_IND_DN_OFF,
+                            crate::moe::MOE_GRP_B2048_IND_DN_OFF,
                         );
                         moe.encode_dn_h16_indirect_ex(
                             enc,
@@ -4127,8 +4148,8 @@ mod macos {
                             &batch.moe_grp,
                             batch.moe_dn_part(),
                             false,
-                            crate::moe::MOE_GRP_B1024_DESCS_SM_OFF,
-                            crate::moe::MOE_GRP_B1024_IND_DN_SM_OFF,
+                            crate::moe::MOE_GRP_B2048_DESCS_SM_OFF,
+                            crate::moe::MOE_GRP_B2048_IND_DN_SM_OFF,
                         );
                     } else {
                         moe.encode_dn_h16_32x16_indirect(
@@ -6444,7 +6465,8 @@ mod macos {
                                 );
                             }
                         } else {
-                            let n_splits = qsa_grouped_n_splits(sub_len, max_n_sel);
+                            let n_splits =
+                                qsa_grouped_n_splits_chip(ctx.chip_profile(), sub_len, max_n_sel);
                             let attn_args = QsaAttnBatchArgs {
                                 max_ctx: kv_stride_ctx,
                                 n_head: 16,
@@ -7011,10 +7033,10 @@ mod macos {
 #[cfg(target_os = "macos")]
 pub use macos::{
     encode_full_40l_forward_multislot, encode_full_40l_forward_multislot_ex,
-    encode_full_40l_forward_multislot_paged, qsa_grouped_n_splits, BatchPipelines, EvbFrSpecArgs,
-    EvbGdnConvArgs, EvbGdnConvSsmArgs, EvbGdnSsmArgs, EvbHcDownArgs, EvbHcNormArgs, EvbHcUpArgs,
-    EvbMmArgs, EvbMtpEhArgs, EvbRouteTop8Args, EvbRouterShexpArgs, EvbTokEmbdArgs, MtpBatchScratch,
-    Qwen4BatchScratch,
+    encode_full_40l_forward_multislot_paged, qsa_grouped_n_splits, qsa_grouped_n_splits_chip,
+    BatchPipelines, EvbFrSpecArgs, EvbGdnConvArgs, EvbGdnConvSsmArgs, EvbGdnSsmArgs, EvbHcDownArgs,
+    EvbHcNormArgs, EvbHcUpArgs, EvbMmArgs, EvbMtpEhArgs, EvbRouteTop8Args, EvbRouterShexpArgs,
+    EvbTokEmbdArgs, MtpBatchScratch, Qwen4BatchScratch,
 };
 
 #[cfg(all(test, target_os = "macos"))]
@@ -9679,13 +9701,26 @@ mod tests {
             ("mm_q5k", &bt.mm_q5_k_h16_32x64),
             ("mm_q80", &bt.mm_q8_0_h16_32x64),
             ("hc_down", &bt.hc_down_q8_0_h16_32x64),
-            ("hc_up", &bt.hc_up_mix_q4_k_h16_32x64),
             ("shexp_gu", &bt.ffn_router_shexp_h16_32x64),
             ("shexp_dn", &bt.ffn_shexp_dn_q8_0_h16_32x64),
         ] {
             assert!(
                 pso.static_threadgroup_memory_length() <= 6 * 1024,
                 "{nm} SRAM {} > 6 KiB (must stay 4.25 KiB direct-X)",
+                pso.static_threadgroup_memory_length()
+            );
+            assert!(
+                pso.max_total_threads_per_threadgroup() >= 128,
+                "{nm} max_tg < 128"
+            );
+        }
+        for (nm, pso) in [
+            ("hc_down_tgx", &bt.hc_down_q8_0_h16_tgx_32x64),
+            ("hc_up", &bt.hc_up_mix_q4_k_h16_32x64),
+        ] {
+            assert!(
+                pso.static_threadgroup_memory_length() <= 14 * 1024,
+                "{nm} SRAM {} > 14 KiB (12.75 KiB tg_x)",
                 pso.static_threadgroup_memory_length()
             );
             assert!(

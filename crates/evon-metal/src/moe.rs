@@ -388,10 +388,14 @@ pub struct MoePipelines {
     pub gu_iq1_s_h16_16x32: ComputePipelineState,
     /// Stage-3n: `IQ1_M` `h16_16x32` (`K_STEP=64`, `tpg=128`, `9.0 KiB`) GU.
     pub gu_iq1_m_h16_16x32: ComputePipelineState,
-    /// Stage-3n: `IQ2_XXS` `h16_16x32` (`K_STEP=64`, `tpg=128`, `6.75 KiB`) DN.
-    pub dn_iq2_xxs_h16_16x32: ComputePipelineState,
-    /// Stage-3n: `IQ2_XS` `h16_16x32` (`K_STEP=64`, `tpg=128`, `6.75 KiB`) DN.
-    pub dn_iq2_xs_h16_16x32: ComputePipelineState,
+    /// v0.1.38 (`FRN-052`): `IQ2_XXS` `h16_32x32` (`K_STEP=64`, `tpg=128`, `9.0 KiB`) sorted-mid DN (`M2Max38c`).
+    pub dn_iq2_xxs_h16_32x32: ComputePipelineState,
+    /// v0.1.38 (`FRN-052`): `IQ2_XXS` `h16_64x32` (`K_STEP=32`, `tpg=256`, `7.5 KiB`) sorted-mid DN (`M1Pro14c`).
+    pub dn_iq2_xxs_h16_64x32: ComputePipelineState,
+    /// v0.1.38 (`FRN-052`): `IQ2_XS` `h16_64x32` (`K_STEP=32`, `tpg=256`, `7.5 KiB`) sorted-mid DN (dual-host).
+    pub dn_iq2_xs_h16_64x32: ComputePipelineState,
+    /// Active Apple Silicon GPU wave geometry profile (`M2Max38c` vs `M1Pro14c`).
+    pub chip_profile: crate::ChipProfile,
     /// Spill-free single-layer persistent dense core + router (`STKL<=3, STKS<=3`).
     pub persistent_layer_pre_moe: ComputePipelineState,
 }
@@ -402,39 +406,43 @@ pub const MOE_GRP_BYTES: u64 = 49_152;
 
 #[cfg(target_os = "macos")]
 /// Total `moe_grp` buffer size (`192 KiB = 196,608 B`) when `batch_cap > 128` (`<= 2048`).
-pub const MOE_GRP_B1024_BYTES: u64 = 196_608;
-
-#[cfg(target_os = "macos")]
-/// Alias for `v0.1.37` `B <= 2048` `moe_grp` buffer size (`192 KiB = 196,608 B`).
-pub const MOE_GRP_B2048_BYTES: u64 = MOE_GRP_B1024_BYTES;
+pub const MOE_GRP_B2048_BYTES: u64 = 196_608;
 
 #[cfg(target_os = "macos")]
 /// 256-byte-aligned disjoint offset inside `moe_grp` (`192 KiB`) for `B=129..2048` `M_TILE=16` sort.
-pub const MOE_GRP_B1024_OFF: u64 = 65_536;
+pub const MOE_GRP_B2048_OFF: u64 = 65_536;
 
 #[cfg(target_os = "macos")]
 /// Relative offset inside the `B2048` region for `pks[16384]` (`u32`, `65,536 B`).
-pub const MOE_GRP_B1024_PKS_OFF: u64 = 65_536;
+pub const MOE_GRP_B2048_PKS_OFF: u64 = 65_536;
 
 #[cfg(target_os = "macos")]
 /// Relative offset inside the `B2048` region for hybrid small-tile descriptors (`descs_sm[512]`, `+32,768 B`).
-pub const MOE_GRP_B1024_DESCS_SM_OFF: u64 = 32_768;
+pub const MOE_GRP_B2048_DESCS_SM_OFF: u64 = 32_768;
 
 #[cfg(target_os = "macos")]
 /// Relative offset inside the `B2048` region for GU indirect dispatch args (`16 B`).
-pub const MOE_GRP_B1024_IND_GU_OFF: u64 = 40_960;
+pub const MOE_GRP_B2048_IND_GU_OFF: u64 = 40_960;
 
 #[cfg(target_os = "macos")]
 /// Relative offset inside the `B2048` region for hybrid small-tile GU indirect dispatch args (`16 B`).
-pub const MOE_GRP_B1024_IND_GU_SM_OFF: u64 = 40_992;
+pub const MOE_GRP_B2048_IND_GU_SM_OFF: u64 = 40_992;
 
 #[cfg(target_os = "macos")]
 /// Relative offset inside the `B2048` region for hybrid small-tile DN indirect dispatch args (`16 B`).
-pub const MOE_GRP_B1024_IND_DN_SM_OFF: u64 = 41_008;
+pub const MOE_GRP_B2048_IND_DN_SM_OFF: u64 = 41_008;
+
+#[cfg(target_os = "macos")]
+/// Relative offset inside the `B2048` region for `32x32` DN indirect dispatch args (`16 B`).
+pub const MOE_GRP_B2048_IND_DN32_OFF: u64 = 41_024;
+
+#[cfg(target_os = "macos")]
+/// Relative offset inside the `B2048` region for `64x32` DN indirect dispatch args (`16 B`).
+pub const MOE_GRP_B2048_IND_DN64_OFF: u64 = 41_040;
 
 #[cfg(target_os = "macos")]
 /// Relative offset inside the `B2048` region for DN indirect dispatch args (`16 B`).
-pub const MOE_GRP_B1024_IND_DN_OFF: u64 = 40_976;
+pub const MOE_GRP_B2048_IND_DN_OFF: u64 = 40_976;
 
 #[cfg(target_os = "macos")]
 /// Disjoint offset inside `moe_grp` for `5N` `singles[256]` (`uint4`, `+8,192..+12,288 B`).
@@ -586,8 +594,10 @@ impl MoePipelines {
             gu_iq2_xxs_h16_16x32: make(lib_moe, "kernel_evon_moe_gu_iq2_xxs_h16_16x32")?,
             gu_iq1_s_h16_16x32: make(lib_moe, "kernel_evon_moe_gu_iq1_s_h16_16x32")?,
             gu_iq1_m_h16_16x32: make(lib_moe, "kernel_evon_moe_gu_iq1_m_h16_16x32")?,
-            dn_iq2_xxs_h16_16x32: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_h16_16x32")?,
-            dn_iq2_xs_h16_16x32: make(lib_moe, "kernel_evon_moe_dn_iq2_xs_h16_16x32")?,
+            dn_iq2_xxs_h16_32x32: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_h16_32x32")?,
+            dn_iq2_xxs_h16_64x32: make(lib_moe, "kernel_evon_moe_dn_iq2_xxs_h16_64x32")?,
+            dn_iq2_xs_h16_64x32: make(lib_moe, "kernel_evon_moe_dn_iq2_xs_h16_64x32")?,
+            chip_profile: crate::ChipProfile::detect(device.name()),
         })
     }
 
@@ -625,13 +635,13 @@ impl MoePipelines {
         mode: u32,
     ) {
         debug_assert!((1..=2048).contains(&n_tok) && top_k == 8 && n_expert <= 256 && mode <= 2);
-        debug_assert!(moe_grp.length() >= MOE_GRP_B1024_BYTES);
+        debug_assert!(moe_grp.length() >= MOE_GRP_B2048_BYTES);
         let top_k_packed = top_k | (mode << 16);
         let ps_args: [u32; 4] = [
             n_tok,
             top_k_packed,
             n_expert,
-            (MOE_GRP_B1024_OFF / 4) as u32,
+            (MOE_GRP_B2048_OFF / 4) as u32,
         ];
         enc.set_compute_pipeline_state(&self.moe_sort_mma16_b1024);
         enc.set_bytes(0, 16, ps_args.as_ptr().cast());
@@ -678,7 +688,7 @@ impl MoePipelines {
         desc_rel_off: u64,
         ind_rel_off: u64,
     ) {
-        debug_assert!(args.top_k == 8 && moe_grp.length() >= MOE_GRP_B1024_BYTES);
+        debug_assert!(args.top_k == 8 && moe_grp.length() >= MOE_GRP_B2048_BYTES);
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct SplitGuArgs {
@@ -713,13 +723,13 @@ impl MoePipelines {
         enc.set_buffer(1, Some(w_gate.0), w_gate.1);
         enc.set_buffer(2, Some(w_up.0), w_up.1);
         enc.set_buffer(3, Some(mixed_f16.0), mixed_f16.1);
-        enc.set_buffer(4, Some(moe_grp), MOE_GRP_B1024_OFF + desc_rel_off);
-        enc.set_buffer(5, Some(moe_grp), MOE_GRP_B1024_OFF + MOE_GRP_B1024_PKS_OFF);
+        enc.set_buffer(4, Some(moe_grp), MOE_GRP_B2048_OFF + desc_rel_off);
+        enc.set_buffer(5, Some(moe_grp), MOE_GRP_B2048_OFF + MOE_GRP_B2048_PKS_OFF);
         enc.set_buffer(6, Some(moe_mid_f16.0), moe_mid_f16.1);
         enc.set_buffer(7, Some(lut_buf), 0);
         enc.dispatch_thread_groups_indirect(
             moe_grp,
-            MOE_GRP_B1024_OFF + ind_rel_off,
+            MOE_GRP_B2048_OFF + ind_rel_off,
             MTLSize::new(128, 1, 1),
         );
     }
@@ -747,11 +757,11 @@ impl MoePipelines {
             moe_mid_f16,
             tile32,
             0,
-            MOE_GRP_B1024_IND_GU_OFF,
+            MOE_GRP_B2048_IND_GU_OFF,
         );
     }
 
-    /// Stage-3n: Dispatches `h16_32x16` (`tile16x32=false`) or `h16_16x32` (`tile16x32=true`) MoE DN indirectly.
+    /// Stage-3n: Dispatches `h16_32x16` (`tile16x32=false`) or chip-specialized `32x32`/`64x32` (`tile16x32=true`) MoE DN indirectly.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_dn_h16_indirect_ex(
         &self,
@@ -766,7 +776,7 @@ impl MoePipelines {
         desc_rel_off: u64,
         ind_rel_off: u64,
     ) {
-        debug_assert!(args.top_k == 8 && moe_grp.length() >= MOE_GRP_B1024_BYTES);
+        debug_assert!(args.top_k == 8 && moe_grp.length() >= MOE_GRP_B2048_BYTES);
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct SplitDnArgs {
@@ -783,12 +793,38 @@ impl MoePipelines {
             _pad: 0,
             expert_bytes: args.expert_bytes,
         };
-        let (pso, lut_buf) = match (tile16x32, args.dtype) {
-            (false, 16) => (&self.dn_iq2_xxs_h16_32x16, &self.iq2xxs_lut_u4_buf),
-            (false, 17) => (&self.dn_iq2_xs_h16_32x16, &self.iq2xs_lut_u4_buf),
-            (true, 16) => (&self.dn_iq2_xxs_h16_16x32, &self.iq2xxs_lut_u4_buf),
-            (true, 17) => (&self.dn_iq2_xs_h16_16x32, &self.iq2xs_lut_u4_buf),
-            (_, other) => panic!("unsupported dn_h16 dtype {other}"),
+        let (pso, lut_buf, eff_ind_off, tpg) = match (tile16x32, self.chip_profile, args.dtype) {
+            (false, _, 16) => (
+                &self.dn_iq2_xxs_h16_32x16,
+                &self.iq2xxs_lut_u4_buf,
+                ind_rel_off,
+                128u64,
+            ),
+            (false, _, 17) => (
+                &self.dn_iq2_xs_h16_32x16,
+                &self.iq2xs_lut_u4_buf,
+                ind_rel_off,
+                128u64,
+            ),
+            (true, crate::ChipProfile::M2Max38c, 16) => (
+                &self.dn_iq2_xxs_h16_32x32,
+                &self.iq2xxs_lut_u4_buf,
+                MOE_GRP_B2048_IND_DN32_OFF,
+                128u64,
+            ),
+            (true, _, 16) => (
+                &self.dn_iq2_xxs_h16_64x32,
+                &self.iq2xxs_lut_u4_buf,
+                MOE_GRP_B2048_IND_DN64_OFF,
+                256u64,
+            ),
+            (true, _, 17) => (
+                &self.dn_iq2_xs_h16_64x32,
+                &self.iq2xs_lut_u4_buf,
+                MOE_GRP_B2048_IND_DN64_OFF,
+                256u64,
+            ),
+            (_, _, other) => panic!("unsupported dn_h16 dtype {other}"),
         };
         enc.set_compute_pipeline_state(pso);
         enc.set_bytes(
@@ -798,15 +834,15 @@ impl MoePipelines {
         );
         enc.set_buffer(1, Some(w_down.0), w_down.1);
         enc.set_buffer(2, Some(moe_mid_f16.0), moe_mid_f16.1);
-        enc.set_buffer(3, Some(moe_grp), MOE_GRP_B1024_OFF + desc_rel_off);
-        enc.set_buffer(4, Some(moe_grp), MOE_GRP_B1024_OFF + MOE_GRP_B1024_PKS_OFF);
+        enc.set_buffer(3, Some(moe_grp), MOE_GRP_B2048_OFF + desc_rel_off);
+        enc.set_buffer(4, Some(moe_grp), MOE_GRP_B2048_OFF + MOE_GRP_B2048_PKS_OFF);
         enc.set_buffer(5, Some(exp_w.0), exp_w.1);
         enc.set_buffer(6, Some(part_out.0), part_out.1);
         enc.set_buffer(7, Some(lut_buf), 0);
         enc.dispatch_thread_groups_indirect(
             moe_grp,
-            MOE_GRP_B1024_OFF + ind_rel_off,
-            MTLSize::new(128, 1, 1),
+            MOE_GRP_B2048_OFF + eff_ind_off,
+            MTLSize::new(tpg, 1, 1),
         );
     }
 
@@ -833,7 +869,7 @@ impl MoePipelines {
             part_out,
             tile32,
             0,
-            MOE_GRP_B1024_IND_DN_OFF,
+            MOE_GRP_B2048_IND_DN_OFF,
         );
     }
 
@@ -3985,7 +4021,7 @@ mod tests {
         let dev = ctx.device();
         let moe = ctx.moe();
         let opts = MTLResourceOptions::StorageModeShared;
-        let grp = dev.new_buffer(MOE_GRP_B1024_BYTES, opts);
+        let grp = dev.new_buffer(MOE_GRP_B2048_BYTES, opts);
 
         for &nt in &[129usize, 256, 512, 1024, 2048] {
             let mut rng: u64 = 0x1234_5678_9abc_def0u64 ^ (nt as u64);
@@ -4038,7 +4074,7 @@ mod tests {
                     let base = grp
                         .contents()
                         .cast::<u32>()
-                        .add((MOE_GRP_B1024_OFF / 4) as usize);
+                        .add((MOE_GRP_B2048_OFF / 4) as usize);
                     let ind_gu = std::slice::from_raw_parts(base.add(10240), 4);
                     let ind_dn = std::slice::from_raw_parts(base.add(10244), 4);
                     let td = ref_descs.len() as u32;
@@ -4123,8 +4159,9 @@ mod tests {
             ("gu_iq2_xxs_16x32", &moe.gu_iq2_xxs_h16_16x32),
             ("gu_iq1_s_16x32", &moe.gu_iq1_s_h16_16x32),
             ("gu_iq1_m_16x32", &moe.gu_iq1_m_h16_16x32),
-            ("dn_iq2_xxs_16x32", &moe.dn_iq2_xxs_h16_16x32),
-            ("dn_iq2_xs_16x32", &moe.dn_iq2_xs_h16_16x32),
+            ("dn_iq2_xxs_32x32", &moe.dn_iq2_xxs_h16_32x32),
+            ("dn_iq2_xxs_64x32", &moe.dn_iq2_xxs_h16_64x32),
+            ("dn_iq2_xs_64x32", &moe.dn_iq2_xs_h16_64x32),
         ] {
             let max_tg = pso.max_total_threads_per_threadgroup();
             let sram = pso.static_threadgroup_memory_length();
@@ -4201,7 +4238,7 @@ mod tests {
             opts,
         );
         let x_f16_buf = dev.new_buffer((mixed_f32.len() * 2) as u64, opts);
-        let grp_buf = dev.new_buffer(MOE_GRP_B1024_BYTES, opts);
+        let grp_buf = dev.new_buffer(MOE_GRP_B2048_BYTES, opts);
         let mid_f32_buf = dev.new_buffer((nt * top_k * n_ff * 4) as u64, opts);
         let mid_f16_buf = dev.new_buffer((nt * top_k * n_ff * 2) as u64, opts);
         let mid_in_f32 = dev.new_buffer_with_data(
@@ -4297,7 +4334,7 @@ mod tests {
                         (&mid_f16_buf, 0),
                         true,
                         0,
-                        MOE_GRP_B1024_IND_GU_OFF,
+                        MOE_GRP_B2048_IND_GU_OFF,
                     );
                     moe.encode_gu_h16_indirect_ex(
                         enc,
@@ -4308,8 +4345,8 @@ mod tests {
                         &grp_buf,
                         (&mid_f16_buf, 0),
                         false,
-                        MOE_GRP_B1024_DESCS_SM_OFF,
-                        MOE_GRP_B1024_IND_GU_SM_OFF,
+                        MOE_GRP_B2048_DESCS_SM_OFF,
+                        MOE_GRP_B2048_IND_GU_SM_OFF,
                     );
                 } else {
                     moe.encode_gu_h16_32x16_indirect(
@@ -4332,14 +4369,28 @@ mod tests {
                         mid_f32_buf.contents().cast::<f32>(),
                         nt * top_k * n_ff,
                     );
-                    let got_h = std::slice::from_raw_parts(
+                    let got_sorted_h = std::slice::from_raw_parts(
                         mid_f16_buf.contents().cast::<u16>(),
                         nt * top_k * n_ff,
                     );
-                    let got_s: Vec<f32> = got_h
-                        .iter()
-                        .map(|&h| evon_core::ops::f16_to_f32(h))
-                        .collect();
+                    let pks_s = std::slice::from_raw_parts(
+                        grp_buf
+                            .contents()
+                            .cast::<u32>()
+                            .add(((MOE_GRP_B2048_OFF + MOE_GRP_B2048_PKS_OFF) / 4) as usize),
+                        nt * top_k,
+                    );
+                    let mut got_s = vec![0.0f32; nt * top_k * n_ff];
+                    for (mi, &pk) in pks_s.iter().enumerate() {
+                        let t = (pk >> 8) as usize;
+                        let s = (pk & 0xFF) as usize;
+                        let dst_off = (t * top_k + s) * n_ff;
+                        let src_off = mi * n_ff;
+                        for r in 0..n_ff {
+                            got_s[dst_off + r] =
+                                evon_core::ops::f16_to_f32(got_sorted_h[src_off + r]);
+                        }
+                    }
                     let r = rms_err(ref_s, &got_s, &format!("GU dt={dt} mode={mode}"));
                     eprintln!("  GU dt={dt} mode={mode}: rel_rms={r:.3e}");
                     assert!(r < 5e-3, "GU dt={dt} mode={mode} rms={r:.3e} >= 5e-3");
@@ -4363,7 +4414,47 @@ mod tests {
                 expert_bytes: exp_bytes,
             };
 
+            let mid_sorted_f16 = dev.new_buffer((nt * top_k * n_ff * 2) as u64, opts);
             for mode in [0u32, 1u32, 2u32] {
+                let cb_sort = ctx.queue().new_command_buffer();
+                let enc_sort = cb_sort.new_compute_command_encoder();
+                moe.encode_sort_mma16_b1024_mode(
+                    enc_sort,
+                    (&ids_buf, 0),
+                    &grp_buf,
+                    nt as u32,
+                    8,
+                    256,
+                    mode,
+                );
+                enc_sort.end_encoding();
+                cb_sort.commit();
+                cb_sort.wait_until_completed();
+                unsafe {
+                    let pks_s = std::slice::from_raw_parts(
+                        grp_buf
+                            .contents()
+                            .cast::<u32>()
+                            .add(((MOE_GRP_B2048_OFF + MOE_GRP_B2048_PKS_OFF) / 4) as usize),
+                        nt * top_k,
+                    );
+                    let src_h = std::slice::from_raw_parts(
+                        mid_in_f16.contents().cast::<u16>(),
+                        nt * top_k * n_ff,
+                    );
+                    let dst_h = std::slice::from_raw_parts_mut(
+                        mid_sorted_f16.contents().cast::<u16>(),
+                        nt * top_k * n_ff,
+                    );
+                    for (mi, &pk) in pks_s.iter().enumerate() {
+                        let t = (pk >> 8) as usize;
+                        let s = (pk & 0xFF) as usize;
+                        let src_off = (t * top_k + s) * n_ff;
+                        let dst_off = mi * n_ff;
+                        dst_h[dst_off..dst_off + n_ff]
+                            .copy_from_slice(&src_h[src_off..src_off + n_ff]);
+                    }
+                }
                 let cb = ctx.queue().new_command_buffer();
                 let enc = cb.new_compute_command_encoder();
                 moe.encode_down_merge_batch(
@@ -4379,47 +4470,37 @@ mod tests {
                     64,
                     128,
                 );
-                moe.encode_sort_mma16_b1024_mode(
-                    enc,
-                    (&ids_buf, 0),
-                    &grp_buf,
-                    nt as u32,
-                    8,
-                    256,
-                    mode,
-                );
-                enc.memory_barrier_with_resources(&[&grp_buf]);
                 if mode == 2 {
                     moe.encode_dn_h16_indirect_ex(
                         enc,
                         &dn_args,
                         (&wd, 0),
-                        (&mid_in_f16, 0),
+                        (&mid_sorted_f16, 0),
                         (&ew_buf, 0),
                         &grp_buf,
                         (&part_buf, 0),
                         true,
                         0,
-                        MOE_GRP_B1024_IND_DN_OFF,
+                        MOE_GRP_B2048_IND_DN_OFF,
                     );
                     moe.encode_dn_h16_indirect_ex(
                         enc,
                         &dn_args,
                         (&wd, 0),
-                        (&mid_in_f16, 0),
+                        (&mid_sorted_f16, 0),
                         (&ew_buf, 0),
                         &grp_buf,
                         (&part_buf, 0),
                         false,
-                        MOE_GRP_B1024_DESCS_SM_OFF,
-                        MOE_GRP_B1024_IND_DN_SM_OFF,
+                        MOE_GRP_B2048_DESCS_SM_OFF,
+                        MOE_GRP_B2048_IND_DN_SM_OFF,
                     );
                 } else {
                     moe.encode_dn_h16_32x16_indirect(
                         enc,
                         &dn_args,
                         (&wd, 0),
-                        (&mid_in_f16, 0),
+                        (&mid_sorted_f16, 0),
                         (&ew_buf, 0),
                         &grp_buf,
                         (&part_buf, 0),
@@ -4610,6 +4691,7 @@ pub fn iq2_algsgn_gu_cfg_for(
     Some(base)
 }
 
+#[cfg(target_os = "macos")]
 fn build_iq1s_lut_h4_buf(device: &DeviceRef) -> metal::Buffer {
     let mut table = Vec::<u16>::with_capacity(2048 * 8);
     for &g in &evon_core::iq_tables::IQ1S_GRID_GPU {

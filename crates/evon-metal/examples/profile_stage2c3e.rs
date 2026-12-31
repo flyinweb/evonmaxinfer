@@ -9,7 +9,7 @@ fn main() {
     use evon_core::{DType, QsaKvMode};
     use evon_gguf::{GgufFile, Qwen4GgufMeta};
     use evon_metal::batch::{
-        qsa_grouped_n_splits, EvbGdnConvSsmArgs, EvbHcDownArgs, EvbHcNormArgs, EvbHcUpArgs,
+        qsa_grouped_n_splits_chip, EvbGdnConvSsmArgs, EvbHcDownArgs, EvbHcNormArgs, EvbHcUpArgs,
         EvbRouteTop8Args, EvbRouterShexpArgs,
     };
     use evon_metal::{
@@ -855,7 +855,7 @@ fn main() {
                     let max_tail = max_n_kv - max_n_pool * kpool;
                     let max_n_sel =
                         (n_top_pool.min(max_n_pool) * kpool + max_tail).div_ceil(32) * 32;
-                    let n_splits = qsa_grouped_n_splits(c_len, max_n_sel);
+                    let n_splits = qsa_grouped_n_splits_chip(ctx.chip_profile(), c_len, max_n_sel);
                     let attn_args = QsaAttnBatchArgs {
                         max_ctx: max_ctx as u32,
                         n_head: 16,
