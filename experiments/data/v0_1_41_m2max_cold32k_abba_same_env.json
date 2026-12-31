@@ -1,0 +1,51 @@
+{
+  "suite": "cold32k_abba_same_env_m2max",
+  "baseline_version": "v0.1.40",
+  "candidate_version": "v0.1.41",
+  "kind": "agent",
+  "gpu_util_pre_pct": 7,
+  "ambient_ext_cpu_override": 1500.0,
+  "runs": [
+    {
+      "label": "v0140_ab_A",
+      "cold_s": 47.0824,
+      "grade_ok": true,
+      "cached": 0,
+      "active_core_gib": 10.6409,
+      "swap_delta_mb": 0.0,
+      "gpu_util_post_pct": 98
+    },
+    {
+      "label": "v0141_ab_B",
+      "cold_s": 46.9893,
+      "grade_ok": true,
+      "cached": 0,
+      "active_core_gib": 10.6567,
+      "swap_delta_mb": 0.0,
+      "gpu_util_post_pct": 98
+    },
+    {
+      "label": "v0141_ba_B",
+      "cold_s": 47.2724,
+      "grade_ok": true,
+      "cached": 0,
+      "active_core_gib": 10.6549,
+      "swap_delta_mb": 0.0,
+      "gpu_util_post_pct": 98
+    },
+    {
+      "label": "v0140_ba_A",
+      "cold_s": 47.0138,
+      "grade_ok": true,
+      "cached": 0,
+      "active_core_gib": 10.6429,
+      "swap_delta_mb": 0.0,
+      "gpu_util_post_pct": 98
+    }
+  ],
+  "v0140_mean_s": 47.048,
+  "v0141_mean_s": 47.131,
+  "delta_s": 0.083,
+  "delta_pct": 0.176,
+  "within_3pct": true
+}

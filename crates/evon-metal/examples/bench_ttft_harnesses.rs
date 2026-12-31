@@ -241,18 +241,15 @@ fn main() {
         .map(|c| {
             let prompt = render_cart_prefix(c);
             let tokens = engine.tokenizer.encode(&prompt, true);
-            WarmupPrefixSpec {
-                name: c["id"].as_str().unwrap().to_string(),
-                tokens,
-            }
+            WarmupPrefixSpec::simple(c["id"].as_str().unwrap(), tokens)
         })
         .collect();
-    specs.push(WarmupPrefixSpec {
-        name: "custom-mcp-agent".into(),
-        tokens: engine
+    specs.push(WarmupPrefixSpec::simple(
+        "custom-mcp-agent",
+        engine
             .tokenizer
             .encode(&render_cart_prefix(&custom_cart), true),
-    });
+    ));
 
     let t_warm = Instant::now();
     let warm_reports = engine.warmup_prefixes(&specs).expect("warmup_prefixes");

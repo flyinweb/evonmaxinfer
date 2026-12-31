@@ -2,10 +2,16 @@
 
 pub mod paged;
 pub mod q4;
+pub mod radix;
 pub mod snapshot;
 
 pub use paged::{PagedKvPool, PAGE_TOKENS, QSA_MTP_KV_BYTES_PER_TOKEN, RECURRENT_SLOT_BYTES};
 pub use q4::{pack_q4_0_block, unpack_q4_0_block, BlockQ4_0, Q4_0_BLOCK_SIZE};
+pub use radix::{
+    marconi_utility_score, DivergenceDiag, HiRadixTree, HotRamSgaCache, SgaManifestEntry,
+    SgaRadixManifest, SgaTier, SgaTierStats, HIRADIX_ALIGN_TOKENS, MAX_HIRADIX_PATHS,
+    MAX_HIRADIX_PATH_TOKENS, SGA_RADIX_MANIFEST_FILENAME,
+};
 pub use snapshot::{
     canonical_scope_tag, checkpoint_fixed_state_bytes, compute_model_fingerprint,
     expected_v2_payload_bytes, hash_tokens_u64, kv_elem_bytes_for_tag, read_v2_header_and_tokens,

@@ -246,14 +246,22 @@ pub fn validate_and_build_policy(
         });
     }
     if input.max_slots == 1 && input.hot_ram_mib > 0 {
-        return Err(PolicyRejection {
-            code: "hot_ram_tier_read_only_zero_in_disk_mode",
-            message: format!(
-                "--ttft-hot-mib {} is unsupported in single-slot disk-backed mode (hot RAM tier is fixed at 0 B)",
-                input.hot_ram_mib
-            ),
-            safe_fallback: Some(serde_json::json!({ "ttft_hot_mib": 0 })),
-        });
+        let host_supports_hot = input.host_ram_bytes >= MIN_HOST_RAM_FOR_MULTISLOT_PRESETS_BYTES;
+        let max_hot_mib = 1024u64;
+        let projected_gib = input.shard1_gib + (input.hot_ram_mib as f64 / 1024.0);
+        if !host_supports_hot
+            || input.hot_ram_mib > max_hot_mib
+            || projected_gib > input.max_active_core_gib - 1.0
+        {
+            return Err(PolicyRejection {
+                code: "hot_ram_tier_read_only_zero_in_disk_mode",
+                message: format!(
+                    "--ttft-hot-mib {} is unsupported in single-slot disk-backed mode (requires >= 24 GiB RAM and <= {} MiB within active-core budget)",
+                    input.hot_ram_mib, max_hot_mib
+                ),
+                safe_fallback: Some(serde_json::json!({ "ttft_hot_mib": 0 })),
+            });
+        }
     }
     if input.metal_limit_mib > 0 && input.metal_limit_mib < MIN_METAL_LIMIT_MIB {
         return Err(PolicyRejection {
@@ -332,20 +340,26 @@ pub fn validate_and_build_policy(
             restart_required: true,
         },
     );
+    let hot_read_only = input.max_slots == 1
+        && (input.host_ram_bytes < MIN_HOST_RAM_FOR_MULTISLOT_PRESETS_BYTES
+            || input.hot_ram_mib == 0);
     controls.insert(
         "ttft_hot_mib".into(),
         PolicyControlMeta {
             unit: "mib".into(),
-            read_only: input.max_slots == 1,
+            read_only: hot_read_only,
             min: 0,
-            max: if input.max_slots == 1 { 0 } else { 2048 },
-            effective: if input.max_slots == 1 {
+            max: if input.host_ram_bytes < MIN_HOST_RAM_FOR_MULTISLOT_PRESETS_BYTES {
                 0
+            } else if input.max_slots == 1 {
+                1024
             } else {
-                input.hot_ram_mib
+                2048
             },
+            effective: input.hot_ram_mib,
             automatic_rule:
-                "0 MiB in single-slot disk-backed mode; shared PagedKvPool in multi-slot".into(),
+                "0 MiB on <24 GiB hosts (disk-backed); opt-in 1..=1024 MiB L2 Hot-RAM SGA on >=24 GiB"
+                    .into(),
             restart_required: true,
         },
     );
@@ -399,16 +413,18 @@ pub fn validate_and_build_policy(
         max_ssd_bytes: input.max_ssd_bytes,
         max_ssd_mib: input.max_ssd_bytes / (1024 * 1024),
         mandatory_pinned_presets: input.mandatory_pinned_presets,
-        hot_ram_budget_bytes: if input.max_slots == 1 {
+        hot_ram_budget_bytes: if hot_read_only {
             0
         } else {
             input.hot_ram_mib * 1024 * 1024
         },
-        hot_ram_budget_read_only: input.max_slots == 1,
-        hot_ram_mode: if input.max_slots == 1 {
-            "disabled_disk_backed_evonsnap_v2".into()
-        } else {
+        hot_ram_budget_read_only: hot_read_only,
+        hot_ram_mode: if input.max_slots > 1 {
             "shared_paged_kv_pool_with_evonsnap_v2".into()
+        } else if input.hot_ram_mib > 0 && !hot_read_only {
+            "sga_hot_ram_pool_with_evonsnap_v2".into()
+        } else {
+            "disabled_disk_backed_evonsnap_v2".into()
         },
         metal_limit_mib: input.metal_limit_mib,
         metal_limit_mode: if input.metal_limit_mib == 0 {

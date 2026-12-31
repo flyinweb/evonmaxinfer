@@ -16,7 +16,7 @@ cargo test -p evon-server --test lts_evonwork_contract --locked
 
 - Repository index for LLMs: [`llms.txt`](./llms.txt)
 - System design & ADRs: [`ARCHITECTURE.md`](./ARCHITECTURE.md)
-- Open `< 2 s` TTFT framework: [`docs/TTFT_FRAMEWORK.md`](./docs/TTFT_FRAMEWORK.md)
+- Open `< 2 s` TTFT framework & client integration guide: [`docs/TTFT_INTEGRATION_GUIDE.md`](./docs/TTFT_INTEGRATION_GUIDE.md) · [`docs/TTFT_FRAMEWORK.md`](./docs/TTFT_FRAMEWORK.md)
 - Self-hosted CI/CD runners & security: [`docs/CICD_MIGRATION.md`](./docs/CICD_MIGRATION.md)
 - Release changelog: [`CHANGELOG.md`](./CHANGELOG.md)
 - Machine-readable experiment index: [`experiments/manifest.json`](./experiments/manifest.json)

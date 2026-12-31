@@ -19,6 +19,27 @@ pub struct FunctionDefinition {
     pub strict: Option<bool>,
 }
 
+/// Anthropic-compatible explicit prefix-cache breakpoint hint (`<= 4` per request).
+///
+/// Stripped from rendered tool JSON (`canonical_tool_json`) so declaring or moving a breakpoint
+/// never alters prompt tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheControlSpec {
+    /// Breakpoint type (`"ephemeral"`).
+    #[serde(default = "default_ephemeral_type")]
+    pub r#type: String,
+    /// Optional visibility scope (`"public"` or `"tenant"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Optional target Oracle SGA tier (`"keep"` or `"default"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+}
+
+fn default_ephemeral_type() -> String {
+    "ephemeral".to_string()
+}
+
 /// OpenAI tool wrapper (`{"type": "function", "function": {...}}`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDefinition {
@@ -26,6 +47,9 @@ pub struct ToolDefinition {
     pub r#type: String,
     /// Function schema definition.
     pub function: FunctionDefinition,
+    /// Optional explicit prefix-cache breakpoint (never serialized into rendered `<tools>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControlSpec>,
 }
 
 /// Named tool selector used in [`ToolChoice::Named`].
@@ -196,6 +220,9 @@ pub struct CompletionMessage {
     /// Optional sender/tool name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional explicit prefix-cache breakpoint on this message boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControlSpec>,
 }
 
 /// OpenAI-compatible `/v1/chat/completions` request payload.
@@ -211,6 +238,10 @@ pub struct ChatCompletionRequest {
     /// Tool selection policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    /// Optional Manus "Mask, Don't Remove" allowed tool-name subset enforced at decode time
+    /// without mutating the cached `<tools>` prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<Vec<String>>,
     /// Allow multiple tool calls in a single assistant turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
@@ -320,6 +351,15 @@ pub struct RequestProvenance {
     pub decode_ms: Option<f64>,
     /// Decode throughput in tokens per second (`null` if unavailable).
     pub decode_tok_s: Option<f64>,
+    /// Cache tier that served the prefix hit (`"L1_SLOT"`, `"L2_HOT_RAM"`, `"SGA_KEEP"`, `"SGA_DEFAULT"`, `"PGA"`, `"MISS"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_tier: Option<String>,
+    /// First token index where prompt diverged from nearest `SGA_KEEP`/`SGA_DEFAULT` entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diverged_at_token: Option<usize>,
+    /// Nearest visible `SGA_KEEP`/`SGA_DEFAULT` candidate ID/label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_candidate_id: Option<String>,
 }
 
 /// Prompt prefix-cache breakdown matching OpenAI's `usage.prompt_tokens_details`.
@@ -459,6 +499,15 @@ pub struct TtftWarmupRequest {
     /// Optional pre-rendered raw prompt text (overrides `messages`/`tools` if non-empty).
     #[serde(default)]
     pub raw_prompt: Option<String>,
+    /// Keep final message open (omit trailing `<|im_end|>\n`) for dynamic trailing suffixes.
+    #[serde(default)]
+    pub open_last_message: bool,
+    /// Optional scope (`"public"` or `"tenant"`).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Optional target Oracle SGA tier (`"keep"` or `"default"`).
+    #[serde(default)]
+    pub tier: Option<String>,
 }
 
 /// Status response returned by `GET /v1/ttft/status`.
@@ -508,6 +557,18 @@ pub struct TtftStatusResponse {
     /// Effective validated memory & cache policy (`Issue #43`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<crate::policy::EffectiveMemoryPolicy>,
+    /// Dynamic TTFT pack schema version (`"evonwork-ttft-packs-v1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_schema_version: Option<String>,
+    /// Stable list of configured built-in & file-loaded cartridge IDs (e.g. `evonwork-desktop-standard-40-low`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cartridge_ids: Vec<String>,
+    /// Verified fixture SHA-256 digests keyed by cartridge ID (for drift detection by clients).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cartridge_fixture_sha256: std::collections::BTreeMap<String, String>,
+    /// Oracle 4-zone SGA/PGA entry and byte breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sga_tiers: Option<evon_kv::SgaTierStats>,
 }
 
 /// Non-blocking snapshot of live Metal, KV, recurrent, and prefix memory (`Issue #41`).
@@ -565,4 +626,7 @@ pub struct LiveDiagnosticsSnapshot {
     pub pinned_cartridges: usize,
     /// Whether engine uses paged multi-slot KV pool.
     pub paged_kv_mode: bool,
+    /// Oracle 4-zone SGA/PGA breakdown (`Keep`, `Default`, `Recycle`, `Pga`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sga_tiers: Option<evon_kv::SgaTierStats>,
 }

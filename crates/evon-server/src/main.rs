@@ -68,9 +68,20 @@ struct Args {
         env = "EVON_TTFT_PRESETS"
     )]
     ttft_presets: String,
-    /// Optional declarative JSON manifest declaring custom TTFT cartridges.
+    /// Optional repeatable declarative JSON manifests declaring custom TTFT cartridges.
     #[arg(long, env = "EVON_TTFT_CONFIG")]
-    ttft_config: Option<PathBuf>,
+    ttft_config: Vec<PathBuf>,
+    /// Optional dynamic TTFT pack directory scanned for `*.json` manifests and `*.rhai` plugins.
+    #[arg(long, env = "EVON_TTFT_PACK_DIR")]
+    ttft_pack_dir: Option<PathBuf>,
+    /// Load built-in starter cartridge data alongside stateless adapters (`false` = BYO packs only).
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        env = "EVON_TTFT_BUILTIN_CARTRIDGES"
+    )]
+    ttft_builtin_cartridges: bool,
     /// Disable eager startup cartridge pre-compilation (keeps NVMe index/auto-anchors).
     #[arg(long, default_value_t = false, env = "EVON_NO_TTFT_WARMUP")]
     no_ttft_warmup: bool,
@@ -233,9 +244,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ttft_cfg = TtftConfig {
         enabled_presets,
-        manifest_path: args.ttft_config.clone(),
+        manifest_path: None,
+        manifest_paths: args.ttft_config.clone(),
+        pack_dir: args.ttft_pack_dir.clone(),
+        builtin_cartridges: args.ttft_builtin_cartridges,
         cache_dir,
         max_ssd_bytes,
+        hot_ram_budget_bytes: policy.hot_ram_budget_bytes,
         eager_warmup: !args.no_ttft_warmup,
     };
     let ttft = Arc::new(TtftFramework::from_config(ttft_cfg)?);
@@ -261,8 +276,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "ttft": {
                 "enabled_presets": ttft.config().enabled_presets,
                 "eager_warmup": ttft.config().eager_warmup,
+                "builtin_cartridges": ttft.config().builtin_cartridges,
+                "pack_dir_configured": ttft.config().pack_dir.is_some(),
+                "hot_ram_budget_bytes": ttft.config().hot_ram_budget_bytes,
                 "max_ssd_bytes": ttft.config().max_ssd_bytes,
                 "configured_cartridges": ttft.startup_cartridges().len(),
+                "cartridge_ids": ttft.startup_cartridges_all().into_iter().map(|c| c.id).collect::<Vec<_>>(),
             },
             "policy": policy,
             "execution_plan": execution_plan,

@@ -1,0 +1,25 @@
+{
+  "completion_tokens": 7,
+  "decode_tok_s": 31.45536091094725,
+  "kv_mode": "HadamardQ4_0",
+  "load_s": 0.252197041,
+  "max_ctx": 82944,
+  "memory": {
+    "active_core_gib": 11.029519937932491,
+    "active_core_limit_gib": 12.0,
+    "phys_footprint_gib": 1.5940416380763054,
+    "shard1_gib": 9.435478299856186,
+    "swap_delta_mb": 0.0
+  },
+  "mtp_accepted": 5,
+  "mtp_drafted": 5,
+  "needle_depth_fraction": 0.5,
+  "needle_expected": "91847",
+  "needle_found": true,
+  "output_text": "**91847**",
+  "passed": true,
+  "prefill_tok_s": 344.0957566137495,
+  "prompt_tokens": 72890,
+  "stage": "v0.1.41_m1pro16g_longctx_64k",
+  "ttft_ms": 211830.56925
+}

@@ -233,6 +233,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/requests/{id}/provenance", get(request_provenance))
         .route("/v1/ttft/status", get(ttft_status))
         .route("/v1/ttft/warmup", post(ttft_warmup))
+        .route("/v1/ttft/packs", get(ttft_list_packs))
+        .route(
+            "/v1/ttft/packs/{id}",
+            get(ttft_get_pack)
+                .put(ttft_put_pack)
+                .delete(ttft_delete_pack),
+        )
         .route("/v1/policy", get(memory_policy))
         .route("/v1/execution-plans", get(execution_plans))
         .route("/v1/chat/completions", post(chat_completions))
@@ -453,10 +460,19 @@ async fn nano_diagnostics(
         "availability": {
             "live_metal": if native_live { "live" } else { "unavailable_non_native_backend" },
             "kv_valid": if kv_valid.is_some() { "live" } else { "unavailable_non_native_backend" },
-            "hot_prefix_ram": if max_slots == 1 { "disabled_disk_backed" } else { "shared_paged_kv_pool" },
+            "hot_prefix_ram": if max_slots > 1 {
+                "shared_paged_kv_pool"
+            } else if state.policy.hot_ram_budget_bytes > 0 {
+                "sga_hot_ram_pool"
+            } else {
+                "disabled_disk_backed"
+            },
             "resident_slots": if resident_slots.is_some() { "live" } else { "unavailable_non_native_backend" },
             "active_generating_slots": if active_gen_slots.is_some() { "live" } else { "unavailable_non_native_backend" },
         },
+        "pack_schema_version": crate::ttft_packs::TTFT_PACK_SCHEMA_VERSION,
+        "cartridge_ids": state.ttft.startup_cartridges_all().into_iter().map(|c| c.id).collect::<Vec<_>>(),
+        "sga_tiers": live.as_ref().and_then(|d| d.sga_tiers.clone()),
         "memory_overlaps": {
             "metal_allocated_includes_engine_buffers": true,
             "mapped_weights_is_zero_copy_mmap": true,
@@ -543,15 +559,17 @@ async fn ttft_status(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ServerError> {
     let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let live = state.backend.live_diagnostics().await;
     let (nvme_entries, pinned, nvme_bytes, max_ssd_bytes) =
         state.backend.prefix_cache_stats().await;
-    let snap = state.ttft.status_snapshot_with_policy(
+    let mut snap = state.ttft.status_snapshot_with_policy(
         nvme_entries,
         pinned,
         nvme_bytes,
         max_ssd_bytes,
         &state.policy,
     );
+    snap.sga_tiers = live.and_then(|d| d.sga_tiers);
     Ok(Json(
         serde_json::to_value(snap).map_err(|e| ServerError::Backend(e.to_string()))?,
     ))
@@ -562,17 +580,234 @@ async fn ttft_warmup(
     headers: HeaderMap,
     Json(req): Json<TtftWarmupRequest>,
 ) -> Result<Json<Value>, ServerError> {
-    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let caller = state.key_store.authenticate(auth_header(&headers))?;
     let id = req.id.clone();
+    let req_scope = req.scope.clone();
+    let req_tier = req.tier.clone();
     let spec = CartridgeSpec::from_warmup_request(req);
-    let (cached_tokens, source, elapsed_ms, file_bytes) =
-        state.backend.warmup_cartridge(spec).await?;
+    let effective_scope = if caller.role == crate::auth::KeyRole::User {
+        scoped_cache_key(&caller, None, req_scope.as_deref().or(Some(&id)))
+    } else if req_scope.as_deref() == Some("tenant") {
+        scoped_cache_key(&caller, None, Some(&id))
+    } else {
+        None
+    };
+    let tier = req_tier
+        .as_deref()
+        .map(evon_kv::SgaTier::from_label)
+        .unwrap_or(evon_kv::SgaTier::Keep);
+    let (cached_tokens, source, elapsed_ms, file_bytes, _preempted) = state
+        .backend
+        .warmup_pack(spec, effective_scope, tier, id.clone(), 1, false)
+        .await?;
     Ok(Json(json!({
         "id": id,
         "cached_tokens": cached_tokens,
         "source": source,
         "elapsed_ms": elapsed_ms,
         "file_bytes": file_bytes,
+    })))
+}
+
+async fn ttft_list_packs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let packs = state.ttft.packs().list();
+    Ok(Json(json!({
+        "schema_version": crate::ttft_packs::TTFT_PACK_SCHEMA_VERSION,
+        "packs": packs,
+    })))
+}
+
+async fn ttft_get_pack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let rec = state
+        .ttft
+        .packs()
+        .get(&id)
+        .ok_or_else(|| ServerError::NotFound(format!("ttft pack '{id}' not found")))?;
+    Ok(Json(
+        serde_json::to_value(rec).map_err(|e| ServerError::Backend(e.to_string()))?,
+    ))
+}
+
+async fn ttft_put_pack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<crate::ttft_packs::TtftPackPutRequest>,
+) -> Result<Response, ServerError> {
+    let caller = state.key_store.authenticate(auth_header(&headers))?;
+    if !crate::ttft_packs::is_valid_pack_id(&id) {
+        return Err(ServerError::BadRequest(format!("invalid pack id '{id}'")));
+    }
+    let has_script = req.normalizer_rhai.is_some();
+    let compiled_script = if let Some(ref src) = req.normalizer_rhai {
+        let _admin = state.key_store.require_admin(auth_header(&headers))?;
+        Some(
+            crate::ttft_script::TtftNormalizerScript::compile(&id, src)
+                .map_err(|e| ServerError::BadRequest(format!("invalid normalizer_rhai: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    let want_public = caller.role != crate::auth::KeyRole::User
+        && req.scope.as_deref().unwrap_or("public") == "public";
+    let scope_label = if want_public {
+        "public".to_string()
+    } else {
+        scoped_cache_key(&caller, None, Some(&id)).unwrap_or_else(|| format!("tenant:{id}"))
+    };
+    let effective_scope = (!want_public).then(|| scope_label.clone());
+    let tier = match req.tier.as_deref() {
+        Some(t) => evon_kv::SgaTier::from_label(t),
+        None if want_public => evon_kv::SgaTier::Keep,
+        None => evon_kv::SgaTier::Pga,
+    };
+    let spec = CartridgeSpec {
+        id: id.clone(),
+        adapter_id: "pack".to_string(),
+        reasoning_effort: req.reasoning_effort.unwrap_or_else(|| "low".to_string()),
+        open_last_message: req.open_last_message,
+        tools: req.tools,
+        messages: req.messages,
+        raw_prompt: req.raw_prompt,
+    };
+    let rendered = spec.render_prompt();
+    if want_public
+        && !req.allow_local_paths
+        && crate::ttft_packs::contains_private_home_path(&rendered)
+    {
+        return Err(ServerError::BadRequest(
+            "public pack prompt contains private local home path (/Users/, /home/, or C:\\Users\\); set scope=\"tenant\" or allow_local_paths=true".into(),
+        ));
+    }
+    let (prompt_sha256, l0_tools_sha256) = crate::ttft_packs::pack_digests(&spec);
+    if let Some(script) = compiled_script {
+        state.ttft.packs().upsert_script(script);
+    }
+
+    if let Some(existing) = state
+        .ttft
+        .packs()
+        .find_warm_match(&id, &prompt_sha256, &scope_label)
+    {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({
+                "schema_version": crate::ttft_packs::TTFT_PACK_SCHEMA_VERSION,
+                "source": "already_warm",
+                "pack": existing,
+            })),
+        )
+            .into_response());
+    }
+
+    let rec = state.ttft.packs().begin_put(
+        &id,
+        "pack",
+        &scope_label,
+        tier.as_str(),
+        prompt_sha256,
+        l0_tools_sha256,
+        has_script,
+    );
+    let generation = rec.generation;
+    let is_bg = req.mode.eq_ignore_ascii_case("background");
+
+    if is_bg {
+        let backend = Arc::clone(&state.backend);
+        let packs = state.ttft.packs();
+        let pid = id.clone();
+        tokio::spawn(async move {
+            match backend
+                .warmup_pack(spec, effective_scope, tier, pid.clone(), generation, true)
+                .await
+            {
+                Ok((cached_tokens, src, elapsed_ms, _bytes, preempted)) => {
+                    let st = if preempted { "preempted" } else { "ready" };
+                    let _ = packs.finish_put(&pid, st, cached_tokens, &src, elapsed_ms, None);
+                }
+                Err(e) => {
+                    let _ = packs.finish_put(&pid, "failed", 0, "error", 0.0, Some(e.to_string()));
+                }
+            }
+        });
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "schema_version": crate::ttft_packs::TTFT_PACK_SCHEMA_VERSION,
+                "source": "background_queued",
+                "pack": rec,
+            })),
+        )
+            .into_response());
+    }
+
+    match state
+        .backend
+        .warmup_pack(spec, effective_scope, tier, id.clone(), generation, false)
+        .await
+    {
+        Ok((cached_tokens, src, elapsed_ms, file_bytes, _preempted)) => {
+            let done_rec =
+                state
+                    .ttft
+                    .packs()
+                    .finish_put(&id, "ready", cached_tokens, &src, elapsed_ms, None);
+            Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "schema_version": crate::ttft_packs::TTFT_PACK_SCHEMA_VERSION,
+                    "source": src,
+                    "elapsed_ms": elapsed_ms,
+                    "file_bytes": file_bytes,
+                    "pack": done_rec,
+                })),
+            )
+                .into_response())
+        }
+        Err(e) => {
+            let _ =
+                state
+                    .ttft
+                    .packs()
+                    .finish_put(&id, "failed", 0, "error", 0.0, Some(e.to_string()));
+            Err(e)
+        }
+    }
+}
+
+async fn ttft_delete_pack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<Value>, ServerError> {
+    let _caller = state.key_store.authenticate(auth_header(&headers))?;
+    let purge = q.get("purge").is_some_and(|v| v == "true" || v == "1");
+    let removed_entries = state.backend.remove_pack(id.clone(), purge).await;
+    if purge {
+        state.ttft.packs().remove_script(&id);
+    }
+    let rec = state
+        .ttft
+        .packs()
+        .delete(&id, purge)
+        .ok_or_else(|| ServerError::NotFound(format!("ttft pack '{id}' not found")))?;
+    Ok(Json(json!({
+        "schema_version": crate::ttft_packs::TTFT_PACK_SCHEMA_VERSION,
+        "deleted": purge,
+        "recycled": !purge,
+        "affected_entries": removed_entries,
+        "pack": rec,
     })))
 }
 
@@ -731,6 +966,54 @@ async fn chat_completions(
             ));
         }
     }
+    let mut cc_count = 0usize;
+    if let Some(ref mut tools) = req.tools {
+        for t in tools {
+            if let Some(ref mut cc) = t.cache_control {
+                cc_count += 1;
+                if caller.role == crate::auth::KeyRole::User
+                    && cc.scope.as_deref() == Some("public")
+                {
+                    cc.scope = Some("tenant".to_string());
+                }
+            }
+        }
+    }
+    for m in &mut req.messages {
+        if let Some(ref mut cc) = m.cache_control {
+            cc_count += 1;
+            if caller.role == crate::auth::KeyRole::User && cc.scope.as_deref() == Some("public") {
+                cc.scope = Some("tenant".to_string());
+            }
+        }
+    }
+    if cc_count > 4 {
+        return Err(ServerError::BadRequest(format!(
+            "at most 4 cache_control breakpoints are allowed per request (got {cc_count})"
+        )));
+    }
+    if let Some(ref allow) = req.allowed_tools {
+        for name in allow {
+            let declared = req
+                .tools
+                .as_deref()
+                .is_some_and(|ts| ts.iter().any(|t| &t.function.name == name));
+            if !declared {
+                return Err(ServerError::BadRequest(format!(
+                    "allowed_tools references undeclared tool '{name}'"
+                )));
+            }
+        }
+        if let Some(crate::protocol::ToolChoice::Named { function, .. }) = req.tool_choice.as_ref()
+        {
+            if !allow.iter().any(|a| a == &function.name) {
+                return Err(ServerError::UnsupportedToolChoice(format!(
+                    "tool_choice '{}' is excluded by allowed_tools",
+                    function.name
+                )));
+            }
+        }
+    }
     let force_target_only = match headers
         .get("x-evon-decode-mode")
         .and_then(|v| v.to_str().ok())
@@ -818,7 +1101,7 @@ async fn chat_completions(
             .map_err(|e| ServerError::Backend(e.to_string()))?;
         attach_trace_headers(resp.headers_mut(), &request_id, wait_ms, &caller.key_id);
         if let Some(ad) = matched_adapter {
-            if let Ok(v) = HeaderValue::from_str(ad) {
+            if let Ok(v) = HeaderValue::from_str(&ad) {
                 resp.headers_mut().insert("x-evon-ttft-adapter", v);
             }
         }
@@ -856,8 +1139,25 @@ async fn chat_completions(
         &caller.key_id,
     );
     if let Some(ad) = matched_adapter {
-        if let Ok(v) = HeaderValue::from_str(ad) {
+        if let Ok(v) = HeaderValue::from_str(&ad) {
             http_resp.headers_mut().insert("x-evon-ttft-adapter", v);
+        }
+    }
+    if let Some((tier_lbl, div_at, nearest)) = state.backend.request_cache_diag(&request_id) {
+        if let Ok(v) = HeaderValue::from_str(&tier_lbl) {
+            http_resp.headers_mut().insert("x-evon-ttft-tier", v);
+        }
+        if let Some(d) = div_at {
+            if let Ok(v) = HeaderValue::from_str(&d.to_string()) {
+                http_resp.headers_mut().insert("x-evon-ttft-diverged-at", v);
+            }
+        }
+        if let Some(np) = nearest {
+            if let Ok(v) = HeaderValue::from_str(&np) {
+                http_resp
+                    .headers_mut()
+                    .insert("x-evon-ttft-nearest-pack", v);
+            }
         }
     }
     if let Ok(v) = HeaderValue::from_str(&cached_tok.to_string()) {
@@ -1152,6 +1452,7 @@ mod tests {
                         tool_calls: None,
                         tool_call_id: None,
                         name: None,
+                        cache_control: None,
                     },
                     finish_reason: "stop".into(),
                 }],

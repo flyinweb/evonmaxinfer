@@ -10,6 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crc32fast::Hasher;
 
+use crate::radix::{
+    marconi_utility_score, SgaManifestEntry, SgaRadixManifest, SgaTier, SgaTierStats,
+};
 use crate::{KvError, PAGE_TOKENS};
 
 /// Binary magic header (`"EVONSNAP"`).
@@ -877,6 +880,16 @@ pub struct NvmeCheckpointEntry {
     pub last_access: u64,
     /// Creation timestamp (UNIX epoch ms).
     pub created_ms: u64,
+    /// Oracle 4-zone storage tier (`Keep`, `Default`, `Recycle`, `Pga`).
+    pub tier: SgaTier,
+    /// Optional owning dynamic pack ID (used for `Keep -> Recycle` generation demotion).
+    pub pack_id: Option<String>,
+    /// Monotonic pack generation counter.
+    pub generation: u64,
+    /// Cumulative cache hits serving this checkpoint (Marconi utility numerator).
+    pub hit_count: u64,
+    /// Estimated prefill compute saved per hit in milliseconds (Marconi utility numerator).
+    pub saved_compute_ms: f64,
 }
 
 /// Bounded NVMe SSD checkpoint index (`20 GiB` default, `< 4 MiB` RAM metadata).
@@ -918,6 +931,7 @@ impl NvmeCheckpointIndex {
         expected_fingerprint: &[u8; 32],
         expected_kv_mode_tag: u8,
     ) -> Result<(), KvError> {
+        let manifest = SgaRadixManifest::load_or_default(&self.dir);
         let rd = match fs::read_dir(&self.dir) {
             Ok(r) => r,
             Err(_) => return Ok(()),
@@ -938,7 +952,28 @@ impl NvmeCheckpointIndex {
             };
             let file_bytes = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
             let (scope, label, is_anchor) = parse_entry_filename(name);
-            self.access_clock += 1;
+            let meta = manifest.entries.get(name);
+            let default_tier = if hdr.pinned {
+                SgaTier::Keep
+            } else if scope.is_some() {
+                SgaTier::Pga
+            } else {
+                SgaTier::Default
+            };
+            let tier = meta.map_or(default_tier, |m| m.tier);
+            let pinned = tier == SgaTier::Keep || (hdr.pinned && meta.is_none());
+            let last_access = match meta {
+                None => {
+                    self.access_clock += 1;
+                    self.access_clock
+                }
+                Some(m) => {
+                    if m.last_access > self.access_clock {
+                        self.access_clock = m.last_access;
+                    }
+                    m.last_access
+                }
+            };
             self.total_disk_bytes = self.total_disk_bytes.saturating_add(file_bytes);
             self.entries.insert(
                 name.to_string(),
@@ -948,15 +983,43 @@ impl NvmeCheckpointIndex {
                     label,
                     tokens,
                     has_mtp_kv: hdr.has_mtp_kv,
-                    pinned: hdr.pinned,
+                    pinned,
                     is_anchor,
                     file_bytes,
-                    last_access: self.access_clock,
+                    last_access,
                     created_ms: now_unix_ms(),
+                    tier,
+                    pack_id: meta.and_then(|m| m.pack_id.clone()),
+                    generation: meta.map_or(0, |m| m.generation),
+                    hit_count: meta.map_or(0, |m| m.hit_count),
+                    saved_compute_ms: meta.map_or(0.0, |m| m.saved_compute_ms),
                 },
             );
         }
         Ok(())
+    }
+
+    /// Persists Oracle SGA / Marconi metadata atomically to `sga_radix_manifest.json` (`0o600`).
+    pub fn persist_manifest(&self) {
+        let mut entries = std::collections::BTreeMap::new();
+        for (name, e) in &self.entries {
+            entries.insert(
+                name.clone(),
+                SgaManifestEntry {
+                    tier: e.tier,
+                    pack_id: e.pack_id.clone(),
+                    generation: e.generation,
+                    hit_count: e.hit_count,
+                    saved_compute_ms: e.saved_compute_ms,
+                    last_access: e.last_access,
+                },
+            );
+        }
+        let mf = SgaRadixManifest {
+            version: 1,
+            entries,
+        };
+        let _ = mf.save_atomic_0600(&self.dir);
     }
 
     /// Backing directory path.
@@ -989,10 +1052,132 @@ impl NvmeCheckpointIndex {
         self.entries.is_empty()
     }
 
-    /// Number of pinned startup cartridges.
+    /// Number of pinned startup cartridges (`SGA_KEEP` or pinned).
     #[must_use]
     pub fn pinned_count(&self) -> usize {
-        self.entries.values().filter(|e| e.pinned).count()
+        self.entries
+            .values()
+            .filter(|e| e.pinned || e.tier == SgaTier::Keep)
+            .count()
+    }
+
+    /// Returns aggregated counts and SSD bytes across all 4 Oracle SGA/PGA zones.
+    #[must_use]
+    pub fn tier_stats(&self) -> SgaTierStats {
+        let mut st = SgaTierStats::default();
+        for e in self.entries.values() {
+            match e.tier {
+                SgaTier::Keep => {
+                    st.keep_entries += 1;
+                    st.keep_bytes = st.keep_bytes.saturating_add(e.file_bytes);
+                }
+                SgaTier::Default => {
+                    st.default_entries += 1;
+                    st.default_bytes = st.default_bytes.saturating_add(e.file_bytes);
+                }
+                SgaTier::Recycle => {
+                    st.recycle_entries += 1;
+                    st.recycle_bytes = st.recycle_bytes.saturating_add(e.file_bytes);
+                }
+                SgaTier::Pga => {
+                    st.pga_entries += 1;
+                    st.pga_bytes = st.pga_bytes.saturating_add(e.file_bytes);
+                }
+            }
+        }
+        st
+    }
+
+    /// Records a cache hit and estimated saved prefill milliseconds for Marconi utility scoring.
+    pub fn record_hit(&mut self, path: &Path, saved_compute_ms: f64) {
+        if let Some(e) = self.entries.values_mut().find(|e| e.path == path) {
+            self.access_clock += 1;
+            e.last_access = self.access_clock;
+            e.hit_count = e.hit_count.saturating_add(1);
+            if saved_compute_ms > 0.0 {
+                e.saved_compute_ms = saved_compute_ms;
+            }
+        }
+    }
+
+    /// Demotes prior generations of `pack_id` from `SGA_KEEP -> SGA_RECYCLE` (enabling `0 ms`
+    /// instant rollback while marking them eligible for eviction under SSD pressure).
+    pub fn demote_pack_to_recycle(&mut self, pack_id: &str, keep_generation: u64) -> usize {
+        let mut demoted = 0usize;
+        for e in self.entries.values_mut() {
+            if e.pack_id.as_deref() == Some(pack_id)
+                && e.generation < keep_generation
+                && e.tier == SgaTier::Keep
+            {
+                e.tier = SgaTier::Recycle;
+                e.pinned = false;
+                demoted += 1;
+            }
+        }
+        if demoted > 0 {
+            self.persist_manifest();
+        }
+        demoted
+    }
+
+    /// Promotes an exact matching `SGA_RECYCLE` or `SGA_DEFAULT` checkpoint to `SGA_KEEP`
+    /// (`< 1 ms`, `0` GPU recompute).
+    pub fn promote_recycle_if_exact(
+        &mut self,
+        tokens: &[u32],
+        scope: Option<&str>,
+        require_mtp: bool,
+        pack_id: &str,
+        generation: u64,
+    ) -> Option<NvmeCheckpointEntry> {
+        let want_scope = scope.map(canonical_scope_tag);
+        let key = self
+            .entries
+            .iter()
+            .find(|(_, e)| {
+                e.tokens == tokens
+                    && (!require_mtp || e.has_mtp_kv)
+                    && (e.scope.is_none() || e.scope.as_deref() == want_scope.as_deref())
+                    && matches!(e.tier, SgaTier::Recycle | SgaTier::Default | SgaTier::Keep)
+            })
+            .map(|(k, _)| k.clone())?;
+        self.access_clock += 1;
+        let clk = self.access_clock;
+        let ent = {
+            let e = self.entries.get_mut(&key)?;
+            e.tier = SgaTier::Keep;
+            e.pinned = true;
+            e.pack_id = Some(pack_id.to_string());
+            e.generation = generation;
+            e.last_access = clk;
+            e.clone()
+        };
+        self.persist_manifest();
+        Some(ent)
+    }
+
+    /// Removes or demotes all entries owned by `pack_id`.
+    pub fn remove_pack(&mut self, pack_id: &str, purge_disk: bool) -> usize {
+        if !purge_disk {
+            return self.demote_pack_to_recycle(pack_id, u64::MAX);
+        }
+        let keys: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.pack_id.as_deref() == Some(pack_id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = keys.len();
+        for k in keys {
+            if let Some(e) = self.entries.remove(&k) {
+                let _ = fs::remove_file(&e.path);
+                self.total_disk_bytes = self.total_disk_bytes.saturating_sub(e.file_bytes);
+            }
+        }
+        if count > 0 {
+            self.persist_manifest();
+        }
+        count
     }
 
     /// Iterates over indexed metadata entries.
@@ -1068,7 +1253,10 @@ impl NvmeCheckpointIndex {
         let mut best_key: Option<String> = None;
         let mut best_len = 0usize;
         for (k, e) in &self.entries {
-            if e.pinned && !allow_pinned {
+            if e.tier == SgaTier::Recycle {
+                continue;
+            }
+            if (e.pinned || e.tier == SgaTier::Keep) && !allow_pinned {
                 continue;
             }
             if require_mtp && !e.has_mtp_kv {
@@ -1099,16 +1287,35 @@ impl NvmeCheckpointIndex {
         Some(entry.clone())
     }
 
-    /// Evicts oldest unpinned `.evonsnap` entries until `total_disk_bytes + needed <= max_disk_bytes`.
+    /// Evicts entries using Oracle 4-zone ordering (`PGA` non-anchors -> `PGA` anchors ->
+    /// `SGA_RECYCLE` -> `SGA_DEFAULT` ascending Marconi FLOP-per-byte score; never `SGA_KEEP`).
     pub fn evict_for_bytes(&mut self, needed_bytes: u64) -> usize {
         let mut evicted = 0usize;
         while self.total_disk_bytes.saturating_add(needed_bytes) > self.max_disk_bytes {
-            // Prefer evicting non-anchor tails first, then oldest unpinned anchors.
             let victim = self
                 .entries
                 .iter()
-                .filter(|(_, e)| !e.pinned)
-                .min_by_key(|(_, e)| (e.is_anchor, e.last_access))
+                .filter(|(_, e)| !e.pinned && e.tier != SgaTier::Keep)
+                .min_by(|(_, a), (_, b)| {
+                    let rank = |e: &NvmeCheckpointEntry| -> u8 {
+                        match e.tier {
+                            SgaTier::Pga if !e.is_anchor => 0,
+                            SgaTier::Pga => 1,
+                            SgaTier::Recycle => 2,
+                            SgaTier::Default => 3,
+                            SgaTier::Keep => 4,
+                        }
+                    };
+                    rank(a).cmp(&rank(b)).then_with(|| {
+                        if a.tier == SgaTier::Default {
+                            marconi_utility_score(a)
+                                .total_cmp(&marconi_utility_score(b))
+                                .then_with(|| a.last_access.cmp(&b.last_access))
+                        } else {
+                            a.last_access.cmp(&b.last_access)
+                        }
+                    })
+                })
                 .map(|(k, _)| k.clone());
             let Some(k) = victim else {
                 break;
@@ -1118,6 +1325,9 @@ impl NvmeCheckpointIndex {
                 self.total_disk_bytes = self.total_disk_bytes.saturating_sub(e.file_bytes);
                 evicted += 1;
             }
+        }
+        if evicted > 0 {
+            self.persist_manifest();
         }
         evicted
     }
@@ -1158,7 +1368,12 @@ impl NvmeCheckpointIndex {
         self.access_clock += 1;
         entry.last_access = self.access_clock;
         self.total_disk_bytes = self.total_disk_bytes.saturating_add(entry.file_bytes);
+        let should_persist =
+            matches!(entry.tier, SgaTier::Keep | SgaTier::Recycle) || entry.pack_id.is_some();
         self.entries.insert(filename, entry);
+        if should_persist {
+            self.persist_manifest();
+        }
     }
 
     /// Removes a corrupt or missing entry from both index and disk.
@@ -1352,6 +1567,17 @@ mod tests {
                 file_bytes: bytes,
                 last_access: 0,
                 created_ms: 0,
+                tier: if pinned {
+                    SgaTier::Keep
+                } else if scope.is_some() {
+                    SgaTier::Pga
+                } else {
+                    SgaTier::Default
+                },
+                pack_id: None,
+                generation: 0,
+                hit_count: 0,
+                saved_compute_ms: 0.0,
             }
         };
 
@@ -1426,5 +1652,112 @@ mod tests {
         assert_eq!(idx.pinned_count(), 1);
         assert_eq!(idx.total_disk_bytes(), 80);
         assert!(idx.find_lcp_key(&q, Some("A"), true, true).unwrap().pinned);
+
+        // Verify Oracle 4-zone eviction order: PGA -> Recycle -> Default (Marconi score) -> never Keep.
+        let d3 = tempfile::tempdir().unwrap();
+        let mut z =
+            NvmeCheckpointIndex::open(d3.path(), 300, &fp, KV_MODE_TAG_HADAMARD_Q4_0).unwrap();
+        let mk_z = |name: &str,
+                    scope: Option<&str>,
+                    tier: SgaTier,
+                    pinned: bool,
+                    is_anchor: bool,
+                    bytes: u64,
+                    hits: u64,
+                    pack: Option<&str>,
+                    gen: u64| {
+            let p = d3.path().join(name);
+            fs::write(&p, vec![0u8; bytes as usize]).unwrap();
+            NvmeCheckpointEntry {
+                path: p,
+                scope: scope.map(canonical_scope_tag),
+                label: name.to_string(),
+                tokens: (0..64).collect(),
+                has_mtp_kv: true,
+                pinned,
+                is_anchor,
+                file_bytes: bytes,
+                last_access: 0,
+                created_ms: 0,
+                tier,
+                pack_id: pack.map(str::to_string),
+                generation: gen,
+                hit_count: hits,
+                saved_compute_ms: 100.0,
+            }
+        };
+        z.register(
+            "keep.evonsnap".into(),
+            mk_z(
+                "keep.evonsnap",
+                None,
+                SgaTier::Keep,
+                true,
+                true,
+                100,
+                0,
+                Some("p1"),
+                2,
+            ),
+        );
+        z.register(
+            "def_hot.evonsnap".into(),
+            mk_z(
+                "def_hot.evonsnap",
+                None,
+                SgaTier::Default,
+                false,
+                true,
+                100,
+                50,
+                None,
+                0,
+            ),
+        );
+        z.register(
+            "def_cold.evonsnap".into(),
+            mk_z(
+                "def_cold.evonsnap",
+                None,
+                SgaTier::Default,
+                false,
+                true,
+                100,
+                0,
+                None,
+                0,
+            ),
+        );
+        z.register(
+            "rec.evonsnap".into(),
+            mk_z(
+                "rec.evonsnap",
+                None,
+                SgaTier::Recycle,
+                false,
+                true,
+                100,
+                99,
+                Some("p1"),
+                1,
+            ),
+        );
+        z.register(
+            "pga.evonsnap".into(),
+            mk_z(
+                "pga.evonsnap",
+                Some("u1"),
+                SgaTier::Pga,
+                false,
+                false,
+                100,
+                99,
+                None,
+                0,
+            ),
+        );
+        // Need 200 bytes free -> total 500 -> must evict pga, rec, def_cold, def_hot? 500+200=700>300 evicts 4 leaving keep!
+        assert_eq!(z.evict_for_bytes(200), 4);
+        assert_eq!(z.tier_stats().keep_entries, 1);
     }
 }

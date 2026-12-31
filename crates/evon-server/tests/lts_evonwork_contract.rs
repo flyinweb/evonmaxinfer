@@ -104,6 +104,7 @@ impl InferenceBackend for DripSseBackend {
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
+                    cache_control: None,
                 },
                 finish_reason: "stop".into(),
             }],
@@ -371,7 +372,7 @@ async fn lts_raii_sse_cancellation_leaks_zero_permits_across_50_cycles() {
 async fn lts_v0125_evonwork_issues_30_31_33_34_contract() {
     let app = lts_test_router(Arc::new(MockBackend::new("qwen4-35b-a3b-iq1")), 1);
 
-    // Issue #30: evonwork preset now includes 9 cartridges (browser/computer/mixed + core/session)
+    // Issue #46: evonwork preset now includes 11 cartridges (9 existing + 40-tool Standard + session variant)
     let res = app
         .clone()
         .oneshot(Request::get("/v1/ttft/status").body(Body::empty()).unwrap())
@@ -381,7 +382,17 @@ async fn lts_v0125_evonwork_issues_30_31_33_34_contract() {
     let st: Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(st["registered_adapters"], json!(["evonwork"]));
-    assert_eq!(st["configured_cartridges"], 9);
+    assert_eq!(st["configured_cartridges"], 11);
+    assert_eq!(st["pack_schema_version"], "evonwork-ttft-packs-v1");
+    assert!(st["cartridge_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "evonwork-desktop-standard-40-low"));
+    assert_eq!(
+        st["cartridge_fixture_sha256"]["evonwork-desktop-standard-40-low"],
+        "c2b1c03154275d67803be56839ceef7c66c7bea05b25fe9cf30d8065e1111315"
+    );
 
     // Issue #31: /health exposes structured_output capability + invalid schema/tool_choice return 400
     let res = app
@@ -574,6 +585,9 @@ async fn lts_v0125_evonwork_issues_30_31_33_34_contract() {
         ttft_ms: Some(12.3),
         decode_ms: Some(45.6),
         decode_tok_s: Some(43.8),
+        cache_hit_tier: Some("SGA_KEEP".into()),
+        diverged_at_token: None,
+        nearest_candidate_id: Some("evonwork-desktop-standard-40-low".into()),
     };
     let pj = serde_json::to_value(&sample_prov).unwrap();
     assert_eq!(pj["token_path"], "TDF");
@@ -748,4 +762,238 @@ async fn lts_v0140_evonwork_issues_41_42_43_44_contract() {
     let fb_json: Value = serde_json::from_slice(&fb.stdout).expect("valid config json");
     assert_eq!(fb_json["policy"]["max_ssd_bytes"], 12u64 << 30);
     assert_eq!(fb_json["execution_plan"]["fallback_applied"], true);
+}
+
+#[tokio::test]
+async fn lts_v0141_issue46_packs_allowed_tools_cache_control_and_rhai_contract() {
+    let ks = KeyStore::new(Some("evk-admin-secret-0123456789"), None).expect("admin keystore");
+    let issued = ks
+        .issue_key(evon_server::CreateKeyRequest {
+            name: "tenant-u".into(),
+            user_id: Some("u1".into()),
+            role: Some(KeyRole::User),
+            rpm_limit: None,
+            max_inflight: None,
+        })
+        .expect("issue user key");
+    let admin_auth = "Bearer evk-admin-secret-0123456789";
+    let user_auth = format!("Bearer {}", issued.key);
+    let policy = validate_and_build_policy(&MemoryPolicyInput {
+        max_ssd_bytes: 20 << 30,
+        hot_ram_mib: 0,
+        metal_limit_mib: 0,
+        max_slots: 1,
+        max_ctx: 82_944,
+        max_active_core_gib: 12.0,
+        mandatory_pinned_presets: false,
+        host_ram_bytes: 96 << 30,
+        shard1_gib: 9.435,
+    })
+    .unwrap();
+    let app = build_router(AppState {
+        backend: Arc::new(MockBackend::new("qwen4-35b-a3b-iq1")),
+        budget: MemoryBudget::default(),
+        active_shard_bytes: 0,
+        mmproj_path: None,
+        enforce_coding_preset: true,
+        metrics: Arc::new(ServerMetrics::default()),
+        scheduler: RequestScheduler::new(SchedulerConfig::default()),
+        key_store: ks,
+        ttft: Arc::new(
+            TtftFramework::from_config(TtftConfig {
+                enabled_presets: vec!["evonwork".into()],
+                ..TtftConfig::default()
+            })
+            .unwrap(),
+        ),
+        policy,
+        execution_plan: resolve_execution_plan(
+            "auto",
+            "m2max-38c",
+            1,
+            96 << 30,
+            "default",
+            "test-digest".into(),
+            "macOS test".into(),
+        ),
+    });
+
+    // 1. PUT pack with private local path under scope=public -> 400 rejection
+    let res = app
+        .clone()
+        .oneshot(
+            Request::put("/v1/ttft/packs/leak-test")
+                .header("authorization", admin_auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "scope": "public",
+                        "messages": [{"role": "system", "content": format!("Home is {}", concat!("/Us", "ers/alice/secret"))}]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Non-admin PUT with normalizer_rhai -> 403 Forbidden
+    let res = app
+        .clone()
+        .oneshot(
+            Request::put("/v1/ttft/packs/scripted")
+                .header("authorization", &user_auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "messages": [{"role": "system", "content": "CustomAgent"}],
+                        "normalizer_rhai": "fn detect(req) { return true; }"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 3. Admin PUT with valid pack + .rhai -> 200 OK; repeat PUT -> already_warm (< 1 ms)
+    let put_body = serde_json::to_vec(&json!({
+        "scope": "public",
+        "messages": [{"role": "system", "content": "CustomAgent static prompt"}],
+        "normalizer_rhai": "fn detect(req) { return req.system_text().contains(\"CustomAgent\"); } fn normalize(req) { req.set_system_text(req.system_text().strip_lines_with_prefix(\"Clock:\")); return req; }"
+    }))
+    .unwrap();
+    let res = app
+        .clone()
+        .oneshot(
+            Request::put("/v1/ttft/packs/scripted")
+                .header("authorization", admin_auth)
+                .header("content-type", "application/json")
+                .body(Body::from(put_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let res2 = app
+        .clone()
+        .oneshot(
+            Request::put("/v1/ttft/packs/scripted")
+                .header("authorization", admin_auth)
+                .header("content-type", "application/json")
+                .body(Body::from(put_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+    let b2: Value =
+        serde_json::from_slice(&res2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(b2["source"], "already_warm");
+
+    // 4. DELETE demotes to SGA_RECYCLE; GET shows recycled
+    let res_del = app
+        .clone()
+        .oneshot(
+            Request::delete("/v1/ttft/packs/scripted")
+                .header("authorization", admin_auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_del.status(), StatusCode::OK);
+    let bd: Value =
+        serde_json::from_slice(&res_del.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(bd["recycled"], true);
+    assert_eq!(bd["pack"]["tier"], "SGA_RECYCLE");
+
+    // 5. allowed_tools filters MockBackend to allowed tool; >4 cache_control -> 400
+    let res_at = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("authorization", admin_auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "qwen4-35b-a3b-iq1",
+                        "tools": [
+                            {"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}},
+                            {"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}
+                        ],
+                        "allowed_tools": ["bash"],
+                        "messages": [{"role": "user", "content": "run ls"}]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_at.status(), StatusCode::OK);
+    let bat: Value =
+        serde_json::from_slice(&res_at.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        bat["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "bash"
+    );
+
+    let res_cc5 = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("authorization", admin_auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "qwen4-35b-a3b-iq1",
+                        "messages": [
+                            {"role": "system", "content": "a", "cache_control": {"type": "ephemeral"}},
+                            {"role": "user", "content": "b", "cache_control": {"type": "ephemeral"}},
+                            {"role": "assistant", "content": "c", "cache_control": {"type": "ephemeral"}},
+                            {"role": "user", "content": "d", "cache_control": {"type": "ephemeral"}},
+                            {"role": "user", "content": "e", "cache_control": {"type": "ephemeral"}}
+                        ]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_cc5.status(), StatusCode::BAD_REQUEST);
+
+    // 6. CLI --ttft-builtin-cartridges false + --ttft-pack-dir
+    let bin = env!("CARGO_BIN_EXE_evonmaxinfer-server");
+    let pdir = tempfile::tempdir().unwrap();
+    fs::write(
+        pdir.path().join("custom.json"),
+        r#"{"cartridges":[{"id":"byo-pack","messages":[{"role":"system","content":"BYO"}]}]}"#,
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .args([
+            "--ttft-presets",
+            "evonwork",
+            "--ttft-builtin-cartridges",
+            "false",
+            "--ttft-pack-dir",
+            pdir.path().to_str().unwrap(),
+            "--no-ttft-warmup",
+            "--print-config-json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cfg: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cfg["ttft"]["builtin_cartridges"], false);
+    assert_eq!(cfg["ttft"]["pack_dir_configured"], true);
+    assert_eq!(cfg["ttft"]["cartridge_ids"], json!(["byo-pack"]));
 }

@@ -49,10 +49,10 @@ mod macos_eval {
         let ttft = Arc::new(
             TtftFramework::from_config(TtftConfig {
                 enabled_presets: vec!["evonwork".to_string()],
-                manifest_path: None,
                 cache_dir: Some(cache_dir.to_path_buf()),
                 max_ssd_bytes: 20 * 1024 * 1024 * 1024,
                 eager_warmup: true,
+                ..TtftConfig::default()
             })
             .expect("ttft config"),
         );
@@ -422,6 +422,7 @@ mod macos_eval {
         );
 
         let shapes = [
+            ("desktop_standard_40t", "evonwork-desktop-standard-40-low"),
             ("standard_23t", "evonwork-tools23-low"),
             ("mixed_plugins_33t", "evonwork-mixed-plugins-tools-low"),
             ("browser_focus_14t", "evonwork-browser-focus-low"),
@@ -432,8 +433,8 @@ mod macos_eval {
             ),
         ];
         let mut shape_results = Vec::new();
-        let mut issue30_all_ok = ttft_before["configured_cartridges"] == 9
-            && ttft_before["pinned_cartridges"].as_u64().unwrap_or(0) >= 8
+        let mut issue30_all_ok = ttft_before["configured_cartridges"] == 11
+            && ttft_before["pinned_cartridges"].as_u64().unwrap_or(0) >= 10
             && startup_warmup_ms.is_some();
 
         for (label, cart_id) in shapes {
@@ -1142,13 +1143,356 @@ mod macos_eval {
                 .all(|s| s.starts_with("call_evon_") && !s.ends_with("_native_0"));
         eprintln!("[#45] ok={issue45_ok} ids={seen_ids:?}");
 
-        // Shutdown first server and perform 1 fresh restart check for #32
+        // ===== ISSUE #46 & v0.1.41 SGA/PGA PLUGGABLE TTFT CHECKS =====
+        let fx40: Value =
+            serde_json::from_str(include_str!("../data/evonwork_work_standard_40.json"))
+                .expect("40t fixture json");
+        let cart40 = &fx40["cartridges"][0];
+        let tools40 = cart40["tools"].as_array().expect("40 tools").clone();
+        let sys40 = cart40["messages"][0]["content"]
+            .as_str()
+            .expect("40t system text")
+            .to_string();
+        let status_has_40t = ttft_before["cartridge_ids"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "evonwork-desktop-standard-40-low"))
+            && ttft_before["cartridge_fixture_sha256"]["evonwork-desktop-standard-40-low"]
+                == "c2b1c03154275d67803be56839ceef7c66c7bea05b25fe9cf30d8065e1111315";
+
+        // 1. Fresh-scope 40-tool Turn-1 stream (TTFT + first visible text)
+        let r40_s = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", &auth)
+            .json(&json!({
+                "model": "qwen4-35b-a3b-iq1",
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "reasoning_effort": "low",
+                "temperature": 0.0,
+                "max_tokens": 32,
+                "prompt_cache_key": "fresh-scope-46-a",
+                "tools": tools40,
+                "messages": [
+                    {"role": "system", "content": sys40},
+                    {"role": "user", "content": "Reply with OK."}
+                ]
+            }))
+            .send()
+            .await
+            .expect("issue46 40t stream");
+        let (i46_ttft_ms, _i46_vis, _i46_fin, i46_pt, i46_cached, i46_err) =
+            read_sse_collect(r40_s).await;
+        let i46_fresh_ok =
+            i46_err.is_none() && i46_cached > 4000 && i46_ttft_ms < 2000.0 && status_has_40t;
+
+        // 2. Non-stream header check + cross-tenant cache isolation
+        let r40_t1 = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", &k1_auth)
+            .json(&json!({
+                "model": "qwen4-35b-a3b-iq1",
+                "reasoning_effort": "low",
+                "temperature": 0.0,
+                "max_tokens": 8,
+                "prompt_cache_key": "iso-46",
+                "tools": tools40,
+                "messages": [
+                    {"role": "system", "content": sys40},
+                    {"role": "user", "content": format!("Private tenant1 context: {}", "alpha ".repeat(100))},
+                    {"role": "user", "content": "Reply with OK."}
+                ]
+            }))
+            .send()
+            .await
+            .expect("iso46 t1");
+        let t1_tier = r40_t1
+            .headers()
+            .get("x-evon-ttft-tier")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let t1_cached: usize = r40_t1
+            .headers()
+            .get("x-evon-cached-tokens")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let _ = r40_t1.bytes().await;
+
+        let r40_t2 = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", &k2_auth)
+            .json(&json!({
+                "model": "qwen4-35b-a3b-iq1",
+                "reasoning_effort": "low",
+                "temperature": 0.0,
+                "max_tokens": 8,
+                "prompt_cache_key": "iso-46",
+                "tools": tools40,
+                "messages": [
+                    {"role": "system", "content": sys40},
+                    {"role": "user", "content": format!("Private tenant1 context: {}", "alpha ".repeat(100))},
+                    {"role": "user", "content": "Reply with OK."}
+                ]
+            }))
+            .send()
+            .await
+            .expect("iso46 t2");
+        let t2_cached: usize = r40_t2
+            .headers()
+            .get("x-evon-cached-tokens")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let _ = r40_t2.bytes().await;
+        // Tenant 2 must hit ONLY the public 40t prefix (`t2_cached <= i46_cached`), never Tenant 1's private suffix!
+        let i46_iso_ok = t1_cached > 4000 && t2_cached > 4000 && t2_cached <= i46_cached;
+
+        // 3. Dynamic Pack L0->L1 incremental hot-swap & Keep -> Recycle -> Keep rollback
+        let p_v1 = json!({
+            "reasoning_effort": "low",
+            "scope": "public",
+            "tier": "keep",
+            "mode": "sync",
+            "tools": tools40,
+            "messages": [{"role": "system", "content": format!("{sys40}\n\nMode: Alpha-V1.")}]
+        });
+        let p_v2 = json!({
+            "reasoning_effort": "low",
+            "scope": "public",
+            "tier": "keep",
+            "mode": "sync",
+            "tools": tools40,
+            "messages": [{"role": "system", "content": format!("{sys40}\n\nMode: Beta-V2.")}]
+        });
+        let pv1_r: Value = client
+            .put(format!("{base}/v1/ttft/packs/live-cfg"))
+            .header("authorization", &auth)
+            .json(&p_v1)
+            .send()
+            .await
+            .expect("pack v1")
+            .json()
+            .await
+            .unwrap();
+        let pv2_r: Value = client
+            .put(format!("{base}/v1/ttft/packs/live-cfg"))
+            .header("authorization", &auth)
+            .json(&p_v2)
+            .send()
+            .await
+            .expect("pack v2")
+            .json()
+            .await
+            .unwrap();
+        let pv1_rb: Value = client
+            .put(format!("{base}/v1/ttft/packs/live-cfg"))
+            .header("authorization", &auth)
+            .json(&p_v1)
+            .send()
+            .await
+            .expect("pack v1 rollback")
+            .json()
+            .await
+            .unwrap();
+        let rb_src = pv1_rb["source"].as_str().unwrap_or("");
+        let rb_ms = pv1_rb["elapsed_ms"].as_f64().unwrap_or(9999.0);
+        let pack_hotswap_ok = pv1_r["pack"]["state"] == "ready"
+            && pv2_r["pack"]["state"] == "ready"
+            && (rb_src == "promoted_from_recycle" || rb_src == "nvme_cached")
+            && rb_ms < 50.0;
+
+        // 4. Preemptible background warmup + immediate live chat
+        let bg_r = client
+            .put(format!("{base}/v1/ttft/packs/bg-probe"))
+            .header("authorization", &auth)
+            .json(&json!({
+                "reasoning_effort": "low",
+                "scope": "public",
+                "tier": "keep",
+                "mode": "background",
+                "tools": tools40,
+                "messages": [{"role": "system", "content": format!("{sys40}\n\nBackground probe.")}]
+            }))
+            .send()
+            .await
+            .expect("bg pack");
+        let bg_status = bg_r.status().as_u16();
+        let live_during_bg = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", &auth)
+            .json(&json!({
+                "model": "qwen4-35b-a3b-iq1",
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "reasoning_effort": "low",
+                "temperature": 0.0,
+                "max_tokens": 8,
+                "prompt_cache_key": "bg-live-46",
+                "tools": tools40,
+                "messages": [
+                    {"role": "system", "content": sys40},
+                    {"role": "user", "content": "Reply OK."}
+                ]
+            }))
+            .send()
+            .await
+            .expect("live during bg");
+        let (bg_live_ttft_ms, _, _, _, _, bg_live_err) = read_sse_collect(live_during_bg).await;
+        let bg_ok = bg_status == 202 && bg_live_err.is_none() && bg_live_ttft_ms < 3000.0;
+
+        // 5. Manus allowed_tools decode masking on 40-tool prompt
+        let r_mask = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", &auth)
+            .json(&json!({
+                "model": "qwen4-35b-a3b-iq1",
+                "reasoning_effort": "off",
+                "temperature": 0.0,
+                "max_tokens": 96,
+                "prompt_cache_key": "mask-46",
+                "tools": tools40,
+                "allowed_tools": ["bash"],
+                "messages": [
+                    {"role": "system", "content": sys40},
+                    {"role": "user", "content": "Run the shell command `echo mask_ok` using a tool."}
+                ]
+            }))
+            .send()
+            .await
+            .expect("allowed_tools mask");
+        let mask_cached: usize = r_mask
+            .headers()
+            .get("x-evon-cached-tokens")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mask_body: Value = r_mask.json().await.unwrap();
+        let mask_calls = mask_body["choices"][0]["message"]["tool_calls"].as_array();
+        let mask_ok = mask_body["choices"][0]["finish_reason"] != "error"
+            && mask_calls.is_none_or(|cs| cs.iter().all(|c| c["function"]["name"] == "bash"));
+
+        // 6. Sandboxed .rhai normalizer stripping volatile timestamp line
+        let rhai_put = client
+            .put(format!("{base}/v1/ttft/packs/rhai-clock-strip"))
+            .header("authorization", &auth)
+            .json(&json!({
+                "reasoning_effort": "off",
+                "scope": "public",
+                "tier": "keep",
+                "mode": "sync",
+                "messages": [{"role": "system", "content": format!("ClockStripAgent\n{}", "Stable context line for Rhai cache verification. ".repeat(16))}],
+                "normalizer_rhai": "fn detect(req) { return req.system_text().contains(\"ClockStripAgent\"); } fn normalize(req) { req.set_system_text(req.system_text().strip_lines_with_prefix(\"Current time:\")); return req; }"
+            }))
+            .send()
+            .await
+            .expect("rhai put");
+        let rhai_put_ok = rhai_put.status() == 200;
+        let stable_rhai = format!(
+            "ClockStripAgent\n{}",
+            "Stable context line for Rhai cache verification. ".repeat(16)
+        );
+        let r_rh1 = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", &auth)
+            .json(&json!({
+                "model": "qwen4-35b-a3b-iq1",
+                "reasoning_effort": "off",
+                "temperature": 0.0,
+                "max_tokens": 8,
+                "prompt_cache_key": "rhai-a",
+                "messages": [
+                    {"role": "system", "content": format!("{stable_rhai}\nCurrent time: 2026-12-31T01:00Z")},
+                    {"role": "user", "content": "Hi"}
+                ]
+            }))
+            .send()
+            .await
+            .expect("rhai 1");
+        let rh1_adapter = r_rh1
+            .headers()
+            .get("x-evon-ttft-adapter")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let rh1_cached: usize = r_rh1
+            .headers()
+            .get("x-evon-cached-tokens")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let _ = r_rh1.bytes().await;
+        let r_rh2 = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", &auth)
+            .json(&json!({
+                "model": "qwen4-35b-a3b-iq1",
+                "reasoning_effort": "off",
+                "temperature": 0.0,
+                "max_tokens": 8,
+                "prompt_cache_key": "rhai-b",
+                "messages": [
+                    {"role": "system", "content": format!("{stable_rhai}\nCurrent time: 2026-12-31T23:59Z")},
+                    {"role": "user", "content": "Hi"}
+                ]
+            }))
+            .send()
+            .await
+            .expect("rhai 2");
+        let rh2_cached: usize = r_rh2
+            .headers()
+            .get("x-evon-cached-tokens")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let _ = r_rh2.bytes().await;
+        let rhai_ok = rhai_put_ok
+            && rh1_adapter == "script:rhai-clock-strip"
+            && rh1_cached >= 128
+            && rh2_cached >= 128;
+
+        // Shutdown first server and perform 1 fresh restart check for #32 + #46 persistence!
         sched.close();
         server_handle.abort();
         let _ = server_handle.await;
 
+        let t_restart = Instant::now();
         let (addr2, sched2, server_handle2) = spawn_server(&model_dir, &cache_dir).await;
+        let restart_reload_ms = t_restart.elapsed().as_secs_f64() * 1e3;
         let base2 = format!("http://{addr2}");
+        let r40_restart = client
+            .post(format!("{base2}/v1/chat/completions"))
+            .header("authorization", &auth)
+            .json(&json!({
+                "model": "qwen4-35b-a3b-iq1",
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "reasoning_effort": "low",
+                "temperature": 0.0,
+                "max_tokens": 16,
+                "prompt_cache_key": "after-restart-46",
+                "tools": tools40,
+                "messages": [
+                    {"role": "system", "content": sys40},
+                    {"role": "user", "content": "Reply OK."}
+                ]
+            }))
+            .send()
+            .await
+            .expect("restart 40t stream");
+        let (rst_ttft_ms, _, _, rst_pt, rst_cached, rst_err) = read_sse_collect(r40_restart).await;
+        let restart_40t_ok = rst_err.is_none() && rst_cached > 4000 && rst_ttft_ms < 2000.0;
+        let issue46_all_ok = status_has_40t
+            && i46_fresh_ok
+            && i46_iso_ok
+            && pack_hotswap_ok
+            && bg_ok
+            && mask_ok
+            && rhai_ok
+            && restart_40t_ok;
+        eprintln!(
+            "[#46] ok={issue46_all_ok} fresh={i46_ttft_ms:.1}ms({i46_cached}/{i46_pt}) iso={i46_iso_ok}(t1={t1_cached},t2={t2_cached},tier={t1_tier}) hotswap={pack_hotswap_ok}(rb={rb_src},{rb_ms:.1}ms) bg={bg_ok}({bg_live_ttft_ms:.1}ms) mask={mask_ok}(c={mask_cached}) rhai={rhai_ok}({rh1_cached}/{rh2_cached}) restart40t={restart_40t_ok}({rst_ttft_ms:.1}ms,{rst_cached}/{rst_pt})"
+        );
         let restart_resp: ChatCompletionResponse = client
             .post(format!("{base2}/v1/chat/completions"))
             .header("authorization", &auth)
@@ -1198,7 +1542,19 @@ mod macos_eval {
             "phys_footprint_gib": phys_gib,
             "active_core_gib": active_core_gib,
             "swap_delta_mb": swap_delta_mb,
-            "all_issues_passed": issue30_all_ok && issue31_all_ok && issue32_all_ok && issue33_all_ok && issue34_all_ok && issue41_44_ok && issue45_ok,
+            "all_issues_passed": issue30_all_ok && issue31_all_ok && issue32_all_ok && issue33_all_ok && issue34_all_ok && issue41_44_ok && issue45_ok && issue46_all_ok,
+            "issue_46_and_sga_pluggable": {
+                "ok": issue46_all_ok,
+                "status_has_40t": status_has_40t,
+                "fixture_sha256": "c2b1c03154275d67803be56839ceef7c66c7bea05b25fe9cf30d8065e1111315",
+                "fresh_scope_40t": {"ok": i46_fresh_ok, "ttft_ms": i46_ttft_ms, "cached_tokens": i46_cached, "prompt_tokens": i46_pt},
+                "tenant_isolation": {"ok": i46_iso_ok, "t1_cached": t1_cached, "t2_cached": t2_cached, "t1_tier": t1_tier},
+                "pack_hotswap_rollback": {"ok": pack_hotswap_ok, "rollback_source": rb_src, "rollback_ms": rb_ms, "v1_ms": pv1_r["elapsed_ms"], "v2_ms": pv2_r["elapsed_ms"]},
+                "background_preemptible": {"ok": bg_ok, "put_status": bg_status, "live_ttft_ms": bg_live_ttft_ms},
+                "allowed_tools_mask": {"ok": mask_ok, "cached_tokens": mask_cached},
+                "rhai_normalizer": {"ok": rhai_ok, "adapter": rh1_adapter, "r1_cached": rh1_cached, "r2_cached": rh2_cached},
+                "restart_persistence_40t": {"ok": restart_40t_ok, "server_reload_ms": restart_reload_ms, "ttft_ms": rst_ttft_ms, "cached_tokens": rst_cached, "prompt_tokens": rst_pt},
+            },
             "issue_45_distinct_tool_ids": {
                 "ok": issue45_ok,
                 "ids": seen_ids,

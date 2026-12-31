@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "evon-core"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "serde",
  "thiserror",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "evon-gguf"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "evon-core",
  "memmap2",
@@ -317,18 +317,20 @@ dependencies = [
 
 [[package]]
 name = "evon-kv"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "crc32fast",
  "evon-core",
  "libc",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]
 
 [[package]]
 name = "evon-metal"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "evon-core",
  "evon-gguf",
@@ -344,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "evon-sampler"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "serde",
  "serde_json",
@@ -353,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "evon-server"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "async-trait",
  "axum",

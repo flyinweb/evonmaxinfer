@@ -55,8 +55,38 @@ pub trait InferenceBackend: Send + Sync {
         Ok((0, "mock_noop".to_string(), 0.0, 0))
     }
 
+    /// Dynamically compiles or promotes a pack with optional `L0` `<tools>` split, tier, scope,
+    /// generation demotion, and preemptible `128`-token background mode.
+    /// Returns `(cached_tokens, source, elapsed_ms, file_bytes, preempted)`.
+    #[allow(clippy::too_many_arguments)]
+    async fn warmup_pack(
+        &self,
+        spec: crate::ttft::CartridgeSpec,
+        _scope: Option<String>,
+        _tier: evon_kv::SgaTier,
+        _pack_id: String,
+        _generation: u64,
+        _background: bool,
+    ) -> Result<(usize, String, f64, u64, bool), ServerError> {
+        let (toks, src, ms, bytes) = self.warmup_cartridge(spec).await?;
+        Ok((toks, src, ms, bytes, false))
+    }
+
+    /// Demotes or deletes all cached entries belonging to `pack_id`.
+    async fn remove_pack(&self, _pack_id: String, _purge_disk: bool) -> usize {
+        0
+    }
+
     /// Returns opt-in per-request decode provenance recorded for `request_id`, if available.
     fn request_provenance(&self, _request_id: &str) -> Option<crate::protocol::RequestProvenance> {
+        None
+    }
+
+    /// Returns lightweight `(cache_hit_tier, diverged_at_token, nearest_candidate_id)` for HTTP headers.
+    fn request_cache_diag(
+        &self,
+        _request_id: &str,
+    ) -> Option<(String, Option<usize>, Option<String>)> {
         None
     }
 
@@ -103,36 +133,46 @@ impl MockBackend {
         // emit a deterministic OpenAI native tool call.
         if last_role != "tool" && !tools_disabled {
             if let Some(tools) = req.tools.as_deref().filter(|t| !t.is_empty()) {
-                let forced = req.tool_choice.as_ref().and_then(|tc| tc.forced_name());
-                let chosen = forced
-                    .and_then(|name| tools.iter().find(|t| t.function.name == name))
-                    .unwrap_or(&tools[0]);
-                let args = mock_args_for_tool(&chosen.function.name);
-                return ChatCompletionResponse {
-                    id: "chatcmpl-evon-mock".into(),
-                    object: "chat.completion".into(),
-                    model: req.model.clone(),
-                    choices: vec![CompletionChoice {
-                        index: 0,
-                        message: CompletionMessage {
-                            role: "assistant".into(),
-                            content: None,
-                            reasoning_content: None,
-                            tool_calls: Some(vec![ToolCall {
-                                id: "call_evon_mock_0".into(),
-                                r#type: "function".into(),
-                                function: FunctionCall {
-                                    name: chosen.function.name.clone(),
-                                    arguments: args,
-                                },
-                            }]),
-                            tool_call_id: None,
-                            name: None,
-                        },
-                        finish_reason: "tool_calls".into(),
-                    }],
-                    usage: None,
-                };
+                let allowed_ref = req.allowed_tools.as_deref();
+                let eligible: Vec<&ToolDefinition> = tools
+                    .iter()
+                    .filter(|t| {
+                        allowed_ref.is_none_or(|allow| allow.iter().any(|a| a == &t.function.name))
+                    })
+                    .collect();
+                if !eligible.is_empty() {
+                    let forced = req.tool_choice.as_ref().and_then(|tc| tc.forced_name());
+                    let chosen = forced
+                        .and_then(|name| eligible.iter().copied().find(|t| t.function.name == name))
+                        .unwrap_or(eligible[0]);
+                    let args = mock_args_for_tool(&chosen.function.name);
+                    return ChatCompletionResponse {
+                        id: "chatcmpl-evon-mock".into(),
+                        object: "chat.completion".into(),
+                        model: req.model.clone(),
+                        choices: vec![CompletionChoice {
+                            index: 0,
+                            message: CompletionMessage {
+                                role: "assistant".into(),
+                                content: None,
+                                reasoning_content: None,
+                                tool_calls: Some(vec![ToolCall {
+                                    id: "call_evon_mock_0".into(),
+                                    r#type: "function".into(),
+                                    function: FunctionCall {
+                                        name: chosen.function.name.clone(),
+                                        arguments: args,
+                                    },
+                                }]),
+                                tool_call_id: None,
+                                name: None,
+                                cache_control: None,
+                            },
+                            finish_reason: "tool_calls".into(),
+                        }],
+                        usage: None,
+                    };
+                }
             }
         }
 
@@ -155,6 +195,7 @@ impl MockBackend {
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
+                    cache_control: None,
                 },
                 finish_reason: "stop".into(),
             }],

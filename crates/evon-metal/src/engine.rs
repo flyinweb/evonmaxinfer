@@ -25,6 +25,9 @@ pub struct GenerateOptions {
     pub json_constraint: Option<evon_sampler::StructuredOutputSpec>,
     /// When `true`, bans `<tool_call>` / `</tool_call>` tokens (used for `tool_choice: "none"`).
     pub ban_tool_calls: bool,
+    /// Optional Manus "Mask, Don't Remove" allowed tool names enforced during decode.
+    /// `None` = unrestricted; `Some(vec![])` = ban all tool calls; `Some(names)` = mask to subset.
+    pub allowed_tools: Option<Vec<String>>,
     /// Optional client stop sequences (stops generation once matched in decoded output).
     pub stop_sequences: Vec<String>,
 }
@@ -43,9 +46,27 @@ impl Default for GenerateOptions {
             seed: None,
             json_constraint: None,
             ban_tool_calls: false,
+            allowed_tools: None,
             stop_sequences: Vec::new(),
         }
     }
+}
+
+/// Hierarchical prefix anchor boundary checkpointed on `128`-token alignment.
+#[derive(Debug, Clone)]
+pub struct AnchorBoundary {
+    /// Exact token offset of the boundary (rounded down to `& !127`).
+    pub token_offset: usize,
+    /// Target Oracle storage tier (`SGA_KEEP`, `SGA_DEFAULT`, or `PGA`).
+    pub tier: evon_kv::SgaTier,
+    /// Optional visibility scope (`None` = public shared SGA, `Some` = tenant/session private).
+    pub scope: Option<String>,
+    /// Friendly label (`"auto-tools"`, `"auto-sys"`, `"cache-bp-0"`, etc.).
+    pub label: String,
+    /// Optional dynamic pack ID.
+    pub pack_id: Option<String>,
+    /// Optional pack generation.
+    pub generation: u64,
 }
 
 /// Statistics returned by `Qwen4NativeEngine::prefill_tokens`.
@@ -61,6 +82,14 @@ pub struct PrefillStats {
     pub prefill_ms: f64,
     /// Prompt throughput in tokens per second.
     pub prefill_tok_s: f64,
+    /// Cache tier that served the prefix hit (`"L1_SLOT"`, `"L2_HOT_RAM"`, `"SGA_KEEP"`, `"SGA_DEFAULT"`, `"PGA"`, or `"MISS"`).
+    pub cache_hit_tier: String,
+    /// Label of the matched checkpoint, if any.
+    pub matched_checkpoint_label: Option<String>,
+    /// First token index where live prompt diverged from nearest `SGA_KEEP`/`SGA_DEFAULT` candidate.
+    pub diverged_at_token: Option<usize>,
+    /// Closest visible `SGA_KEEP`/`SGA_DEFAULT` candidate ID/label.
+    pub nearest_candidate_id: Option<String>,
 }
 
 /// Configuration for the bounded NVMe + optional RAM prefix checkpoint store.
@@ -94,6 +123,32 @@ pub struct WarmupPrefixSpec {
     pub name: String,
     /// Tokenized prompt prefix (aligned down to a multiple of `64` tokens).
     pub tokens: Vec<u32>,
+    /// Optional `L0` `<tools>` base boundary token count (checkpointed separately for reuse across system edits).
+    pub l0_tools_tokens: Option<usize>,
+    /// Target Oracle storage tier (default `SgaTier::Keep`).
+    pub tier: evon_kv::SgaTier,
+    /// Optional tenant visibility scope (`None` = public shared SGA).
+    pub scope: Option<String>,
+    /// Optional owning dynamic pack ID.
+    pub pack_id: Option<String>,
+    /// Monotonic pack generation counter.
+    pub generation: u64,
+}
+
+impl WarmupPrefixSpec {
+    /// Convenience constructor for a public `SGA_KEEP` pinned cartridge with no separate `L0` split.
+    #[must_use]
+    pub fn simple(name: impl Into<String>, tokens: Vec<u32>) -> Self {
+        Self {
+            name: name.into(),
+            tokens,
+            l0_tools_tokens: None,
+            tier: evon_kv::SgaTier::Keep,
+            scope: None,
+            pack_id: None,
+            generation: 0,
+        }
+    }
 }
 
 /// Result summary for a single warmed cartridge.
@@ -103,7 +158,7 @@ pub struct WarmupReport {
     pub name: String,
     /// Exact cached token count (`0` if skipped as `< 64` tokens).
     pub cached_tokens: usize,
-    /// Source: `"nvme_cached"`, `"compiled_to_nvme"`, `"already_warm"`, or `"skipped_short"`.
+    /// Source: `"nvme_cached"`, `"promoted_from_recycle"`, `"compiled_to_nvme"`, `"preempted_partial"`, `"already_warm"`, or `"skipped_short"`.
     pub source: &'static str,
     /// Wall-clock duration spent preparing/indexing this cartridge (ms).
     pub elapsed_ms: f64,
@@ -156,6 +211,8 @@ pub struct LiveEngineDiagnostics {
     pub pinned_cartridges: usize,
     /// Whether engine runs in multi-slot paged KV mode.
     pub paged_kv_mode: bool,
+    /// Oracle 4-zone SGA/PGA entry and byte breakdown.
+    pub sga_tiers: evon_kv::SgaTierStats,
 }
 
 /// Lightweight telemetry snapshot of the prefix checkpoint store.
@@ -179,6 +236,8 @@ pub struct PrefixCacheStats {
     pub last_restore_ms: f64,
     /// Most recent checkpoint save latency (ms).
     pub last_save_ms: f64,
+    /// Oracle 4-zone SGA/PGA stats.
+    pub sga_tiers: evon_kv::SgaTierStats,
 }
 
 /// Complete generation output and timing telemetry from `Qwen4NativeEngine`.
@@ -218,6 +277,14 @@ pub struct GenerateOutput {
     pub token_sources: Vec<String>,
     /// Whether `token_sources` was truncated because `completion_tokens > 256`.
     pub token_sources_truncated: bool,
+    /// Cache tier that served the prefix hit (`"L1_SLOT"`, `"L2_HOT_RAM"`, `"SGA_KEEP"`, `"SGA_DEFAULT"`, `"PGA"`, or `"MISS"`).
+    pub cache_hit_tier: String,
+    /// Label of matched checkpoint, if any.
+    pub matched_checkpoint_label: Option<String>,
+    /// Exact token index where prompt diverged from nearest `SGA_KEEP`/`SGA_DEFAULT` entry.
+    pub diverged_at_token: Option<usize>,
+    /// Closest visible `SGA_KEEP`/`SGA_DEFAULT` candidate ID/label.
+    pub nearest_candidate_id: Option<String>,
 }
 
 /// Maximum number of ordered per-token provenance records stored per request.
@@ -232,7 +299,9 @@ mod macos {
     use evon_gguf::{
         qwen4_ple_ngram_hashes, EngramPleCache, GgufFile, Qwen4GgufMeta, Qwen4Tokenizer,
     };
-    use evon_sampler::{JsonConstraintAutomaton, ReasoningBudgetSampler, StopReason};
+    use evon_sampler::{
+        AllowedToolsAutomaton, JsonConstraintAutomaton, ReasoningBudgetSampler, StopReason,
+    };
     use metal::MTLDispatchType;
 
     use crate::{
@@ -244,8 +313,8 @@ mod macos {
     };
 
     use super::{
-        GenerateOptions, GenerateOutput, PrefillStats, PrefixCacheConfig, PrefixCacheStats,
-        WarmupPrefixSpec, WarmupReport,
+        AnchorBoundary, GenerateOptions, GenerateOutput, PrefillStats, PrefixCacheConfig,
+        PrefixCacheStats, WarmupPrefixSpec, WarmupReport,
     };
 
     fn ensure_cb_completed(cb: &metal::CommandBufferRef, stage: &str) -> Result<(), MetalError> {
@@ -466,6 +535,10 @@ mod macos {
         model_fingerprint: [u8; 32],
         /// Optional bounded NVMe SSD checkpoint index (`20 GiB` default, `< 4 MiB` RAM).
         nvme_index: Option<evon_kv::NvmeCheckpointIndex>,
+        /// Lightweight shadow path tracker for Marconi branch-point discovery & divergence diags.
+        hiradix: evon_kv::HiRadixTree,
+        /// Optional bounded L2 Hot-RAM SGA payload pool (`0 B` on `< 24 GiB` hosts).
+        hot_ram_cache: evon_kv::HotRamSgaCache,
         /// High-water mark of dirty token slots written in `slots[0]` since reset/restore.
         slot0_dirty_tokens: usize,
         /// High-water mark of dirty token slots written in `mtp_state` since reset/restore.
@@ -829,6 +902,8 @@ mod macos {
                 frspec_extra_len: 0,
                 model_fingerprint,
                 nvme_index: None,
+                hiradix: evon_kv::HiRadixTree::new(),
+                hot_ram_cache: evon_kv::HotRamSgaCache::new(0),
                 slot0_dirty_tokens: 0,
                 mtp_dirty_tokens: 0,
                 last_live_scope: None,
@@ -979,14 +1054,23 @@ mod macos {
                 kv_valid_tokens,
                 resident_slots,
                 max_slots: self.slots.len(),
-                prefix_hot_used_bytes,
-                prefix_hot_budget_bytes,
+                prefix_hot_used_bytes: if self.paged_kv.is_some() {
+                    prefix_hot_used_bytes
+                } else {
+                    self.hot_ram_cache.used_bytes()
+                },
+                prefix_hot_budget_bytes: if self.paged_kv.is_some() {
+                    prefix_hot_budget_bytes
+                } else {
+                    self.hot_ram_cache.budget_bytes()
+                },
                 ple_lru_slab_bytes: 64 * 1024 * 1024,
                 prefix_disk_used_bytes: pst.nvme_bytes,
                 prefix_disk_budget_bytes: pst.max_ssd_bytes,
                 nvme_entries: pst.nvme_entries,
                 pinned_cartridges: pst.pinned_cartridges,
                 paged_kv_mode: self.paged_kv.is_some(),
+                sga_tiers: pst.sga_tiers,
             }
         }
 
@@ -1279,6 +1363,7 @@ mod macos {
         /// Configures the bounded NVMe SSD checkpoint store (`20 GiB` default, `< 4 MiB` RAM).
         pub fn configure_prefix_cache(&mut self, cfg: PrefixCacheConfig) -> Result<(), MetalError> {
             let tag = self.kv_mode_tag();
+            self.hot_ram_cache = evon_kv::HotRamSgaCache::new(cfg.hot_ram_budget_bytes);
             if let Some(dir) = cfg.snapshot_dir {
                 let idx = evon_kv::NvmeCheckpointIndex::open(
                     dir,
@@ -1287,11 +1372,15 @@ mod macos {
                     tag,
                 )
                 .map_err(|e| MetalError::Runtime(format!("open nvme prefix cache: {e}")))?;
+                let mut tiers = idx.tier_stats();
+                tiers.hot_ram_used_bytes = self.hot_ram_cache.used_bytes();
+                tiers.hot_ram_budget_bytes = self.hot_ram_cache.budget_bytes();
                 self.prefix_stats.nvme_enabled = true;
                 self.prefix_stats.nvme_entries = idx.len();
                 self.prefix_stats.pinned_cartridges = idx.pinned_count();
                 self.prefix_stats.nvme_bytes = idx.total_disk_bytes();
                 self.prefix_stats.max_ssd_bytes = idx.max_disk_bytes();
+                self.prefix_stats.sga_tiers = tiers;
                 self.nvme_index = Some(idx);
             } else {
                 self.nvme_index = None;
@@ -1300,6 +1389,7 @@ mod macos {
                 self.prefix_stats.pinned_cartridges = 0;
                 self.prefix_stats.nvme_bytes = 0;
                 self.prefix_stats.max_ssd_bytes = 0;
+                self.prefix_stats.sga_tiers = evon_kv::SgaTierStats::default();
             }
             Ok(())
         }
@@ -1309,13 +1399,36 @@ mod macos {
         pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
             let mut st = self.prefix_stats.clone();
             if let Some(ref idx) = self.nvme_index {
+                let mut tiers = idx.tier_stats();
+                tiers.hot_ram_used_bytes = self.hot_ram_cache.used_bytes();
+                tiers.hot_ram_budget_bytes = self.hot_ram_cache.budget_bytes();
                 st.nvme_enabled = true;
                 st.nvme_entries = idx.len();
                 st.pinned_cartridges = idx.pinned_count();
                 st.nvme_bytes = idx.total_disk_bytes();
                 st.max_ssd_bytes = idx.max_disk_bytes();
+                st.sga_tiers = tiers;
             }
             st
+        }
+
+        /// Demotes older generations of `pack_id` from `SGA_KEEP -> SGA_RECYCLE`.
+        pub fn demote_pack_to_recycle(&mut self, pack_id: &str, keep_generation: u64) -> usize {
+            self.nvme_index.as_mut().map_or(0, |idx| {
+                idx.demote_pack_to_recycle(pack_id, keep_generation)
+            })
+        }
+
+        /// Removes or demotes entries owned by `pack_id`.
+        pub fn remove_pack(&mut self, pack_id: &str, purge_disk: bool) -> usize {
+            let n = self
+                .nvme_index
+                .as_mut()
+                .map_or(0, |idx| idx.remove_pack(pack_id, purge_disk));
+            if purge_disk {
+                self.hot_ram_cache.clear();
+            }
+            n
         }
 
         /// Clears indexed prefix checkpoints (unpinned only when `include_pinned == false`).
@@ -1326,11 +1439,15 @@ mod macos {
                 self.prefix_stats.pinned_cartridges = idx.pinned_count();
                 self.prefix_stats.nvme_bytes = idx.total_disk_bytes();
             }
+            if include_pinned {
+                self.hot_ram_cache.clear();
+            }
         }
 
         /// Streams `slots[0]` (+ optional `blk.40` MTP state & `h_prev`) directly into an
         /// `EVONSNAP` v2 file on NVMe SSD with zero large heap allocations (`0o600` on Unix).
-        fn save_slot0_checkpoint_nvme(
+        #[allow(clippy::too_many_arguments)]
+        fn save_slot0_checkpoint_nvme_ex(
             &mut self,
             tokens: &[u32],
             sync_mtp: bool,
@@ -1338,6 +1455,9 @@ mod macos {
             label: &str,
             pinned: bool,
             is_anchor: bool,
+            tier: evon_kv::SgaTier,
+            pack_id: Option<&str>,
+            generation: u64,
         ) -> Result<u64, MetalError> {
             if self.paged_kv.is_some() {
                 return Ok(0);
@@ -1403,6 +1523,14 @@ mod macos {
             let mtp_kv_v_ptr = self.mtp_state.kv_v.contents().cast::<u8>();
             let mtp_pool_ptr = self.mtp_state.idx_k_pooled.contents().cast::<u8>();
 
+            let mut hot_buf: Option<Vec<u8>> = if tier == evon_kv::SgaTier::Keep
+                && self.hot_ram_cache.budget_bytes() >= expected_payload
+            {
+                Some(Vec::with_capacity(expected_payload as usize))
+            } else {
+                None
+            };
+
             let (_hdr, file_bytes) = evon_kv::write_v2_streaming_0600(
                 &path,
                 self.model_fingerprint,
@@ -1412,27 +1540,33 @@ mod macos {
                 tokens,
                 expected_payload,
                 |sink| {
+                    let mut write_seg = |slice: &[u8]| -> Result<(), evon_kv::KvError> {
+                        if let Some(ref mut hb) = hot_buf {
+                            hb.extend_from_slice(slice);
+                        }
+                        sink.write_all(slice)
+                    };
                     unsafe {
-                        sink.write_all(std::slice::from_raw_parts(
+                        write_seg(std::slice::from_raw_parts(
                             ssm_ptr,
                             evon_kv::CHECKPOINT_SSM_BYTES as usize,
                         ))?;
-                        sink.write_all(std::slice::from_raw_parts(
+                        write_seg(std::slice::from_raw_parts(
                             conv_ptr,
                             evon_kv::CHECKPOINT_CONV_BYTES as usize,
                         ))?;
-                        sink.write_all(std::slice::from_raw_parts(
+                        write_seg(std::slice::from_raw_parts(
                             ple_ptr,
                             evon_kv::CHECKPOINT_PLE_CONV_BYTES as usize,
                         ))?;
-                        sink.write_all(std::slice::from_raw_parts(
+                        write_seg(std::slice::from_raw_parts(
                             ring_ptr,
                             evon_kv::CHECKPOINT_QSA_RING_BYTES as usize,
                         ))?;
                         for qs in 0..n_qsa {
                             for kh in 0..2 {
                                 let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
-                                sink.write_all(std::slice::from_raw_parts(
+                                write_seg(std::slice::from_raw_parts(
                                     kv_k_ptr.add(off),
                                     copy_kv_bytes,
                                 ))?;
@@ -1441,7 +1575,7 @@ mod macos {
                         for qs in 0..n_qsa {
                             for kh in 0..2 {
                                 let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
-                                sink.write_all(std::slice::from_raw_parts(
+                                write_seg(std::slice::from_raw_parts(
                                     kv_v_ptr.add(off),
                                     copy_kv_bytes,
                                 ))?;
@@ -1449,35 +1583,35 @@ mod macos {
                         }
                         for qs in 0..n_qsa {
                             let off = qs * s0_pool_layer_bytes;
-                            sink.write_all(std::slice::from_raw_parts(
+                            write_seg(std::slice::from_raw_parts(
                                 pool_ptr.add(off),
                                 copy_pool_bytes,
                             ))?;
                         }
                         if has_mtp {
-                            sink.write_all(std::slice::from_raw_parts(
+                            write_seg(std::slice::from_raw_parts(
                                 h_prev_ptr,
                                 evon_kv::CHECKPOINT_MTP_H_PREV_BYTES as usize,
                             ))?;
-                            sink.write_all(std::slice::from_raw_parts(
+                            write_seg(std::slice::from_raw_parts(
                                 mtp_ring_ptr,
                                 evon_kv::CHECKPOINT_MTP_RING_BYTES as usize,
                             ))?;
                             for kh in 0..2 {
                                 let off = kh * mtp_head_stride;
-                                sink.write_all(std::slice::from_raw_parts(
+                                write_seg(std::slice::from_raw_parts(
                                     mtp_kv_k_ptr.add(off),
                                     mtp_copy_kv_bytes,
                                 ))?;
                             }
                             for kh in 0..2 {
                                 let off = kh * mtp_head_stride;
-                                sink.write_all(std::slice::from_raw_parts(
+                                write_seg(std::slice::from_raw_parts(
                                     mtp_kv_v_ptr.add(off),
                                     mtp_copy_kv_bytes,
                                 ))?;
                             }
-                            sink.write_all(std::slice::from_raw_parts(
+                            write_seg(std::slice::from_raw_parts(
                                 mtp_pool_ptr,
                                 mtp_copy_pool_bytes,
                             ))?;
@@ -1488,6 +1622,10 @@ mod macos {
             )
             .map_err(|e| MetalError::Runtime(format!("save EVONSNAP v2: {e}")))?;
 
+            if let Some(hb) = hot_buf {
+                self.hot_ram_cache
+                    .insert(filename.clone(), std::sync::Arc::new(hb));
+            }
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
             self.prefix_stats.last_save_ms = elapsed_ms;
             if let Some(ref mut idx) = self.nvme_index {
@@ -1499,7 +1637,7 @@ mod macos {
                         label: label.to_string(),
                         tokens: tokens.to_vec(),
                         has_mtp_kv: has_mtp,
-                        pinned,
+                        pinned: pinned || tier == evon_kv::SgaTier::Keep,
                         is_anchor,
                         file_bytes,
                         last_access: 0,
@@ -1507,6 +1645,11 @@ mod macos {
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0),
+                        tier,
+                        pack_id: pack_id.map(str::to_string),
+                        generation,
+                        hit_count: 0,
+                        saved_compute_ms: 0.0,
                     },
                 );
                 self.prefix_stats.nvme_entries = idx.len();
@@ -1518,10 +1661,10 @@ mod macos {
 
         /// Streams an `EVONSNAP` v2 file directly from NVMe into `slots[0]` (+ `blk.40` MTP state
         /// & `h_prev`), verifying CRC32 before committing and zeroing any stale dirty tails.
-        fn restore_slot0_checkpoint_nvme(
+        fn restore_slot0_checkpoint_nvme_with_tier(
             &mut self,
             entry: &evon_kv::NvmeCheckpointEntry,
-        ) -> Result<usize, MetalError> {
+        ) -> Result<(usize, &'static str), MetalError> {
             let t0 = Instant::now();
             let tag = self.kv_mode_tag();
             let s0_max_ctx = self.slots[0].max_ctx;
@@ -1570,97 +1713,151 @@ mod macos {
             let mtp_kv_v_ptr = self.mtp_state.kv_v.contents().cast::<u8>();
             let mtp_pool_ptr = self.mtp_state.idx_k_pooled.contents().cast::<u8>();
 
-            let res = evon_kv::read_v2_streaming_verified(
-                &entry.path,
-                &self.model_fingerprint,
-                tag,
-                |src, _len| {
+            let fname_key = entry
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let hot_hit = self.hot_ram_cache.get(&fname_key);
+            let mut tier_label = entry.tier.as_str();
+            let (has_mtp_restored, tokens) = if let Some(buf) = hot_hit {
+                // Fast L2 Hot-RAM memcpy path (`< 3 ms`, verified payload on insert).
+                let mut cur = 0usize;
+                let mut copy_seg = |dst: *mut u8, len: usize| {
                     unsafe {
-                        src.read_exact(std::slice::from_raw_parts_mut(
-                            ssm_ptr,
-                            evon_kv::CHECKPOINT_SSM_BYTES as usize,
-                        ))?;
-                        src.read_exact(std::slice::from_raw_parts_mut(
-                            conv_a_ptr,
-                            evon_kv::CHECKPOINT_CONV_BYTES as usize,
-                        ))?;
-                        src.read_exact(std::slice::from_raw_parts_mut(
-                            ple_ptr,
-                            evon_kv::CHECKPOINT_PLE_CONV_BYTES as usize,
-                        ))?;
-                        src.read_exact(std::slice::from_raw_parts_mut(
-                            ring_ptr,
-                            evon_kv::CHECKPOINT_QSA_RING_BYTES as usize,
-                        ))?;
-                        for qs in 0..n_qsa {
-                            for kh in 0..2 {
-                                let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
-                                src.read_exact(std::slice::from_raw_parts_mut(
-                                    kv_k_ptr.add(off),
-                                    copy_kv_bytes,
-                                ))?;
-                            }
-                        }
-                        for qs in 0..n_qsa {
-                            for kh in 0..2 {
-                                let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
-                                src.read_exact(std::slice::from_raw_parts_mut(
-                                    kv_v_ptr.add(off),
-                                    copy_kv_bytes,
-                                ))?;
-                            }
-                        }
-                        for qs in 0..n_qsa {
-                            let off = qs * s0_pool_layer_bytes;
-                            src.read_exact(std::slice::from_raw_parts_mut(
-                                pool_ptr.add(off),
-                                copy_pool_bytes,
-                            ))?;
-                        }
-                        if has_mtp {
-                            src.read_exact(std::slice::from_raw_parts_mut(
-                                h_prev_ptr,
-                                evon_kv::CHECKPOINT_MTP_H_PREV_BYTES as usize,
-                            ))?;
-                            src.read_exact(std::slice::from_raw_parts_mut(
-                                mtp_ring_ptr,
-                                evon_kv::CHECKPOINT_MTP_RING_BYTES as usize,
-                            ))?;
-                            for kh in 0..2 {
-                                let off = kh * mtp_head_stride;
-                                src.read_exact(std::slice::from_raw_parts_mut(
-                                    mtp_kv_k_ptr.add(off),
-                                    mtp_copy_kv_bytes,
-                                ))?;
-                            }
-                            for kh in 0..2 {
-                                let off = kh * mtp_head_stride;
-                                src.read_exact(std::slice::from_raw_parts_mut(
-                                    mtp_kv_v_ptr.add(off),
-                                    mtp_copy_kv_bytes,
-                                ))?;
-                            }
-                            src.read_exact(std::slice::from_raw_parts_mut(
-                                mtp_pool_ptr,
-                                mtp_copy_pool_bytes,
-                            ))?;
-                        }
+                        std::ptr::copy_nonoverlapping(buf.as_ptr().add(cur), dst, len);
                     }
-                    Ok(())
-                },
-            );
-
-            let (hdr, tokens) = match res {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some(ref mut idx) = self.nvme_index {
-                        idx.remove_by_path(&entry.path);
+                    cur += len;
+                };
+                copy_seg(ssm_ptr, evon_kv::CHECKPOINT_SSM_BYTES as usize);
+                copy_seg(conv_a_ptr, evon_kv::CHECKPOINT_CONV_BYTES as usize);
+                copy_seg(ple_ptr, evon_kv::CHECKPOINT_PLE_CONV_BYTES as usize);
+                copy_seg(ring_ptr, evon_kv::CHECKPOINT_QSA_RING_BYTES as usize);
+                for qs in 0..n_qsa {
+                    for kh in 0..2 {
+                        let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
+                        unsafe { copy_seg(kv_k_ptr.add(off), copy_kv_bytes) };
                     }
-                    self.reset_slot(0);
-                    return Err(MetalError::Runtime(format!(
-                        "corrupt EVONSNAP v2 dropped: {e}"
-                    )));
                 }
+                for qs in 0..n_qsa {
+                    for kh in 0..2 {
+                        let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
+                        unsafe { copy_seg(kv_v_ptr.add(off), copy_kv_bytes) };
+                    }
+                }
+                for qs in 0..n_qsa {
+                    let off = qs * s0_pool_layer_bytes;
+                    unsafe { copy_seg(pool_ptr.add(off), copy_pool_bytes) };
+                }
+                if has_mtp {
+                    copy_seg(h_prev_ptr, evon_kv::CHECKPOINT_MTP_H_PREV_BYTES as usize);
+                    copy_seg(mtp_ring_ptr, evon_kv::CHECKPOINT_MTP_RING_BYTES as usize);
+                    for kh in 0..2 {
+                        let off = kh * mtp_head_stride;
+                        unsafe { copy_seg(mtp_kv_k_ptr.add(off), mtp_copy_kv_bytes) };
+                    }
+                    for kh in 0..2 {
+                        let off = kh * mtp_head_stride;
+                        unsafe { copy_seg(mtp_kv_v_ptr.add(off), mtp_copy_kv_bytes) };
+                    }
+                    copy_seg(mtp_pool_ptr, mtp_copy_pool_bytes);
+                }
+                tier_label = "L2_HOT_RAM";
+                (has_mtp, entry.tokens.clone())
+            } else {
+                let res = evon_kv::read_v2_streaming_verified(
+                    &entry.path,
+                    &self.model_fingerprint,
+                    tag,
+                    |src, _len| {
+                        unsafe {
+                            src.read_exact(std::slice::from_raw_parts_mut(
+                                ssm_ptr,
+                                evon_kv::CHECKPOINT_SSM_BYTES as usize,
+                            ))?;
+                            src.read_exact(std::slice::from_raw_parts_mut(
+                                conv_a_ptr,
+                                evon_kv::CHECKPOINT_CONV_BYTES as usize,
+                            ))?;
+                            src.read_exact(std::slice::from_raw_parts_mut(
+                                ple_ptr,
+                                evon_kv::CHECKPOINT_PLE_CONV_BYTES as usize,
+                            ))?;
+                            src.read_exact(std::slice::from_raw_parts_mut(
+                                ring_ptr,
+                                evon_kv::CHECKPOINT_QSA_RING_BYTES as usize,
+                            ))?;
+                            for qs in 0..n_qsa {
+                                for kh in 0..2 {
+                                    let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
+                                    src.read_exact(std::slice::from_raw_parts_mut(
+                                        kv_k_ptr.add(off),
+                                        copy_kv_bytes,
+                                    ))?;
+                                }
+                            }
+                            for qs in 0..n_qsa {
+                                for kh in 0..2 {
+                                    let off = qs * s0_kv_layer_bytes + kh * s0_head_stride;
+                                    src.read_exact(std::slice::from_raw_parts_mut(
+                                        kv_v_ptr.add(off),
+                                        copy_kv_bytes,
+                                    ))?;
+                                }
+                            }
+                            for qs in 0..n_qsa {
+                                let off = qs * s0_pool_layer_bytes;
+                                src.read_exact(std::slice::from_raw_parts_mut(
+                                    pool_ptr.add(off),
+                                    copy_pool_bytes,
+                                ))?;
+                            }
+                            if has_mtp {
+                                src.read_exact(std::slice::from_raw_parts_mut(
+                                    h_prev_ptr,
+                                    evon_kv::CHECKPOINT_MTP_H_PREV_BYTES as usize,
+                                ))?;
+                                src.read_exact(std::slice::from_raw_parts_mut(
+                                    mtp_ring_ptr,
+                                    evon_kv::CHECKPOINT_MTP_RING_BYTES as usize,
+                                ))?;
+                                for kh in 0..2 {
+                                    let off = kh * mtp_head_stride;
+                                    src.read_exact(std::slice::from_raw_parts_mut(
+                                        mtp_kv_k_ptr.add(off),
+                                        mtp_copy_kv_bytes,
+                                    ))?;
+                                }
+                                for kh in 0..2 {
+                                    let off = kh * mtp_head_stride;
+                                    src.read_exact(std::slice::from_raw_parts_mut(
+                                        mtp_kv_v_ptr.add(off),
+                                        mtp_copy_kv_bytes,
+                                    ))?;
+                                }
+                                src.read_exact(std::slice::from_raw_parts_mut(
+                                    mtp_pool_ptr,
+                                    mtp_copy_pool_bytes,
+                                ))?;
+                            }
+                        }
+                        Ok(())
+                    },
+                );
+                let (hdr, toks) = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(ref mut idx) = self.nvme_index {
+                            idx.remove_by_path(&entry.path);
+                        }
+                        self.reset_slot(0);
+                        return Err(MetalError::Runtime(format!(
+                            "corrupt EVONSNAP v2 dropped: {e}"
+                        )));
+                    }
+                };
+                (hdr.has_mtp_kv, toks)
             };
 
             // Zero any previously dirty tail beyond the restored range so zero stale bytes remain.
@@ -1682,7 +1879,7 @@ mod macos {
                         }
                     }
                 }
-                if hdr.has_mtp_kv && old_dirty_mtp > mtp_n {
+                if has_mtp_restored && old_dirty_mtp > mtp_n {
                     let z_len = (old_dirty_mtp.min(mtp_max_ctx) - mtp_n) * elem;
                     let zp_start = mtp_n / 4;
                     let zp_end = old_dirty_mtp.min(mtp_max_ctx).div_ceil(4);
@@ -1695,23 +1892,31 @@ mod macos {
                     if zp_len > 0 {
                         std::ptr::write_bytes(mtp_pool_ptr.add(zp_start * 256), 0, zp_len);
                     }
-                } else if !hdr.has_mtp_kv {
+                } else if !has_mtp_restored {
                     self.mtp_state.reset();
                 }
             }
 
             self.slots[0].conv_flip = false;
             self.slot0_dirty_tokens = n_tok;
-            self.mtp_dirty_tokens = if hdr.has_mtp_kv { mtp_n } else { 0 };
+            self.mtp_dirty_tokens = if has_mtp_restored { mtp_n } else { 0 };
             self.seq_pos = n_tok;
-            self.mtp_pos = if hdr.has_mtp_kv { mtp_n } else { 0 };
+            self.mtp_pos = if has_mtp_restored { mtp_n } else { 0 };
             self.mtp_sync_toks.clear();
             self.mtp_sync_h.clear();
             self.live_h_prev_valid = false;
             self.slot_histories[0] = tokens.iter().map(|&t| t as i32).collect();
 
             self.prefix_stats.last_restore_ms = t0.elapsed().as_secs_f64() * 1e3;
-            Ok(n_tok)
+            Ok((n_tok, tier_label))
+        }
+
+        fn restore_slot0_checkpoint_nvme(
+            &mut self,
+            entry: &evon_kv::NvmeCheckpointEntry,
+        ) -> Result<usize, MetalError> {
+            self.restore_slot0_checkpoint_nvme_with_tier(entry)
+                .map(|(n, _)| n)
         }
 
         /// Streams `slot_id` + its `PagedKvGpuPool` pages into an `EVONSNAP` v2 file (`has_mtp=false`).
@@ -1859,6 +2064,17 @@ mod macos {
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0),
+                        tier: if pinned {
+                            evon_kv::SgaTier::Keep
+                        } else if scope.is_some() {
+                            evon_kv::SgaTier::Pga
+                        } else {
+                            evon_kv::SgaTier::Default
+                        },
+                        pack_id: None,
+                        generation: 0,
+                        hit_count: 0,
+                        saved_compute_ms: 0.0,
                     },
                 );
                 self.prefix_stats.nvme_entries = idx.len();
@@ -2060,101 +2276,277 @@ mod macos {
             specs: &[WarmupPrefixSpec],
         ) -> Result<Vec<WarmupReport>, MetalError> {
             let mut reports = Vec::with_capacity(specs.len());
+            let never_preempt = std::sync::atomic::AtomicUsize::new(0);
+            for spec in specs {
+                let (rep, _preempted) = self.warmup_prefix_preemptible(spec, &never_preempt)?;
+                reports.push(rep);
+            }
+            Ok(reports)
+        }
+
+        /// Compiles one prefix spec in `128`-token preemptible chunks. If `live_waiters > 0`
+        /// between chunks, checkpoints progress to `SGA_DEFAULT` and returns `(report, true)` so
+        /// live chat runs immediately within `< 300 ms`.
+        pub fn warmup_prefix_preemptible(
+            &mut self,
+            spec: &WarmupPrefixSpec,
+            live_waiters: &std::sync::atomic::AtomicUsize,
+        ) -> Result<(WarmupReport, bool), MetalError> {
+            let t0 = Instant::now();
             if self.nvme_index.is_none() {
-                for spec in specs {
-                    reports.push(WarmupReport {
+                return Ok((
+                    WarmupReport {
                         name: spec.name.clone(),
                         cached_tokens: 0,
                         source: "skipped_short",
                         elapsed_ms: 0.0,
                         file_bytes: 0,
-                    });
-                }
-                return Ok(reports);
+                    },
+                    false,
+                ));
             }
             let is_paged = self.paged_kv.is_some();
-
-            for spec in specs {
-                let t0 = Instant::now();
-                let aligned = (spec.tokens.len().min(self.max_ctx.saturating_sub(1))) & !127;
-                if aligned < evon_kv::PAGE_TOKENS {
-                    reports.push(WarmupReport {
+            let aligned = (spec.tokens.len().min(self.max_ctx.saturating_sub(1))) & !127;
+            if aligned < evon_kv::PAGE_TOKENS {
+                return Ok((
+                    WarmupReport {
                         name: spec.name.clone(),
                         cached_tokens: 0,
                         source: "skipped_short",
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
                         file_bytes: 0,
-                    });
-                    continue;
-                }
-                let prefix = &spec.tokens[..aligned];
-                let existing = self
-                    .nvme_index
-                    .as_ref()
-                    .and_then(|idx| idx.find_exact(prefix, None, !is_paged).cloned());
-                if let Some(ent) = existing {
-                    reports.push(WarmupReport {
+                    },
+                    false,
+                ));
+            }
+            let prefix = &spec.tokens[..aligned];
+            let scope_ref = spec.scope.as_deref();
+            let pinned = spec.tier == evon_kv::SgaTier::Keep;
+
+            // Fast path 1: already exact & warm in target tier.
+            if let Some(ent) = self
+                .nvme_index
+                .as_ref()
+                .and_then(|idx| idx.find_exact(prefix, scope_ref, !is_paged).cloned())
+                .filter(|e| {
+                    e.tier == spec.tier && (spec.pack_id.is_none() || e.pack_id == spec.pack_id)
+                })
+            {
+                return Ok((
+                    WarmupReport {
                         name: spec.name.clone(),
                         cached_tokens: aligned,
                         source: "nvme_cached",
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
                         file_bytes: ent.file_bytes,
-                    });
-                    continue;
-                }
+                    },
+                    false,
+                ));
+            }
 
-                // Compile from longest available matching prefix aligned to BATCH_MAX (saves startup GPU time!).
-                let start_off = if let Some(lcp) = self
-                    .nvme_index
-                    .as_mut()
-                    .and_then(|idx| idx.find_lcp_key(prefix, None, !is_paged, true))
-                    .filter(|ent| ent.tokens.len().is_multiple_of(BATCH_MAX))
-                {
-                    if is_paged {
-                        self.restore_paged_slot_checkpoint_nvme(0, &lcp)
-                            .unwrap_or(0)
+            // Fast path 2: instant rollback from `SGA_RECYCLE` / `SGA_DEFAULT` (`< 1 ms`, 0 GPU).
+            if pinned {
+                if let Some(ref pk) = spec.pack_id {
+                    if let Some(ent) = self.nvme_index.as_mut().and_then(|idx| {
+                        idx.promote_recycle_if_exact(
+                            prefix,
+                            scope_ref,
+                            !is_paged,
+                            pk,
+                            spec.generation,
+                        )
+                    }) {
+                        self.prefix_stats.pinned_cartridges =
+                            self.nvme_index.as_ref().map_or(0, |i| i.pinned_count());
+                        return Ok((
+                            WarmupReport {
+                                name: spec.name.clone(),
+                                cached_tokens: aligned,
+                                source: "promoted_from_recycle",
+                                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                                file_bytes: ent.file_bytes,
+                            },
+                            false,
+                        ));
+                    }
+                }
+            }
+
+            // Compile from longest matching prefix aligned to BATCH_MAX=128.
+            let start_off = if let Some(lcp) = self
+                .nvme_index
+                .as_mut()
+                .and_then(|idx| idx.find_lcp_key(prefix, scope_ref, !is_paged, true))
+                .filter(|ent| ent.tokens.len().is_multiple_of(BATCH_MAX))
+            {
+                if is_paged {
+                    self.restore_paged_slot_checkpoint_nvme(0, &lcp)
+                        .unwrap_or(0)
+                } else {
+                    self.restore_slot0_checkpoint_nvme(&lcp).unwrap_or(0)
+                }
+            } else {
+                self.reset_slot(0);
+                0
+            };
+
+            let l0_target = spec
+                .l0_tools_tokens
+                .map(|u| u & !127)
+                .filter(|&u| u >= BATCH_MAX && u < aligned);
+            let mut cur = start_off;
+            let mut l0_saved = l0_target.is_none_or(|t| {
+                self.nvme_index
+                    .as_ref()
+                    .is_some_and(|idx| idx.find_exact(&prefix[..t], scope_ref, !is_paged).is_some())
+            });
+
+            if is_paged {
+                while cur < prefix.len() {
+                    if cur > start_off
+                        && live_waiters.load(std::sync::atomic::Ordering::Relaxed) > 0
+                    {
+                        let b = self.save_paged_slot_checkpoint_nvme(
+                            0,
+                            &prefix[..cur],
+                            scope_ref,
+                            &format!("{}-partial", spec.name),
+                            false,
+                            true,
+                        )?;
+                        self.reset_slot(0);
+                        return Ok((
+                            WarmupReport {
+                                name: spec.name.clone(),
+                                cached_tokens: cur,
+                                source: "preempted_partial",
+                                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                                file_bytes: b,
+                            },
+                            true,
+                        ));
+                    }
+                    let next_end = if !l0_saved {
+                        l0_target.unwrap().min(cur + BATCH_MAX)
                     } else {
-                        self.restore_slot0_checkpoint_nvme(&lcp).unwrap_or(0)
+                        (cur + BATCH_MAX).min(prefix.len())
+                    };
+                    let entries: Vec<BatchTokenEntry> = (cur..next_end)
+                        .map(|pos| BatchTokenEntry {
+                            slot_id: 0,
+                            token_id: prefix[pos],
+                            seq_pos: pos as u32,
+                            wants_logits: false,
+                        })
+                        .collect();
+                    let _ = self.step_multislot(&entries, false)?;
+                    cur = next_end;
+                    if !l0_saved && Some(cur) == l0_target {
+                        let _ = self.save_paged_slot_checkpoint_nvme(
+                            0,
+                            &prefix[..cur],
+                            scope_ref,
+                            &format!("{}-l0-tools", spec.name),
+                            true,
+                            true,
+                        )?;
+                        l0_saved = true;
                     }
+                }
+                let file_bytes = self.save_paged_slot_checkpoint_nvme(
+                    0, prefix, scope_ref, &spec.name, pinned, true,
+                )?;
+                self.reset_slot(0);
+                return Ok((
+                    WarmupReport {
+                        name: spec.name.clone(),
+                        cached_tokens: aligned,
+                        source: "compiled_to_nvme",
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                        file_bytes,
+                    },
+                    false,
+                ));
+            }
+
+            // Single-slot preemptible 128-token chunked warmup with automatic L0 <tools> split.
+            while cur < prefix.len() {
+                if cur > start_off && live_waiters.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    let b = self.save_slot0_checkpoint_nvme_ex(
+                        &prefix[..cur],
+                        true,
+                        scope_ref,
+                        &format!("{}-partial", spec.name),
+                        false,
+                        true,
+                        evon_kv::SgaTier::Default,
+                        None,
+                        0,
+                    )?;
+                    self.reset_slot(0);
+                    return Ok((
+                        WarmupReport {
+                            name: spec.name.clone(),
+                            cached_tokens: cur,
+                            source: "preempted_partial",
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                            file_bytes: b,
+                        },
+                        true,
+                    ));
+                }
+                let chunk_cap = if !l0_saved {
+                    l0_target.unwrap()
                 } else {
-                    self.reset_slot(0);
-                    0
+                    prefix.len()
                 };
-                let file_bytes = if is_paged {
-                    let mut off = start_off;
-                    while off < prefix.len() {
-                        let nb = (prefix.len() - off).min(BATCH_MAX);
-                        let entries: Vec<BatchTokenEntry> = (0..nb)
-                            .map(|j| BatchTokenEntry {
-                                slot_id: 0,
-                                token_id: prefix[off + j],
-                                seq_pos: (off + j) as u32,
-                                wants_logits: false,
-                            })
-                            .collect();
-                        let _ = self.step_multislot(&entries, false)?;
-                        off += nb;
-                    }
-                    let b = self
-                        .save_paged_slot_checkpoint_nvme(0, prefix, None, &spec.name, true, true)?;
-                    self.reset_slot(0);
-                    b
+                let step = if live_waiters.load(std::sync::atomic::Ordering::Relaxed) == 0
+                    && spec.pack_id.is_none()
+                {
+                    // Startup eager warmup uses full double-buffered prefill_chunks_range to chunk_cap.
+                    chunk_cap
                 } else {
-                    self.prefill_chunks_range(prefix, start_off, true, BatchLogitsMode::None)?;
-                    let b = self
-                        .save_slot0_checkpoint_nvme(prefix, true, None, &spec.name, true, true)?;
-                    self.reset_slot(0);
-                    b
+                    (cur + BATCH_MAX).min(chunk_cap)
                 };
-                reports.push(WarmupReport {
+                self.prefill_chunks_range(&prefix[..step], cur, true, BatchLogitsMode::None)?;
+                cur = step;
+                if !l0_saved && Some(cur) == l0_target {
+                    let _ = self.save_slot0_checkpoint_nvme_ex(
+                        &prefix[..cur],
+                        true,
+                        scope_ref,
+                        &format!("{}-l0-tools", spec.name),
+                        true,
+                        true,
+                        evon_kv::SgaTier::Keep,
+                        None,
+                        0,
+                    )?;
+                    l0_saved = true;
+                }
+            }
+            let file_bytes = self.save_slot0_checkpoint_nvme_ex(
+                prefix,
+                true,
+                scope_ref,
+                &spec.name,
+                pinned,
+                true,
+                spec.tier,
+                spec.pack_id.as_deref(),
+                spec.generation,
+            )?;
+            self.reset_slot(0);
+            Ok((
+                WarmupReport {
                     name: spec.name.clone(),
                     cached_tokens: aligned,
                     source: "compiled_to_nvme",
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
                     file_bytes,
-                });
-            }
-            Ok(reports)
+                },
+                false,
+            ))
         }
 
         /// Runs double-buffered async `B=64` prefill chunks over `tokens[start_off..tokens.len()]`.
@@ -2803,6 +3195,31 @@ mod macos {
             cache_scope: Option<&str>,
             user_anchor_tokens: Option<usize>,
         ) -> Result<PrefillStats, MetalError> {
+            let anchors = user_anchor_tokens
+                .map(|u| {
+                    vec![AnchorBoundary {
+                        token_offset: u,
+                        tier: evon_kv::SgaTier::Default,
+                        scope: None,
+                        label: "auto-sys".to_string(),
+                        pack_id: None,
+                        generation: 0,
+                    }]
+                })
+                .unwrap_or_default();
+            self.prefill_tokens_with_anchors(tokens, sync_mtp, cache_scope, &anchors)
+        }
+
+        /// Hierarchical multi-anchor batched prefill integrating `L1_SLOT` -> `L2_HOT_RAM` ->
+        /// `SGA_KEEP` / `SGA_DEFAULT` / `PGA` NVMe restore, `HiRadixTree` speculative branch-point
+        /// discovery, Marconi utility tracking, and exact token-level divergence diagnostics.
+        pub fn prefill_tokens_with_anchors(
+            &mut self,
+            tokens: &[u32],
+            sync_mtp: bool,
+            cache_scope: Option<&str>,
+            anchors: &[AnchorBoundary],
+        ) -> Result<PrefillStats, MetalError> {
             if tokens.is_empty() {
                 return Err(MetalError::Runtime("empty prompt".into()));
             }
@@ -2813,6 +3230,18 @@ mod macos {
                     self.max_ctx
                 )));
             }
+            let scope_tag = cache_scope.map(evon_kv::canonical_scope_tag);
+            let branch_pts = self
+                .hiradix
+                .observe_and_find_branch_points(scope_tag.as_deref(), tokens);
+            let div_diag = self.nvme_index.as_ref().map(|idx| {
+                evon_kv::HiRadixTree::diagnose_divergence(
+                    idx.entries(),
+                    tokens,
+                    scope_tag.as_deref(),
+                )
+            });
+
             let scope_matches_live = match (&self.last_live_scope, cache_scope) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a == b,
@@ -2829,16 +3258,18 @@ mod macos {
                     .zip(self.slot_histories[0].iter())
                     .all(|(&a, &b)| a as i32 == b);
             let t0 = Instant::now();
+            let mut cache_hit_tier = "MISS".to_string();
+            let mut matched_label: Option<String> = None;
             let cached_tokens = if can_reuse_prefix {
                 if sync_mtp && !self.mtp_sync_toks.is_empty() {
                     self.flush_mtp_sync_chunks(1);
                 }
                 self.prefix_stats.cache_hits_total += 1;
                 self.prefix_stats.cached_tokens_total += self.seq_pos as u64;
+                cache_hit_tier = "L1_SLOT".to_string();
+                matched_label = Some("live-slot".to_string());
                 self.seq_pos
             } else {
-                // Attempt LCP restore from bounded NVMe EVONSNAP v2 index (strictly C < tokens.len(),
-                // and aligned to BATCH_MAX=128 so pre-existing odd-64 snapshots never phase-shift B=128).
                 let lcp_opt = if self.paged_kv.is_none() {
                     self.nvme_index
                         .as_mut()
@@ -2848,10 +3279,16 @@ mod macos {
                     None
                 };
                 if let Some(entry) = lcp_opt {
-                    match self.restore_slot0_checkpoint_nvme(&entry) {
-                        Ok(restored) => {
+                    match self.restore_slot0_checkpoint_nvme_with_tier(&entry) {
+                        Ok((restored, tier_lbl)) => {
+                            let est_saved_ms = (restored as f64) * 1.65;
+                            if let Some(ref mut idx) = self.nvme_index {
+                                idx.record_hit(&entry.path, est_saved_ms);
+                            }
                             self.prefix_stats.cache_hits_total += 1;
                             self.prefix_stats.cached_tokens_total += restored as u64;
+                            cache_hit_tier = tier_lbl.to_string();
+                            matched_label = Some(entry.label.clone());
                             restored
                         }
                         Err(_) => {
@@ -2869,44 +3306,93 @@ mod macos {
             self.ensure_slot_writable_pages(0, cached_tokens, tokens.len())?;
             self.slot_histories[0].reserve(extra + 64);
 
-            // Capture checkpoints strictly on 128-token (`1 * BATCH_MAX`) phase boundaries so
-            // resumed prefill executes the exact same B=128 chunk sequence (diff_bits == 0).
+            // Ordered multi-anchor checkpoints (L0 tools, L1 system, cache_control, Marconi branch points, PGA tail).
             let c_end = (tokens.len() - 1) & !127;
             let capture_enabled = self.paged_kv.is_none() && self.nvme_index.is_some();
-            let c_sys = if capture_enabled {
-                user_anchor_tokens
-                    .map(|u| (u & !127).min(c_end))
-                    .filter(|&c| c >= evon_kv::PAGE_TOKENS && c > cached_tokens)
-            } else {
-                None
-            };
-            let need_sys_capture = c_sys.is_some_and(|c| {
-                self.nvme_index
-                    .as_ref()
-                    .is_some_and(|idx| idx.find_exact(&tokens[..c], None, sync_mtp).is_none())
-            });
+            let mut targets: Vec<AnchorBoundary> = Vec::new();
+            if capture_enabled {
+                for a in anchors {
+                    let c = (a.token_offset & !127).min(c_end);
+                    if c >= evon_kv::PAGE_TOKENS && c > cached_tokens {
+                        if let Some(pos) = targets.iter().position(|t| t.token_offset == c) {
+                            // Prefer Keep tier over Default if two anchors land on same boundary.
+                            if a.tier == evon_kv::SgaTier::Keep {
+                                targets[pos] = AnchorBoundary {
+                                    token_offset: c,
+                                    ..a.clone()
+                                };
+                            }
+                        } else {
+                            targets.push(AnchorBoundary {
+                                token_offset: c,
+                                ..a.clone()
+                            });
+                        }
+                    }
+                }
+                for bp in branch_pts {
+                    let c = bp.min(c_end);
+                    if c >= evon_kv::PAGE_TOKENS
+                        && c > cached_tokens
+                        && !targets.iter().any(|t| t.token_offset == c)
+                    {
+                        targets.push(AnchorBoundary {
+                            token_offset: c,
+                            tier: if cache_scope.is_some() {
+                                evon_kv::SgaTier::Pga
+                            } else {
+                                evon_kv::SgaTier::Default
+                            },
+                            scope: cache_scope.map(str::to_string),
+                            label: "hiradix-bp".to_string(),
+                            pack_id: None,
+                            generation: 0,
+                        });
+                    }
+                }
+                targets.sort_by_key(|a| a.token_offset);
+            }
+
+            let mut cur = cached_tokens;
+            for a in targets {
+                if a.token_offset <= cur {
+                    continue;
+                }
+                let already = self.nvme_index.as_ref().is_some_and(|idx| {
+                    idx.find_exact(&tokens[..a.token_offset], a.scope.as_deref(), sync_mtp)
+                        .is_some()
+                });
+                if already {
+                    continue;
+                }
+                self.prefill_chunks_range(
+                    &tokens[..a.token_offset],
+                    cur,
+                    sync_mtp,
+                    BatchLogitsMode::None,
+                )?;
+                cur = a.token_offset;
+                let _ = self.save_slot0_checkpoint_nvme_ex(
+                    &tokens[..cur],
+                    sync_mtp,
+                    a.scope.as_deref(),
+                    &a.label,
+                    a.tier == evon_kv::SgaTier::Keep,
+                    true,
+                    a.tier,
+                    a.pack_id.as_deref(),
+                    a.generation,
+                );
+            }
+
             let need_end_capture = capture_enabled
                 && cache_scope.is_some()
                 && c_end >= evon_kv::PAGE_TOKENS
-                && c_end > cached_tokens
+                && c_end > cur
                 && self.nvme_index.as_ref().is_some_and(|idx| {
                     idx.find_exact(&tokens[..c_end], cache_scope, sync_mtp)
                         .is_none()
                 });
-
-            let mut cur = cached_tokens;
-            if let (true, Some(cs)) = (need_sys_capture, c_sys) {
-                self.prefill_chunks_range(&tokens[..cs], cur, sync_mtp, BatchLogitsMode::None)?;
-                cur = cs;
-                let _ = self.save_slot0_checkpoint_nvme(
-                    &tokens[..cs],
-                    sync_mtp,
-                    None,
-                    "auto-sys",
-                    false,
-                    true,
-                );
-            }
             if need_end_capture && c_end > cur {
                 self.prefill_chunks_range(&tokens[..c_end], cur, sync_mtp, BatchLogitsMode::None)?;
                 cur = c_end;
@@ -2934,13 +3420,16 @@ mod macos {
                             }
                         });
                 let label = if is_scope_anchor { "anchor" } else { "tail" };
-                let _ = self.save_slot0_checkpoint_nvme(
+                let _ = self.save_slot0_checkpoint_nvme_ex(
                     &tokens[..c_end],
                     sync_mtp,
                     cache_scope,
                     label,
                     false,
                     is_scope_anchor,
+                    evon_kv::SgaTier::Pga,
+                    None,
+                    0,
                 );
             }
 
@@ -2953,12 +3442,20 @@ mod macos {
             let logits = self.batch.read_logits_slot(0);
             let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
             let prefill_tok_s = (extra as f64) / (prefill_ms / 1e3).max(1e-9);
+            let (diverged_at_token, nearest_candidate_id) = match div_diag {
+                Some(d) => (d.diverged_at_token, d.nearest_candidate_id),
+                None => (None, None),
+            };
             Ok(PrefillStats {
                 logits,
                 n_tokens: tokens.len(),
                 cached_prompt_tokens: cached_tokens,
                 prefill_ms,
                 prefill_tok_s,
+                cache_hit_tier,
+                matched_checkpoint_label: matched_label,
+                diverged_at_token,
+                nearest_candidate_id,
             })
         }
 
@@ -3448,6 +3945,37 @@ mod macos {
             opts: &GenerateOptions,
             cache_scope: Option<&str>,
             user_anchor_tokens: Option<usize>,
+            on_token: impl FnMut(u32, &str),
+        ) -> Result<GenerateOutput, MetalError> {
+            let anchors = user_anchor_tokens
+                .map(|u| {
+                    vec![AnchorBoundary {
+                        token_offset: u,
+                        tier: evon_kv::SgaTier::Default,
+                        scope: None,
+                        label: "auto-sys".to_string(),
+                        pack_id: None,
+                        generation: 0,
+                    }]
+                })
+                .unwrap_or_default();
+            self.generate_with_anchors_and_callback(
+                prompt_tokens,
+                opts,
+                cache_scope,
+                &anchors,
+                on_token,
+            )
+        }
+
+        /// Hierarchical multi-anchor generation with optional Manus `allowed_tools` logit masking
+        /// and `HiRadixTree` / Oracle SGA hit & divergence telemetry.
+        pub fn generate_with_anchors_and_callback(
+            &mut self,
+            prompt_tokens: &[u32],
+            opts: &GenerateOptions,
+            cache_scope: Option<&str>,
+            anchors: &[AnchorBoundary],
             mut on_token: impl FnMut(u32, &str),
         ) -> Result<GenerateOutput, MetalError> {
             if opts.presence_penalty != 0.0 {
@@ -3462,16 +3990,24 @@ mod macos {
                 .filter(|s| s.is_json())
                 .cloned()
                 .map(JsonConstraintAutomaton::new);
+            let mut tool_mask = opts
+                .allowed_tools
+                .as_ref()
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .map(AllowedToolsAutomaton::new);
+            let ban_tc =
+                opts.ban_tool_calls || opts.allowed_tools.as_ref().is_some_and(Vec::is_empty);
+            let has_constraint = json_automaton.is_some() || tool_mask.is_some() || ban_tc;
             // Force exact target-only decode when constrained decoding or tool banning runs with
             // stochastic sampling (`temperature > 0.0`). In greedy mode (`temperature <= 0.0`),
             // `FRN-046` runs unified constrained `blk.40` MTP + spaced-aware FSM syntax drafts,
             // verifying every token against exact `pick_constrained` argmax (`LAW-010`).
-            let draft_k =
-                if (json_automaton.is_some() || opts.ban_tool_calls) && opts.temperature > 0.0 {
-                    0
-                } else {
-                    opts.mtp_draft_k.min(crate::SNAP_MAX)
-                };
+            let draft_k = if has_constraint && opts.temperature > 0.0 {
+                0
+            } else {
+                opts.mtp_draft_k.min(crate::SNAP_MAX)
+            };
             let decode_mode = if draft_k > 0 {
                 "target_plus_mtp".to_string()
             } else {
@@ -3487,10 +4023,10 @@ mod macos {
                     token_sources_truncated = true;
                 }
             };
-            let ban_tc = opts.ban_tool_calls;
             let is_allowed_token = |id: u32,
                                     tok: &Qwen4Tokenizer,
                                     auto: Option<&JsonConstraintAutomaton>,
+                                    tmask: Option<&AllowedToolsAutomaton>,
                                     ban_tool_calls: bool|
              -> bool {
                 if ban_tool_calls {
@@ -3503,6 +4039,15 @@ mod macos {
                         || s == b"</tool_call>"
                         || s.windows(11).any(|w| w == b"<tool_call>")
                     {
+                        return false;
+                    }
+                }
+                if let Some(tm) = tmask {
+                    if tok.is_eos(id) {
+                        if !tm.is_accepting() {
+                            return false;
+                        }
+                    } else if !tm.allows_bytes(tok.decode_token_bytes(id)) {
                         return false;
                     }
                 }
@@ -3522,10 +4067,11 @@ mod macos {
                                     rng: &mut u64,
                                     tok: &Qwen4Tokenizer,
                                     auto: Option<&JsonConstraintAutomaton>,
+                                    tmask: Option<&AllowedToolsAutomaton>,
                                     ban_tool_calls: bool|
              -> u32 {
-                let is_allowed = |id: u32| is_allowed_token(id, tok, auto, ban_tool_calls);
-                if auto.is_none() && !ban_tool_calls {
+                let is_allowed = |id: u32| is_allowed_token(id, tok, auto, tmask, ban_tool_calls);
+                if auto.is_none() && tmask.is_none() && !ban_tool_calls {
                     return sample_token(logits, opts, rng);
                 }
                 // Fast path: check top-64 highest logits first (99.9%+ hit rate, <0.05 ms).
@@ -3596,12 +4142,8 @@ mod macos {
             if opts.temperature <= 0.0 && draft_k > 0 {
                 self.reset_frspec_shortlist(prompt_tokens);
             }
-            let pf = self.prefill_tokens_scoped(
-                prompt_tokens,
-                draft_k > 0,
-                cache_scope,
-                user_anchor_tokens,
-            )?;
+            let pf =
+                self.prefill_tokens_with_anchors(prompt_tokens, draft_k > 0, cache_scope, anchors)?;
             let mut rng = opts.seed.unwrap_or_else(|| {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -3671,6 +4213,10 @@ mod macos {
                     decode_mode,
                     token_sources,
                     token_sources_truncated,
+                    cache_hit_tier: pf.cache_hit_tier,
+                    matched_checkpoint_label: pf.matched_checkpoint_label,
+                    diverged_at_token: pf.diverged_at_token,
+                    nearest_candidate_id: pf.nearest_candidate_id,
                 });
             }
 
@@ -3680,6 +4226,7 @@ mod macos {
                 &mut rng,
                 &self.tokenizer,
                 json_automaton.as_ref(),
+                tool_mask.as_ref(),
                 ban_tc,
             );
             if let Some(rs) = reasoning_sampler.as_ref() {
@@ -3706,6 +4253,10 @@ mod macos {
                     decode_mode,
                     token_sources,
                     token_sources_truncated,
+                    cache_hit_tier: pf.cache_hit_tier,
+                    matched_checkpoint_label: pf.matched_checkpoint_label,
+                    diverged_at_token: pf.diverged_at_token,
+                    nearest_candidate_id: pf.nearest_candidate_id,
                 });
             }
             generated.push(first_tok);
@@ -3722,6 +4273,9 @@ mod macos {
             );
             if let Some(a) = json_automaton.as_mut() {
                 a.push_bytes(self.tokenizer.decode_token_bytes(first_tok));
+            }
+            if let Some(tm) = tool_mask.as_mut() {
+                tm.push_bytes(self.tokenizer.decode_token_bytes(first_tok));
             }
             self.record_frspec_token(first_tok);
             self.emit_token(first_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
@@ -3744,7 +4298,7 @@ mod macos {
                     let next_tok = if let Some(ft) = forced_tok {
                         let _ = self.decode_token_argmax(last_tok)?;
                         ft
-                    } else if json_automaton.is_some() || ban_tc {
+                    } else if has_constraint {
                         let logits = self.decode_token(last_tok)?;
                         pick_constrained(
                             &logits,
@@ -3752,6 +4306,7 @@ mod macos {
                             &mut rng,
                             &self.tokenizer,
                             json_automaton.as_ref(),
+                            tool_mask.as_ref(),
                             ban_tc,
                         )
                     } else if opts.temperature <= 0.0 {
@@ -3772,6 +4327,9 @@ mod macos {
                     });
                     if let Some(a) = json_automaton.as_mut() {
                         a.push_bytes(self.tokenizer.decode_token_bytes(next_tok));
+                    }
+                    if let Some(tm) = tool_mask.as_mut() {
+                        tm.push_bytes(self.tokenizer.decode_token_bytes(next_tok));
                     }
                     self.emit_token(next_tok, &mut raw_bytes, &mut emitted_len, &mut on_token);
                     if !opts.stop_sequences.is_empty() {
@@ -3871,13 +4429,14 @@ mod macos {
                             self.seq_pos = p + 1;
                             let next_tok = if let Some(ft) = forcing_now {
                                 ft
-                            } else if json_automaton.is_some() || ban_tc {
+                            } else if has_constraint {
                                 if opts.temperature <= 0.0 {
                                     let raw = self.batch.read_argmax_slot(0);
                                     if is_allowed_token(
                                         raw,
                                         &self.tokenizer,
                                         json_automaton.as_ref(),
+                                        tool_mask.as_ref(),
                                         ban_tc,
                                     ) {
                                         raw
@@ -3888,6 +4447,7 @@ mod macos {
                                             &mut rng,
                                             &self.tokenizer,
                                             json_automaton.as_ref(),
+                                            tool_mask.as_ref(),
                                             ban_tc,
                                         )
                                     }
@@ -3898,6 +4458,7 @@ mod macos {
                                         &mut rng,
                                         &self.tokenizer,
                                         json_automaton.as_ref(),
+                                        tool_mask.as_ref(),
                                         ban_tc,
                                     )
                                 }
@@ -3919,6 +4480,9 @@ mod macos {
                             });
                             if let Some(a) = json_automaton.as_mut() {
                                 a.push_bytes(self.tokenizer.decode_token_bytes(next_tok));
+                            }
+                            if let Some(tm) = tool_mask.as_mut() {
+                                tm.push_bytes(self.tokenizer.decode_token_bytes(next_tok));
                             }
                             self.record_frspec_token(next_tok);
                             self.emit_token(
@@ -4077,12 +4641,13 @@ mod macos {
                         let mut rejected = false;
                         for (i, (draft_tok, q_opt)) in drafts.iter().enumerate() {
                             if opts.temperature <= 0.0 {
-                                let target_tok = if json_automaton.is_some() || ban_tc {
+                                let target_tok = if has_constraint {
                                     let raw = self.batch.read_argmax_slot(i);
                                     if is_allowed_token(
                                         raw,
                                         &self.tokenizer,
                                         json_automaton.as_ref(),
+                                        tool_mask.as_ref(),
                                         ban_tc,
                                     ) {
                                         raw
@@ -4093,6 +4658,7 @@ mod macos {
                                             &mut rng,
                                             &self.tokenizer,
                                             json_automaton.as_ref(),
+                                            tool_mask.as_ref(),
                                             ban_tc,
                                         )
                                     }
@@ -4110,6 +4676,11 @@ mod macos {
                                     record_source("draft");
                                     if let Some(a) = json_automaton.as_mut() {
                                         a.push_bytes(self.tokenizer.decode_token_bytes(*draft_tok));
+                                    }
+                                    if let Some(tm) = tool_mask.as_mut() {
+                                        tm.push_bytes(
+                                            self.tokenizer.decode_token_bytes(*draft_tok),
+                                        );
                                     }
                                     self.emit_token(
                                         *draft_tok,
@@ -4215,13 +4786,14 @@ mod macos {
                         }
 
                         if !rejected && n_acc == k_eff {
-                            next_tok = if json_automaton.is_some() || ban_tc {
+                            next_tok = if has_constraint {
                                 if opts.temperature <= 0.0 {
                                     let raw = self.batch.read_argmax_slot(k_eff);
                                     if is_allowed_token(
                                         raw,
                                         &self.tokenizer,
                                         json_automaton.as_ref(),
+                                        tool_mask.as_ref(),
                                         ban_tc,
                                     ) {
                                         raw
@@ -4232,6 +4804,7 @@ mod macos {
                                             &mut rng,
                                             &self.tokenizer,
                                             json_automaton.as_ref(),
+                                            tool_mask.as_ref(),
                                             ban_tc,
                                         )
                                     }
@@ -4242,6 +4815,7 @@ mod macos {
                                         &mut rng,
                                         &self.tokenizer,
                                         json_automaton.as_ref(),
+                                        tool_mask.as_ref(),
                                         ban_tc,
                                     )
                                 }
@@ -4321,6 +4895,9 @@ mod macos {
                             if let Some(a) = json_automaton.as_mut() {
                                 a.push_bytes(self.tokenizer.decode_token_bytes(next_tok));
                             }
+                            if let Some(tm) = tool_mask.as_mut() {
+                                tm.push_bytes(self.tokenizer.decode_token_bytes(next_tok));
+                            }
                             self.record_frspec_token(next_tok);
                             self.emit_token(
                                 next_tok,
@@ -4388,6 +4965,10 @@ mod macos {
                 decode_mode,
                 token_sources,
                 token_sources_truncated,
+                cache_hit_tier: pf.cache_hit_tier,
+                matched_checkpoint_label: pf.matched_checkpoint_label,
+                diverged_at_token: pf.diverged_at_token,
+                nearest_candidate_id: pf.nearest_candidate_id,
             })
         }
     }

@@ -473,7 +473,11 @@ pub(crate) fn verify_required_numeric_grounding(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
             let desc_low = desc.to_ascii_lowercase();
-            if desc_low.contains("default") || desc_low.contains("optional") {
+            let says_default = desc_low.contains("default")
+                && !desc_low.contains("no default")
+                && !desc_low.contains("without default")
+                && !desc_low.contains("without a default");
+            if says_default || desc_low.contains("optional") {
                 continue;
             }
             let Some(val) = args_obj.get(req_name) else {
@@ -592,9 +596,9 @@ pub(crate) fn has_algebraic_power(s: &str) -> bool {
     false
 }
 
-/// Builds the general-purpose unprompted single-turn auto-tool grounding policy (Policy v4.5,
-/// Issue `#39`): zero dataset/case-specific terms, preserves caller `max_tokens` and native
-/// `reasoning_effort`, combining concise numbered rules with return-value matching.
+/// Builds the general-purpose unprompted single-turn auto-tool grounding policy (Policy v4.5b,
+/// Issue `#39` / `WATCH-B1-03`): zero dataset/case-specific terms, preserves caller `max_tokens`
+/// and native `reasoning_effort`, combining concise numbered rules with return-value matching.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn build_unprompted_auto_tool_policy(user_text: &str, tool_jsons: &[&str]) -> String {
     const BASE: &str = "Follow these rules strictly:\n\
@@ -650,7 +654,7 @@ fn schema_has_math_string_param(tool_json: &str) -> bool {
 mod macos_backend {
     use std::collections::VecDeque;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex, RwLock};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -661,12 +665,12 @@ mod macos_backend {
         render_qwen4_chat_prompt, ChatTemplateMessage, ChatTemplateTool, ChatTemplateToolCall,
     };
     use evon_metal::{
-        ContinuousBatchScheduler, GenerateOptions, GenerateOutput, PrefixCacheConfig,
-        Qwen4NativeEngine, WarmupPrefixSpec, BATCH_MAX, MAX_LOGITS_SLOTS,
+        AnchorBoundary, ContinuousBatchScheduler, GenerateOptions, GenerateOutput,
+        PrefixCacheConfig, Qwen4NativeEngine, WarmupPrefixSpec, BATCH_MAX, MAX_LOGITS_SLOTS,
     };
     use evon_sampler::{
-        parse_json_object_ordered, verify_structured_json, ReasoningBudgetSampler, StopReason,
-        StructuredOutputSpec, ToolSchemaRef,
+        parse_json_object_ordered, verify_structured_json, AllowedToolsAutomaton,
+        ReasoningBudgetSampler, StopReason, StructuredOutputSpec, ToolSchemaRef,
     };
     use futures_util::stream;
     use serde_json::{json, Value};
@@ -740,16 +744,20 @@ mod macos_backend {
             nvme_entries: d.nvme_entries,
             pinned_cartridges: d.pinned_cartridges,
             paged_kv_mode: d.paged_kv_mode,
+            sga_tiers: Some(d.sga_tiers),
         };
         if let Ok(mut g) = slot.write() {
             *g = snap;
         }
     }
 
+    type WarmupPackReply = Result<(usize, String, f64, u64, bool), String>;
+    type AnchorSpecItem = (String, evon_kv::SgaTier, Option<String>, String);
+
     enum NativeJob {
         Generate {
             prompt: String,
-            sys_anchor_prompt: Option<String>,
+            anchor_specs: Vec<AnchorSpecItem>,
             cache_scope: Option<String>,
             fit_output_to_context: bool,
             opts: Box<GenerateOptions>,
@@ -761,6 +769,22 @@ mod macos_backend {
             prompt: String,
             reply: tokio::sync::oneshot::Sender<Result<(usize, String, f64, u64), String>>,
         },
+        WarmupPack {
+            name: String,
+            prompt: String,
+            l0_prompt: Option<String>,
+            scope: Option<String>,
+            tier: evon_kv::SgaTier,
+            pack_id: String,
+            generation: u64,
+            background: bool,
+            reply: tokio::sync::oneshot::Sender<WarmupPackReply>,
+        },
+        RemovePack {
+            pack_id: String,
+            purge_disk: bool,
+            reply: tokio::sync::oneshot::Sender<usize>,
+        },
         Stats {
             reply: tokio::sync::oneshot::Sender<(usize, usize, u64, u64)>,
         },
@@ -768,6 +792,8 @@ mod macos_backend {
             reply: tokio::sync::oneshot::Sender<LiveDiagnosticsSnapshot>,
         },
     }
+
+    type CacheDiagEntry = (String, (String, Option<usize>, Option<String>));
 
     /// Bounded ring buffer retaining opt-in per-request decode provenance without prompt text.
     const MAX_PROVENANCE_RING: usize = 64;
@@ -780,6 +806,8 @@ mod macos_backend {
         active_shard_bytes: u64,
         ttft: Arc<TtftFramework>,
         provenance: Arc<Mutex<VecDeque<RequestProvenance>>>,
+        cache_diags: Arc<Mutex<VecDeque<CacheDiagEntry>>>,
+        live_waiters: Arc<AtomicUsize>,
         live_diag: Arc<RwLock<LiveDiagnosticsSnapshot>>,
         worker_generation: u64,
         worker_id: String,
@@ -803,6 +831,7 @@ mod macos_backend {
         emitted_len: usize,
         finish_reason: String,
         reasoning_sampler: Option<ReasoningBudgetSampler>,
+        tool_mask: Option<AllowedToolsAutomaton>,
         cache_scope: Option<String>,
         user_anchor_tokens: Option<usize>,
         captured_anchor: bool,
@@ -877,6 +906,14 @@ mod macos_backend {
                 ],
                 token_sources_truncated: self.generated.len()
                     > evon_metal::MAX_TOKEN_PROVENANCE_ENTRIES,
+                cache_hit_tier: if self.cached_prompt_tokens > 0 {
+                    "SGA_KEEP".to_string()
+                } else {
+                    "MISS".to_string()
+                },
+                matched_checkpoint_label: None,
+                diverged_at_token: None,
+                nearest_candidate_id: None,
             };
             drop(self.stream_tx.take());
             if let Some(reply) = self.reply.take() {
@@ -925,7 +962,7 @@ mod macos_backend {
         prompt: String,
     ) -> Result<(usize, String, f64, u64), String> {
         let tokens = engine.tokenizer.encode(&prompt, true);
-        let spec = WarmupPrefixSpec { name, tokens };
+        let spec = WarmupPrefixSpec::simple(name, tokens);
         let reps = engine.warmup_prefixes(&[spec]).map_err(|e| e.to_string())?;
         let r = reps
             .into_iter()
@@ -939,11 +976,52 @@ mod macos_backend {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_warmup_pack_job(
+        engine: &mut Qwen4NativeEngine,
+        name: String,
+        prompt: String,
+        l0_prompt: Option<String>,
+        scope: Option<String>,
+        tier: evon_kv::SgaTier,
+        pack_id: String,
+        generation: u64,
+        background: bool,
+        live_waiters: &AtomicUsize,
+    ) -> Result<(usize, String, f64, u64, bool), String> {
+        // Demote older generations of this pack from Keep -> Recycle before compiling the new one.
+        let _ = engine.demote_pack_to_recycle(&pack_id, generation);
+        let tokens = engine.tokenizer.encode(&prompt, true);
+        let l0_tools_tokens = l0_prompt.map(|lp| engine.tokenizer.encode(&lp, true).len());
+        let spec = WarmupPrefixSpec {
+            name,
+            tokens,
+            l0_tools_tokens,
+            tier,
+            scope,
+            pack_id: Some(pack_id),
+            generation,
+        };
+        let never = AtomicUsize::new(0);
+        let waiters = if background { live_waiters } else { &never };
+        let (r, preempted) = engine
+            .warmup_prefix_preemptible(&spec, waiters)
+            .map_err(|e| e.to_string())?;
+        Ok((
+            r.cached_tokens,
+            r.source.to_string(),
+            r.elapsed_ms,
+            r.file_bytes,
+            preempted,
+        ))
+    }
+
     fn run_concurrent_worker(
         mut engine: Qwen4NativeEngine,
         job_rx: mpsc::Receiver<NativeJob>,
         max_slots: usize,
         live_diag: Arc<RwLock<LiveDiagnosticsSnapshot>>,
+        live_waiters: Arc<AtomicUsize>,
         worker_generation: u64,
         worker_id: String,
     ) {
@@ -971,7 +1049,7 @@ mod macos_backend {
                 };
                 let (
                     prompt,
-                    sys_anchor_prompt,
+                    anchor_specs,
                     cache_scope,
                     mut opts,
                     fit_output_to_context,
@@ -1017,9 +1095,58 @@ mod macos_backend {
                         let _ = reply.send(r);
                         continue;
                     }
+                    NativeJob::WarmupPack {
+                        name,
+                        prompt,
+                        l0_prompt,
+                        scope,
+                        tier,
+                        pack_id,
+                        generation,
+                        background,
+                        reply,
+                    } => {
+                        let r = run_warmup_pack_job(
+                            &mut engine,
+                            name,
+                            prompt,
+                            l0_prompt,
+                            scope,
+                            tier,
+                            pack_id,
+                            generation,
+                            background,
+                            &live_waiters,
+                        );
+                        publish_live_diag(
+                            &live_diag,
+                            &engine,
+                            worker_generation,
+                            &worker_id,
+                            scheduler.active_slots(),
+                        );
+                        let _ = reply.send(r);
+                        continue;
+                    }
+                    NativeJob::RemovePack {
+                        pack_id,
+                        purge_disk,
+                        reply,
+                    } => {
+                        let n = engine.remove_pack(&pack_id, purge_disk);
+                        publish_live_diag(
+                            &live_diag,
+                            &engine,
+                            worker_generation,
+                            &worker_id,
+                            scheduler.active_slots(),
+                        );
+                        let _ = reply.send(n);
+                        continue;
+                    }
                     NativeJob::Generate {
                         prompt,
-                        sys_anchor_prompt,
+                        anchor_specs,
                         cache_scope,
                         opts,
                         fit_output_to_context,
@@ -1027,7 +1154,7 @@ mod macos_backend {
                         reply,
                     } => (
                         prompt,
-                        sys_anchor_prompt,
+                        anchor_specs,
                         cache_scope,
                         *opts,
                         fit_output_to_context,
@@ -1093,6 +1220,10 @@ mod macos_backend {
                         decode_mode: "target_only".to_string(),
                         token_sources: Vec::new(),
                         token_sources_truncated: false,
+                        cache_hit_tier: "MISS".to_string(),
+                        matched_checkpoint_label: None,
+                        diverged_at_token: None,
+                        nearest_candidate_id: None,
                     }));
                     continue;
                 }
@@ -1114,7 +1245,7 @@ mod macos_backend {
                 let Some(slot_id) = (0..max_slots).find(|&s| scheduler.slot(s).is_none()) else {
                     pending.push_front(NativeJob::Generate {
                         prompt,
-                        sys_anchor_prompt,
+                        anchor_specs,
                         cache_scope,
                         fit_output_to_context,
                         opts: Box::new(opts),
@@ -1136,7 +1267,7 @@ mod macos_backend {
                     engine.reset_slot(slot_id);
                     pending.push_front(NativeJob::Generate {
                         prompt,
-                        sys_anchor_prompt,
+                        anchor_specs,
                         cache_scope,
                         fit_output_to_context,
                         opts: Box::new(opts),
@@ -1147,9 +1278,16 @@ mod macos_backend {
                 };
                 debug_assert_eq!(admitted_slot, slot_id);
                 admitted_any = true;
-                let user_anchor_tokens = sys_anchor_prompt
-                    .as_deref()
-                    .map(|sp| engine.tokenizer.encode(sp, true).len());
+                let user_anchor_tokens = anchor_specs
+                    .iter()
+                    .find(|(_, _, _, lbl)| lbl == "auto-sys" || lbl == "auto-session-sys")
+                    .or_else(|| anchor_specs.first())
+                    .map(|(sp, _, _, _)| engine.tokenizer.encode(sp, true).len());
+                let tool_mask = opts
+                    .allowed_tools
+                    .as_ref()
+                    .cloned()
+                    .map(AllowedToolsAutomaton::new);
                 active[slot_id] = Some(ActiveRequest {
                     request_id: req_id,
                     prompt_tokens: prompt_len,
@@ -1167,6 +1305,7 @@ mod macos_backend {
                     emitted_len: 0,
                     finish_reason: "length".to_string(),
                     reasoning_sampler,
+                    tool_mask,
                     cache_scope,
                     user_anchor_tokens,
                     captured_anchor: false,
@@ -1182,7 +1321,7 @@ mod macos_backend {
                 e.wants_logits
                     && active[e.slot_id]
                         .as_ref()
-                        .is_some_and(|r| r.opts.temperature > 0.0)
+                        .is_some_and(|r| r.opts.temperature > 0.0 || r.tool_mask.is_some())
             });
 
             let step_res = engine.step_multislot(&plan.entries, need_logits);
@@ -1218,6 +1357,36 @@ mod macos_backend {
                     .map(|t| t as u32);
                 let next_tok = if let Some(ft) = forced_tok {
                     ft
+                } else if let (Some(tm), Some(logits)) =
+                    (req.tool_mask.as_ref(), logits_opt.as_deref())
+                {
+                    let ok_arg = if engine.tokenizer.is_eos(argmax_tok) {
+                        tm.is_accepting()
+                    } else {
+                        tm.allows_bytes(engine.tokenizer.decode_token_bytes(argmax_tok))
+                    };
+                    if req.opts.temperature <= 0.0 && ok_arg {
+                        argmax_tok
+                    } else {
+                        let mut best_id = None;
+                        let mut best_v = f32::NEG_INFINITY;
+                        for (idx, &v) in logits.iter().enumerate() {
+                            if !v.is_finite() || v <= best_v {
+                                continue;
+                            }
+                            let id = idx as u32;
+                            let allowed = if engine.tokenizer.is_eos(id) {
+                                tm.is_accepting()
+                            } else {
+                                tm.allows_bytes(engine.tokenizer.decode_token_bytes(id))
+                            };
+                            if allowed {
+                                best_v = v;
+                                best_id = Some(id);
+                            }
+                        }
+                        best_id.unwrap_or_else(|| engine.tokenizer.eos_token_id())
+                    }
                 } else if req.opts.temperature <= 0.0 {
                     argmax_tok
                 } else if let Some(logits) = logits_opt.as_deref() {
@@ -1243,6 +1412,9 @@ mod macos_backend {
                     req.finish_reason = "stop".to_string();
                 } else if !client_closed {
                     req.generated.push(next_tok);
+                    if let Some(ref mut tm) = req.tool_mask {
+                        tm.push_bytes(engine.tokenizer.decode_token_bytes(next_tok));
+                    }
                     req.emit_token(&engine, next_tok);
                     if let Some(rs) = req.reasoning_sampler.as_mut() {
                         let utf8_ok = std::str::from_utf8(&req.raw_bytes).is_ok();
@@ -1405,6 +1577,8 @@ mod macos_backend {
                 ..Default::default()
             }));
             let live_diag_worker = Arc::clone(&live_diag);
+            let live_waiters = Arc::new(AtomicUsize::new(0));
+            let live_waiters_worker = Arc::clone(&live_waiters);
             let worker_id_worker = worker_id.clone();
             let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
             let (job_tx, job_rx) = mpsc::channel::<NativeJob>();
@@ -1437,7 +1611,7 @@ mod macos_backend {
                         let cfg = PrefixCacheConfig {
                             snapshot_dir: Some(cache_dir),
                             max_ssd_bytes: ttft_worker.config().max_ssd_bytes,
-                            hot_ram_budget_bytes: 0,
+                            hot_ram_budget_bytes: ttft_worker.config().hot_ram_budget_bytes,
                             max_active_core_gib: 12.0,
                         };
                         if let Err(e) = engine.configure_prefix_cache(cfg) {
@@ -1451,7 +1625,26 @@ mod macos_backend {
                                 .map(|c| {
                                     let prompt = c.render_prompt();
                                     let tokens = engine.tokenizer.encode(&prompt, true);
-                                    WarmupPrefixSpec { name: c.id, tokens }
+                                    let l0_tools_tokens = if !c.tools.is_empty()
+                                        && c.raw_prompt.as_deref().is_none_or(str::is_empty)
+                                    {
+                                        let mut l0 = c.clone();
+                                        l0.messages = Vec::new();
+                                        l0.open_last_message = false;
+                                        let lp = l0.render_prompt();
+                                        Some(engine.tokenizer.encode(&lp, true).len())
+                                    } else {
+                                        None
+                                    };
+                                    WarmupPrefixSpec {
+                                        name: c.id,
+                                        tokens,
+                                        l0_tools_tokens,
+                                        tier: evon_kv::SgaTier::Keep,
+                                        scope: None,
+                                        pack_id: None,
+                                        generation: 0,
+                                    }
                                 })
                                 .collect();
                             let t0 = Instant::now();
@@ -1493,6 +1686,7 @@ mod macos_backend {
                             job_rx,
                             max_slots,
                             live_diag_worker,
+                            live_waiters_worker,
                             worker_generation,
                             worker_id_worker,
                         );
@@ -1535,9 +1729,56 @@ mod macos_backend {
                                     );
                                     let _ = reply.send(r);
                                 }
+                                NativeJob::WarmupPack {
+                                    name,
+                                    prompt,
+                                    l0_prompt,
+                                    scope,
+                                    tier,
+                                    pack_id,
+                                    generation,
+                                    background,
+                                    reply,
+                                } => {
+                                    let r = run_warmup_pack_job(
+                                        &mut engine,
+                                        name,
+                                        prompt,
+                                        l0_prompt,
+                                        scope,
+                                        tier,
+                                        pack_id,
+                                        generation,
+                                        background,
+                                        &live_waiters_worker,
+                                    );
+                                    publish_live_diag(
+                                        &live_diag_worker,
+                                        &engine,
+                                        worker_generation,
+                                        &worker_id_worker,
+                                        0,
+                                    );
+                                    let _ = reply.send(r);
+                                }
+                                NativeJob::RemovePack {
+                                    pack_id,
+                                    purge_disk,
+                                    reply,
+                                } => {
+                                    let n = engine.remove_pack(&pack_id, purge_disk);
+                                    publish_live_diag(
+                                        &live_diag_worker,
+                                        &engine,
+                                        worker_generation,
+                                        &worker_id_worker,
+                                        0,
+                                    );
+                                    let _ = reply.send(n);
+                                }
                                 NativeJob::Generate {
                                     prompt,
-                                    sys_anchor_prompt,
+                                    anchor_specs,
                                     cache_scope,
                                     fit_output_to_context,
                                     mut opts,
@@ -1570,18 +1811,26 @@ mod macos_backend {
                                             engine.max_ctx().saturating_sub(ids.len() + 1).max(1),
                                         );
                                     }
-                                    let user_anchor_tokens = sys_anchor_prompt
-                                        .as_deref()
-                                        .map(|sp| engine.tokenizer.encode(sp, true).len());
+                                    let anchors: Vec<AnchorBoundary> = anchor_specs
+                                        .into_iter()
+                                        .map(|(sp, tier, scope, label)| AnchorBoundary {
+                                            token_offset: engine.tokenizer.encode(&sp, true).len(),
+                                            tier,
+                                            scope,
+                                            label,
+                                            pack_id: None,
+                                            generation: 0,
+                                        })
+                                        .collect();
                                     if let Ok(mut g) = live_diag_worker.write() {
                                         g.active_generating_slots = Some(1);
                                         g.sample_ts_ms = now_epoch_ms();
                                     }
-                                    let res = engine.generate_with_scope_and_callback(
+                                    let res = engine.generate_with_anchors_and_callback(
                                         &ids,
                                         opts.as_ref(),
                                         cache_scope.as_deref(),
-                                        user_anchor_tokens,
+                                        &anchors,
                                         |_id, delta| {
                                             if let Some(tx) = &stream_tx {
                                                 let _ = tx.send(Ok(delta.to_string()));
@@ -1615,6 +1864,8 @@ mod macos_backend {
                     active_shard_bytes: shard1_bytes,
                     ttft,
                     provenance: Arc::new(Mutex::new(VecDeque::new())),
+                    cache_diags: Arc::new(Mutex::new(VecDeque::new())),
+                    live_waiters,
                     live_diag,
                     worker_generation,
                     worker_id,
@@ -1683,6 +1934,9 @@ mod macos_backend {
                 ttft_ms: Some(out.ttft_ms),
                 decode_ms: Some(out.decode_ms),
                 decode_tok_s: Some(out.decode_tok_s),
+                cache_hit_tier: Some(out.cache_hit_tier.clone()),
+                diverged_at_token: out.diverged_at_token,
+                nearest_candidate_id: out.nearest_candidate_id.clone(),
             };
             if let Ok(mut g) = ring.lock() {
                 if g.len() >= MAX_PROVENANCE_RING {
@@ -1710,7 +1964,7 @@ mod macos_backend {
             spec: StructuredOutputSpec,
         ) -> (
             String,
-            Option<String>,
+            Vec<AnchorSpecItem>,
             &'static str,
             Option<String>,
             GenerateOptions,
@@ -1806,6 +2060,47 @@ mod macos_backend {
                     _ => Some(1024),
                 });
 
+            let mut anchor_specs: Vec<(String, evon_kv::SgaTier, Option<String>, String)> =
+                Vec::new();
+            let req_tools_ref = req.tools.as_deref().unwrap_or(&[]);
+            // L0: static <tools> block alone (survives system / workspace-path edits!)
+            if !tools.is_empty() {
+                let explicit_tools_cc = req_tools_ref
+                    .iter()
+                    .rev()
+                    .find_map(|t| t.cache_control.as_ref());
+                let l0_tier = explicit_tools_cc
+                    .and_then(|cc| cc.tier.as_deref())
+                    .map(evon_kv::SgaTier::from_label)
+                    .unwrap_or(evon_kv::SgaTier::Default);
+                let l0_scope =
+                    if explicit_tools_cc.and_then(|cc| cc.scope.as_deref()) == Some("tenant") {
+                        req.prompt_cache_key.clone()
+                    } else {
+                        None
+                    };
+                anchor_specs.push((
+                    render_qwen4_chat_prompt(&[], &tools, effort, true, false),
+                    l0_tier,
+                    l0_scope,
+                    "auto-tools".to_string(),
+                ));
+            }
+            // L1: static system/developer messages BEFORE <system-reminder>.
+            let static_sys: Vec<ChatTemplateMessage> = messages
+                .iter()
+                .take_while(|m| m.role == "system" || m.role == "developer")
+                .cloned()
+                .collect();
+            if !static_sys.is_empty() {
+                anchor_specs.push((
+                    render_qwen4_chat_prompt(&static_sys, &tools, effort, true, false),
+                    evon_kv::SgaTier::Default,
+                    None,
+                    "auto-sys".to_string(),
+                ));
+            }
+            // L1b: leading system + <system-reminder> (when hoisted).
             let leading_sys: Vec<ChatTemplateMessage> = messages
                 .iter()
                 .take_while(|m| {
@@ -1815,17 +2110,36 @@ mod macos_backend {
                 })
                 .cloned()
                 .collect();
-            let sys_anchor_prompt = if !tools.is_empty() || !leading_sys.is_empty() {
-                Some(render_qwen4_chat_prompt(
-                    &leading_sys,
-                    &tools,
-                    effort,
-                    true,
-                    false,
-                ))
-            } else {
-                None
-            };
+            if leading_sys.len() > static_sys.len() {
+                anchor_specs.push((
+                    render_qwen4_chat_prompt(&leading_sys, &tools, effort, true, false),
+                    evon_kv::SgaTier::Default,
+                    None,
+                    "auto-session-sys".to_string(),
+                ));
+            }
+            // Explicit Anthropic-compatible cache_control breakpoints on messages (<= 4 total).
+            for (idx, m) in req.messages.iter().enumerate() {
+                if let Some(ref cc) = m.cache_control {
+                    let prefix_msgs = &messages[..=(idx.min(messages.len().saturating_sub(1)))];
+                    let tier = cc
+                        .tier
+                        .as_deref()
+                        .map(evon_kv::SgaTier::from_label)
+                        .unwrap_or(evon_kv::SgaTier::Default);
+                    let scope = if cc.scope.as_deref() == Some("public") {
+                        None
+                    } else {
+                        req.prompt_cache_key.clone()
+                    };
+                    anchor_specs.push((
+                        render_qwen4_chat_prompt(prefix_msgs, &tools, effort, true, false),
+                        tier,
+                        scope,
+                        format!("cache-bp-{idx}"),
+                    ));
+                }
+            }
 
             let caller_max_tokens = req.max_tokens.or(req.max_completion_tokens).unwrap_or(512);
             let has_caller_system = messages
@@ -1977,9 +2291,10 @@ mod macos_backend {
                 seed: None,
                 json_constraint,
                 ban_tool_calls,
+                allowed_tools: req.allowed_tools.clone(),
                 stop_sequences,
             };
-            (prompt, sys_anchor_prompt, effort, grounding_user_text, opts)
+            (prompt, anchor_specs, effort, grounding_user_text, opts)
         }
 
         fn send_job(&self, job: NativeJob) -> Result<(), ServerError> {
@@ -2015,6 +2330,17 @@ mod macos_backend {
 
         fn request_provenance(&self, request_id: &str) -> Option<RequestProvenance> {
             self.get_provenance(request_id)
+        }
+
+        fn request_cache_diag(
+            &self,
+            request_id: &str,
+        ) -> Option<(String, Option<usize>, Option<String>)> {
+            self.cache_diags.lock().ok().and_then(|ring| {
+                ring.iter()
+                    .find(|(k, _)| k == request_id)
+                    .map(|(_, v)| v.clone())
+            })
         }
 
         fn worker_identity(&self) -> (u64, String) {
@@ -2088,6 +2414,57 @@ mod macos_backend {
                 .map_err(map_worker_err)
         }
 
+        async fn warmup_pack(
+            &self,
+            spec: CartridgeSpec,
+            scope: Option<String>,
+            tier: evon_kv::SgaTier,
+            pack_id: String,
+            generation: u64,
+            background: bool,
+        ) -> Result<(usize, String, f64, u64, bool), ServerError> {
+            let prompt = spec.render_prompt();
+            let l0_prompt =
+                if !spec.tools.is_empty() && spec.raw_prompt.as_deref().is_none_or(str::is_empty) {
+                    let mut l0 = spec.clone();
+                    l0.messages = Vec::new();
+                    l0.open_last_message = false;
+                    Some(l0.render_prompt())
+                } else {
+                    None
+                };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.send_job(NativeJob::WarmupPack {
+                name: spec.id,
+                prompt,
+                l0_prompt,
+                scope,
+                tier,
+                pack_id,
+                generation,
+                background,
+                reply: tx,
+            })?;
+            rx.await
+                .map_err(|_| ServerError::Backend("metal worker dropped warmup_pack reply".into()))?
+                .map_err(map_worker_err)
+        }
+
+        async fn remove_pack(&self, pack_id: String, purge_disk: bool) -> usize {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if self
+                .send_job(NativeJob::RemovePack {
+                    pack_id,
+                    purge_disk,
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return 0;
+            }
+            rx.await.unwrap_or(0)
+        }
+
         async fn chat_completion(
             &self,
             req: ChatCompletionRequest,
@@ -2095,7 +2472,7 @@ mod macos_backend {
             let spec = StructuredOutputSpec::from_response_format(req.response_format.as_ref())
                 .map_err(|e| ServerError::InvalidJsonSchema(e.to_string()))?;
             let is_json_mode = spec.is_json();
-            let (prompt, sys_anchor_prompt, _effort, grounding_user_text, mut opts) =
+            let (prompt, anchor_specs, _effort, grounding_user_text, mut opts) =
                 Self::build_prompt_and_opts(&req, spec.clone());
             if self.default_mtp_draft_k == 0 {
                 opts.mtp_draft_k = 0;
@@ -2103,21 +2480,42 @@ mod macos_backend {
             }
             let opts_snap = opts.clone();
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            self.send_job(NativeJob::Generate {
+            self.live_waiters.fetch_add(1, Ordering::Relaxed);
+            let send_res = self.send_job(NativeJob::Generate {
                 prompt,
-                sys_anchor_prompt,
+                anchor_specs,
                 cache_scope: req.prompt_cache_key.clone(),
                 fit_output_to_context: req.fit_output_to_context,
                 opts: Box::new(opts),
                 stream_tx: None,
                 reply: reply_tx,
-            })?;
-            let out = reply_rx
-                .await
+            });
+            if let Err(e) = send_res {
+                self.live_waiters.fetch_sub(1, Ordering::Relaxed);
+                return Err(e);
+            }
+            let out_res = reply_rx.await;
+            self.live_waiters.fetch_sub(1, Ordering::Relaxed);
+            let out = out_res
                 .map_err(|_| ServerError::Backend("metal worker dropped reply".into()))?
                 .map_err(map_worker_err)?;
 
             self.ttft.record_cache_reuse(out.cached_prompt_tokens);
+            if let Some(ref rid) = req.request_id {
+                if let Ok(mut g) = self.cache_diags.lock() {
+                    if g.len() >= MAX_PROVENANCE_RING {
+                        g.pop_front();
+                    }
+                    g.push_back((
+                        rid.clone(),
+                        (
+                            out.cache_hit_tier.clone(),
+                            out.diverged_at_token,
+                            out.nearest_candidate_id.clone(),
+                        ),
+                    ));
+                }
+            }
             if req.record_provenance {
                 if let Some(ref rid) = req.request_id {
                     Self::store_provenance(&self.provenance, rid.clone(), &opts_snap, &out);
@@ -2140,6 +2538,7 @@ mod macos_backend {
             );
 
             let single_tool_only = req.parallel_tool_calls == Some(false);
+            let allowed_ref = req.allowed_tools.as_deref();
             let schemas: Vec<ToolSchemaRef> = if is_json_mode {
                 Vec::new()
             } else {
@@ -2147,6 +2546,9 @@ mod macos_backend {
                     .as_deref()
                     .unwrap_or(&[])
                     .iter()
+                    .filter(|t| {
+                        allowed_ref.is_none_or(|allow| allow.iter().any(|a| a == &t.function.name))
+                    })
                     .map(|t| ToolSchemaRef {
                         name: t.function.name.clone(),
                         parameters: t.function.parameters.clone().unwrap_or_else(|| json!({})),
@@ -2215,6 +2617,7 @@ mod macos_backend {
                         tool_calls,
                         tool_call_id: None,
                         name: None,
+                        cache_control: None,
                     },
                     finish_reason,
                 }],
@@ -2236,7 +2639,7 @@ mod macos_backend {
             let spec = StructuredOutputSpec::from_response_format(req.response_format.as_ref())
                 .map_err(|e| ServerError::InvalidJsonSchema(e.to_string()))?;
             let is_json_mode = spec.is_json();
-            let (prompt, sys_anchor_prompt, effort, grounding_user_text, mut opts) =
+            let (prompt, anchor_specs, effort, grounding_user_text, mut opts) =
                 Self::build_prompt_and_opts(&req, spec.clone());
             if self.default_mtp_draft_k == 0 {
                 opts.mtp_draft_k = 0;
@@ -2252,6 +2655,7 @@ mod macos_backend {
                 .and_then(|so| so.get("include_usage"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let allowed_ref = req.allowed_tools.as_deref();
             let schemas: Vec<ToolSchemaRef> = if is_json_mode {
                 Vec::new()
             } else {
@@ -2259,6 +2663,9 @@ mod macos_backend {
                     .as_deref()
                     .unwrap_or(&[])
                     .iter()
+                    .filter(|t| {
+                        allowed_ref.is_none_or(|allow| allow.iter().any(|a| a == &t.function.name))
+                    })
                     .map(|t| ToolSchemaRef {
                         name: t.function.name.clone(),
                         parameters: t.function.parameters.clone().unwrap_or_else(|| json!({})),
@@ -2269,7 +2676,7 @@ mod macos_backend {
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             self.send_job(NativeJob::Generate {
                 prompt,
-                sys_anchor_prompt,
+                anchor_specs,
                 cache_scope: req.prompt_cache_key.clone(),
                 fit_output_to_context: req.fit_output_to_context,
                 opts: Box::new(opts),
@@ -2729,5 +3136,28 @@ mod tests {
         );
         assert_eq!(fin_def, "tool_calls");
         assert!(tc_def.is_some());
+
+        // 4. WATCH-B1-03: Negated "no default" / "without default" must NOT skip grounding!
+        let neg_schemas = vec![ToolSchemaRef {
+            name: "set_timeout".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["seconds"],
+                "properties": {
+                    "seconds": {"type": "number", "description": "Timeout in seconds (e.g. 30, no default value)."}
+                }
+            }),
+        }];
+        let neg_xml = "<tool_call>\n<function=set_timeout>\n<parameter=seconds>\n30\n</parameter>\n</function>\n</tool_call>";
+        let (_r, msg_neg, tc_neg, fin_neg) = finalize_non_streaming_tool_output(
+            neg_xml,
+            "stop",
+            &neg_schemas,
+            false,
+            Some("Configure timeout for this run."),
+        );
+        assert_eq!(fin_neg, "stop");
+        assert!(tc_neg.is_none());
+        assert!(msg_neg.contains("required parameter 'seconds' was not provided"));
     }
 }

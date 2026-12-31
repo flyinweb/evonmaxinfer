@@ -18,6 +18,8 @@ pub mod protocol;
 pub mod queue;
 pub mod routes;
 pub mod ttft;
+pub mod ttft_packs;
+pub mod ttft_script;
 pub mod weights_manifest;
 
 pub use auth::{
@@ -40,10 +42,10 @@ pub use policy::{
     POLICY_SCHEMA_VERSION,
 };
 pub use protocol::{
-    ChatCompletionRequest, ChatCompletionResponse, CompletionChoice, CompletionMessage,
-    ContentPart, FunctionCall, FunctionDefinition, ImageUrlPart, LiveDiagnosticsSnapshot,
-    MessageContent, PromptTokensDetails, RequestProvenance, ToolCall, ToolChoice, ToolDefinition,
-    TtftStatusResponse, TtftWarmupRequest, Usage,
+    CacheControlSpec, ChatCompletionRequest, ChatCompletionResponse, CompletionChoice,
+    CompletionMessage, ContentPart, FunctionCall, FunctionDefinition, ImageUrlPart,
+    LiveDiagnosticsSnapshot, MessageContent, PromptTokensDetails, RequestProvenance, ToolCall,
+    ToolChoice, ToolDefinition, TtftStatusResponse, TtftWarmupRequest, Usage,
 };
 pub use queue::{
     ExecutionPermit, QueueError, QueuePriority, RequestScheduler, SchedulerConfig, SchedulerStats,
@@ -52,7 +54,16 @@ pub use routes::{build_router, AppState, ServerMetrics};
 pub use ttft::{
     canonical_tool_json, canonicalize_json_value, normalize_reasoning_effort,
     AgentFrameworkAdapter, CartridgeSpec, DeepSeekHarnessAdapter, EvonWorkAdapter, PiAgentAdapter,
-    TtftConfig, TtftFramework, TtftManifestFile,
+    TtftConfig, TtftFramework, TtftManifestFile, EVONWORK_STANDARD_40_FIXTURE_SHA256,
+    EVONWORK_STANDARD_40_ID,
+};
+pub use ttft_packs::{
+    canonical_tools_digest, contains_private_home_path, is_valid_pack_id, pack_digests,
+    TtftPackPutRequest, TtftPackRecord, TtftPackRegistry, TTFT_PACK_SCHEMA_VERSION,
+};
+pub use ttft_script::{
+    ScriptError, TtftNormalizerScript, MAX_SCRIPT_OPS, MAX_SCRIPT_SOURCE_BYTES,
+    MAX_SCRIPT_STRING_BYTES,
 };
 pub use weights_manifest::{
     ShardCheckResult, WeightFileEntry, WeightsManifest, WeightsVerificationReport,

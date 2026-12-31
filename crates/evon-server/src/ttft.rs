@@ -24,6 +24,15 @@ use crate::protocol::{
     ChatCompletionRequest, CompletionMessage, MessageContent, ToolDefinition, TtftStatusResponse,
     TtftWarmupRequest,
 };
+use crate::ttft_packs::{TtftPackRegistry, TTFT_PACK_SCHEMA_VERSION};
+use crate::ttft_script::TtftNormalizerScript;
+
+/// Canonical cartridge ID for EvonWork's reviewed 40-tool Desktop Standard fixture (`Issue #46`).
+pub const EVONWORK_STANDARD_40_ID: &str = "evonwork-desktop-standard-40-low";
+
+/// Exact SHA-256 hex digest of EvonWork `src/evoninfer/data/work-standard.json@3c0dae9` (`Issue #46`).
+pub const EVONWORK_STANDARD_40_FIXTURE_SHA256: &str =
+    "c2b1c03154275d67803be56839ceef7c66c7bea05b25fe9cf30d8065e1111315";
 
 /// Canonical specification for one startup or dynamically warmed prefix cartridge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,7 +119,7 @@ impl CartridgeSpec {
             id: req.id,
             adapter_id: "http".to_string(),
             reasoning_effort: req.reasoning_effort.unwrap_or_else(default_effort),
-            open_last_message: false,
+            open_last_message: req.open_last_message,
             tools: req.tools,
             messages: req.messages,
             raw_prompt: req.raw_prompt,
@@ -144,12 +153,20 @@ pub struct TtftManifestFile {
 pub struct TtftConfig {
     /// Enabled built-in adapter IDs (default: `["pi-agent", "deepseek-harness", "evonwork"]`).
     pub enabled_presets: Vec<String>,
-    /// Optional path to a declarative JSON manifest file.
+    /// Optional legacy single declarative JSON manifest file.
     pub manifest_path: Option<PathBuf>,
+    /// Repeatable declarative JSON manifest files (`--ttft-config`).
+    pub manifest_paths: Vec<PathBuf>,
+    /// Optional dynamic pack directory scanned for `*.json` manifests and `*.rhai` plugins.
+    pub pack_dir: Option<PathBuf>,
+    /// When `false`, built-in adapters keep stateless detect/normalize hooks without loading built-in cartridge data.
+    pub builtin_cartridges: bool,
     /// NVMe SSD directory backing `EVONSNAP` v2 checkpoints (`None` disables persistence).
     pub cache_dir: Option<PathBuf>,
     /// Maximum SSD bytes allocated to `.evonsnap` files (default `20 GiB`).
     pub max_ssd_bytes: u64,
+    /// Optional L2 Hot-RAM SGA payload budget in bytes (`0` on `< 24 GiB` hosts).
+    pub hot_ram_budget_bytes: u64,
     /// When `false`, skips eager startup cartridge pre-warming (keeps index/auto-anchors if dir set).
     pub eager_warmup: bool,
 }
@@ -163,8 +180,12 @@ impl Default for TtftConfig {
                 "evonwork".to_string(),
             ],
             manifest_path: None,
+            manifest_paths: Vec::new(),
+            pack_dir: None,
+            builtin_cartridges: true,
             cache_dir: None,
             max_ssd_bytes: evon_kv::DEFAULT_NVME_CACHE_BYTES,
+            hot_ram_budget_bytes: 0,
             eager_warmup: true,
         }
     }
@@ -177,8 +198,12 @@ impl TtftConfig {
         Self {
             enabled_presets: Vec::new(),
             manifest_path: None,
+            manifest_paths: Vec::new(),
+            pack_dir: None,
+            builtin_cartridges: true,
             cache_dir: None,
             max_ssd_bytes: 0,
+            hot_ram_budget_bytes: 0,
             eager_warmup: false,
         }
     }
@@ -233,9 +258,15 @@ pub fn canonicalize_json_value(val: &Value) -> Value {
 }
 
 /// Serializes an OpenAI [`ToolDefinition`] deterministically with sorted JSON keys.
+///
+/// Intentionally excludes `cache_control` metadata so declaring or moving breakpoints never
+/// alters rendered `<tools>` prompt tokens (`diff_bits == 0`).
 #[must_use]
 pub fn canonical_tool_json(tool: &ToolDefinition) -> String {
-    let v = serde_json::to_value(tool).unwrap_or_else(|_| json!({}));
+    let v = json!({
+        "type": tool.r#type,
+        "function": tool.function,
+    });
     serde_json::to_string(&canonicalize_json_value(&v)).unwrap_or_else(|_| "{}".to_string())
 }
 
@@ -267,6 +298,7 @@ fn mk_tool(name: &str, desc: &str, parameters: Value) -> ToolDefinition {
             parameters: Some(canonicalize_json_value(&parameters)),
             strict: None,
         },
+        cache_control: None,
     }
 }
 
@@ -637,6 +669,7 @@ fn append_dsh_session_cartridge(carts: &mut Vec<CartridgeSpec>, base_id: &str, s
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            cache_control: None,
         });
         carts.push(session_cart);
     }
@@ -702,7 +735,9 @@ impl AgentFrameworkAdapter for EvonWorkAdapter {
             return true;
         }
         let names = tool_names(req);
-        names.contains(&"browser_open") || names.contains(&"computer_use")
+        names.contains(&"browser_open")
+            || names.contains(&"computer_use")
+            || names.contains(&"ask_user_question")
     }
 
     fn normalize(&self, req: &mut ChatCompletionRequest) {
@@ -719,6 +754,11 @@ impl AgentFrameworkAdapter for EvonWorkAdapter {
             "evonwork-standard-low",
             "evonwork-standard-session-low",
         );
+        append_dsh_session_cartridge(
+            &mut carts,
+            EVONWORK_STANDARD_40_ID,
+            "evonwork-desktop-standard-40-session-low",
+        );
         carts
     }
 }
@@ -728,6 +768,7 @@ pub struct TtftFramework {
     config: TtftConfig,
     adapters: Vec<Box<dyn AgentFrameworkAdapter>>,
     custom_cartridges: Vec<CartridgeSpec>,
+    pack_registry: std::sync::Arc<TtftPackRegistry>,
     adapter_hits: Mutex<HashMap<&'static str, u64>>,
     cache_hits_total: AtomicU64,
     cached_tokens_total: AtomicU64,
@@ -754,20 +795,105 @@ impl TtftFramework {
                 adapters.push(ad);
             }
         }
-        let custom_cartridges = if let Some(ref mp) = config.manifest_path {
-            load_manifest_cartridges(mp)?
-        } else {
-            Vec::new()
-        };
-        Ok(Self {
+        let pack_registry = std::sync::Arc::new(TtftPackRegistry::new());
+        let mut custom_cartridges = Vec::new();
+        let mut loaded_from: HashMap<String, &'static str> = HashMap::new();
+        if let Some(ref mp) = config.manifest_path {
+            for c in load_manifest_cartridges(mp)? {
+                loaded_from.insert(c.id.clone(), "config");
+                custom_cartridges.push(c);
+            }
+        }
+        for mp in &config.manifest_paths {
+            for c in load_manifest_cartridges(mp)? {
+                loaded_from.insert(c.id.clone(), "config");
+                if let Some(pos) = custom_cartridges.iter().position(|x| x.id == c.id) {
+                    custom_cartridges[pos] = c;
+                } else {
+                    custom_cartridges.push(c);
+                }
+            }
+        }
+        let mut script_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if let Some(ref pdir) = config.pack_dir {
+            if pdir.is_dir() {
+                let mut entries: Vec<PathBuf> = std::fs::read_dir(pdir)
+                    .map_err(|e| format!("failed to read ttft pack dir {}: {e}", pdir.display()))?
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .collect();
+                entries.sort();
+                for path in entries {
+                    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                    if ext.eq_ignore_ascii_case("json") {
+                        for c in load_manifest_cartridges(&path)? {
+                            loaded_from.insert(c.id.clone(), "pack-dir");
+                            if let Some(pos) = custom_cartridges.iter().position(|x| x.id == c.id) {
+                                custom_cartridges[pos] = c;
+                            } else {
+                                custom_cartridges.push(c);
+                            }
+                        }
+                    } else if ext.eq_ignore_ascii_case("rhai") {
+                        let sid = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("script")
+                            .to_string();
+                        let src = std::fs::read_to_string(&path).map_err(|e| {
+                            format!("failed to read rhai plugin {}: {e}", path.display())
+                        })?;
+                        let compiled = TtftNormalizerScript::compile(&sid, &src)
+                            .map_err(|e| format!("invalid rhai plugin {}: {e}", path.display()))?;
+                        script_ids.insert(sid);
+                        pack_registry.upsert_script(compiled);
+                    }
+                }
+            }
+        }
+        let fw = Self {
             config,
             adapters,
             custom_cartridges,
+            pack_registry,
             adapter_hits: Mutex::new(HashMap::new()),
             cache_hits_total: AtomicU64::new(0),
             cached_tokens_total: AtomicU64::new(0),
             startup_warmup_ms_bits: AtomicU64::new(f64::NAN.to_bits()),
-        })
+        };
+        for c in fw.startup_cartridges_all() {
+            let src = loaded_from.get(&c.id).copied().unwrap_or("builtin");
+            let fx = (c.id == EVONWORK_STANDARD_40_ID)
+                .then(|| EVONWORK_STANDARD_40_FIXTURE_SHA256.to_string());
+            let has_sc = script_ids.contains(&c.id);
+            fw.pack_registry
+                .seed_cartridge(&c, src, fx, "SGA_KEEP", has_sc);
+        }
+        Ok(fw)
+    }
+
+    /// Returns the thread-safe dynamic pack & `.rhai` plugin registry.
+    #[must_use]
+    pub fn packs(&self) -> std::sync::Arc<TtftPackRegistry> {
+        std::sync::Arc::clone(&self.pack_registry)
+    }
+
+    /// Returns configured startup cartridges regardless of `eager_warmup` (for status/inventory).
+    #[must_use]
+    pub fn startup_cartridges_all(&self) -> Vec<CartridgeSpec> {
+        let mut out = Vec::new();
+        if self.config.builtin_cartridges {
+            for ad in &self.adapters {
+                out.extend(ad.starter_cartridges());
+            }
+        }
+        for c in &self.custom_cartridges {
+            if let Some(pos) = out.iter().position(|x| x.id == c.id) {
+                out[pos] = c.clone();
+            } else {
+                out.push(c.clone());
+            }
+        }
+        out
     }
 
     /// Creates a minimal disabled framework (zero startup warmup, canonicalization still active).
@@ -793,17 +919,11 @@ impl TtftFramework {
         if !self.config.eager_warmup {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        for ad in &self.adapters {
-            out.extend(ad.starter_cartridges());
-        }
-        out.extend(self.custom_cartridges.iter().cloned());
-        out
+        self.startup_cartridges_all()
     }
 
-    /// Detects the originating agent harness, updates telemetry, and canonicalizes tool JSON.
-    pub fn preprocess(&self, req: &mut ChatCompletionRequest) -> Option<&'static str> {
-        // Canonicalize tool parameter schemas so key order never breaks prefix cache hits.
+    /// Detects the originating agent harness, runs sandboxed `.rhai` normalizers, updates telemetry, and canonicalizes tool JSON.
+    pub fn preprocess(&self, req: &mut ChatCompletionRequest) -> Option<String> {
         if let Some(ref mut tools) = req.tools {
             for t in tools {
                 if let Some(ref params) = t.function.parameters {
@@ -811,13 +931,16 @@ impl TtftFramework {
                 }
             }
         }
+        if let Some(script_id) = self.pack_registry.apply_scripts(req) {
+            return Some(format!("script:{script_id}"));
+        }
         for ad in &self.adapters {
             if ad.detect(req) {
                 ad.normalize(req);
                 if let Ok(mut map) = self.adapter_hits.lock() {
                     *map.entry(ad.id()).or_insert(0) += 1;
                 }
-                return Some(ad.id());
+                return Some(ad.id().to_string());
             }
         }
         None
@@ -854,6 +977,18 @@ impl TtftFramework {
             }
         }
         let warmup_raw = f64::from_bits(self.startup_warmup_ms_bits.load(Ordering::Relaxed));
+        let cart_ids: Vec<String> = self
+            .startup_cartridges_all()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let mut fixture_sha = BTreeMap::new();
+        if cart_ids.iter().any(|id| id == EVONWORK_STANDARD_40_ID) {
+            fixture_sha.insert(
+                EVONWORK_STANDARD_40_ID.to_string(),
+                EVONWORK_STANDARD_40_FIXTURE_SHA256.to_string(),
+            );
+        }
         TtftStatusResponse {
             enabled: !self.adapters.is_empty() || !self.custom_cartridges.is_empty(),
             registered_adapters: self.adapters.iter().map(|a| a.id().to_string()).collect(),
@@ -873,6 +1008,10 @@ impl TtftFramework {
             slot_isolation_mode: None,
             policy_schema_version: None,
             policy: None,
+            pack_schema_version: Some(TTFT_PACK_SCHEMA_VERSION.to_string()),
+            cartridge_ids: cart_ids,
+            cartridge_fixture_sha256: fixture_sha,
+            sga_tiers: None,
         }
     }
 
@@ -923,9 +1062,11 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                cache_control: None,
             }],
             tools: if tools.is_empty() { None } else { Some(tools) },
             tool_choice: None,
+            allowed_tools: None,
             parallel_tool_calls: None,
             stream: None,
             stream_options: None,
@@ -952,9 +1093,9 @@ mod tests {
     fn detects_all_phase1_frameworks_and_canonicalizes_keys() {
         let fw = TtftFramework::from_config(TtftConfig::default()).unwrap();
         let embedded: TtftManifestFile = serde_json::from_str(PHASE1_CARTRIDGES_JSON).unwrap();
-        assert_eq!(embedded.cartridges.len(), 14);
+        assert_eq!(embedded.cartridges.len(), 15);
         let all_specs = fw.startup_cartridges();
-        assert!(all_specs.len() >= 14);
+        assert!(all_specs.len() >= 15);
         assert!(
             !PHASE1_CARTRIDGES_JSON.contains("/Users/")
                 && !PHASE1_CARTRIDGES_JSON.contains("/opt/")
@@ -973,21 +1114,24 @@ mod tests {
             pi_agent_core_tools(),
             false,
         );
-        assert_eq!(fw.preprocess(&mut r_pi), Some("pi-agent"));
+        assert_eq!(fw.preprocess(&mut r_pi).as_deref(), Some("pi-agent"));
 
         let mut r_dsh = mk_req(
             "You are an AI agent powered by DeepSeek Harness.",
             dsh_core_tools(false),
             false,
         );
-        assert_eq!(fw.preprocess(&mut r_dsh), Some("deepseek-harness"));
+        assert_eq!(
+            fw.preprocess(&mut r_dsh).as_deref(),
+            Some("deepseek-harness")
+        );
 
         let mut r_ev = mk_req(
             "You are an AI agent powered by DeepSeek Harness.\n\nMatch each tool signature exactly.",
             dsh_core_tools(true),
             false,
         );
-        assert_eq!(fw.preprocess(&mut r_ev), Some("evonwork"));
+        assert_eq!(fw.preprocess(&mut r_ev).as_deref(), Some("evonwork"));
 
         // Key-order canonicalization yields identical serialized JSON.
         let t1 = mk_tool("read", "d", json!({"z": 1, "a": {"d": 2, "b": 3}}));
@@ -1053,8 +1197,12 @@ mod tests {
         let cfg = TtftConfig {
             enabled_presets: vec!["pi-agent".to_string()],
             manifest_path: Some(mp),
+            manifest_paths: Vec::new(),
+            pack_dir: None,
+            builtin_cartridges: true,
             cache_dir: None,
             max_ssd_bytes: 0,
+            hot_ram_budget_bytes: 0,
             eager_warmup: true,
         };
         let fw = TtftFramework::from_config(cfg).unwrap();
@@ -1094,6 +1242,7 @@ Use list_agents({}) to find your collaborator agents and their names.\n</system-
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            cache_control: None,
         });
         req.messages.push(CompletionMessage {
             role: "user".into(),
@@ -1102,6 +1251,7 @@ Use list_agents({}) to find your collaborator agents and their names.\n</system-
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            cache_control: None,
         });
 
         let orig_len = reminder.len();
@@ -1151,5 +1301,50 @@ Use list_agents({}) to find your collaborator agents and their names.\n</system-
             true,
         );
         assert!(full_prompt.starts_with(&prefix));
+    }
+
+    #[test]
+    fn evonwork_desktop_standard_40_fixture_sha256_and_render_parity() {
+        let fx_bytes = include_bytes!("../data/evonwork_work_standard_40.json");
+        let sha = crate::auth::sha256_hex(fx_bytes);
+        assert_eq!(
+            sha, EVONWORK_STANDARD_40_FIXTURE_SHA256,
+            "Issue #46 fixture drifted!"
+        );
+        let fx_text = std::str::from_utf8(fx_bytes).expect("utf8 fixture");
+        assert!(!fx_text.contains("/Users/") && !fx_text.contains("/home/"));
+        let fx_mf: TtftManifestFile = serde_json::from_str(fx_text).expect("valid fixture JSON");
+        assert_eq!(fx_mf.cartridges.len(), 1);
+        let fx_cart = &fx_mf.cartridges[0];
+        assert_eq!(fx_cart.id, EVONWORK_STANDARD_40_ID);
+        assert_eq!(fx_cart.tools.len(), 40);
+        assert!(fx_cart
+            .tools
+            .iter()
+            .any(|t| t.function.name == "ask_user_question"));
+
+        let ew_carts = EvonWorkAdapter.starter_cartridges();
+        assert_eq!(ew_carts.len(), 11);
+        let built_in = ew_carts
+            .iter()
+            .find(|c| c.id == EVONWORK_STANDARD_40_ID)
+            .expect("evonwork-desktop-standard-40-low built in");
+        assert_eq!(built_in.render_prompt(), fx_cart.render_prompt());
+        assert!(ew_carts
+            .iter()
+            .any(|c| c.id == "evonwork-desktop-standard-40-session-low"));
+
+        // cache_control must NEVER alter canonical_tool_json bytes.
+        let t_plain = mk_tool("bash", "run", json!({"type": "object"}));
+        let mut t_marked = t_plain.clone();
+        t_marked.cache_control = Some(crate::protocol::CacheControlSpec {
+            r#type: "ephemeral".into(),
+            scope: Some("public".into()),
+            tier: Some("keep".into()),
+        });
+        assert_eq!(
+            canonical_tool_json(&t_plain),
+            canonical_tool_json(&t_marked)
+        );
     }
 }

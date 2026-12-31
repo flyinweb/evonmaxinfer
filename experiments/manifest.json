@@ -73,7 +73,7 @@
     "v0_1_24_m1pro16g_ttft_warm_range_ms": "763.1..1796.2",
     "v0_1_24_m1pro16g_active_core_max_gib": 10.54,
     "v0_1_24_m1pro16g_swap_delta_mb": 0.0,
-    "lts_evonwork_contract": "6/6",
+    "lts_evonwork_contract": "7/7",
     "v0_1_25_m2max_pi_agent_pass": "12/12",
     "v0_1_25_m2max_pi_agent_avg_tps": 105.2,
     "v0_1_25_m2max_pi_agent_best_tps": 139.74,
@@ -798,6 +798,32 @@
     "v0_1_40_m2max_concurrent_agg_tps": 61.33,
     "v0_1_40_m2max_concurrent_decode_agg_tps": 104.5,
     "v0_1_40_m2max_ttft_warm_range_ms": "181.7..742.3",
+    "v0_1_41_total_live_psos": 237,
+    "v0_1_41_unit_tests_pass": 155,
+    "v0_1_41_issues_resolved": [46],
+    "v0_1_41_fixture_40t_sha256": "c2b1c03154275d67803be56839ceef7c66c7bea05b25fe9cf30d8065e1111315",
+    "v0_1_41_m2max_40t_fresh_cached": "8832/8871",
+    "v0_1_41_m2max_40t_ttft_ms": 193.1,
+    "v0_1_41_m2max_40t_first_visible_text_ms": 381.74,
+    "v0_1_41_m2max_restart_reload_ms": 346.03,
+    "v0_1_41_m2max_rollback_ms": 5.62,
+    "v0_1_41_m2max_diag_overhead_1slot_pct": -0.28,
+    "v0_1_41_m2max_diag_overhead_4slot_pct": -0.328,
+    "v0_1_41_m2max_cold32k_abba_delta_pct_vs_v0140": 0.176,
+    "v0_1_41_m2max_active_core_max_gib": 11.786,
+    "v0_1_41_m2max_swap_delta_mb": 0.0,
+    "v0_1_41_m1pro16g_cold32k_agent_s": 80.76,
+    "v0_1_41_m1pro16g_cold32k_code_s": 81.461,
+    "v0_1_41_m1pro16g_64k_ttft_ms": 211830.6,
+    "v0_1_41_m1pro16g_pi_agent_avg_tps": 58.17,
+    "v0_1_41_m1pro16g_40t_fresh_cached": "8832/8871",
+    "v0_1_41_m1pro16g_40t_ttft_ms": 482.23,
+    "v0_1_41_m1pro16g_40t_first_visible_text_ms": 868.2,
+    "v0_1_41_m1pro16g_restart_reload_ms": 346.12,
+    "v0_1_41_m1pro16g_rollback_ms": 2.1,
+    "v0_1_41_m1pro16g_diag_overhead_1slot_pct": -0.055,
+    "v0_1_41_m1pro16g_active_core_max_gib": 11.035,
+    "v0_1_41_m1pro16g_swap_delta_mb": 0.0,
     "v0_1_40_m2max_evonwork_lts_pass": "ALL PASS",
     "v0_1_40_m2max_active_core_max_gib": 11.783,
     "v0_1_40_m2max_swap_delta_mb": 0.0,
@@ -1792,11 +1818,95 @@
     {
       "path": "experiments/data/v0_1_40_m1pro16g_evonwork_lts.json",
       "description": "v0.1.40 live EvonWork issues #30..#34/#41..#45 verification JSON (m1pro16g)"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m2max_cold32k.json",
+      "description": "v0.1.41 pure-Rust dual-host m2max cold32k suite JSON (ambient ext_cpu~1065% pytest, 0% bg GPU; AB/BA +0.176%)"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m2max_cold32k_abba_same_env.json",
+      "description": "v0.1.41 vs v0.1.40 m2max back-to-back AB/BA same-env cold32k control (+0.176%, 0% regression)"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m2max_e2e.json",
+      "description": "v0.1.41 pure-Rust dual-host m2max e2e suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m2max_pi_agent.json",
+      "description": "v0.1.41 pure-Rust dual-host m2max pi_agent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m2max_profile.json",
+      "description": "v0.1.41 pure-Rust dual-host m2max profile suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m2max_longctx_64k.json",
+      "description": "v0.1.41 pure-Rust dual-host m2max longctx_64k suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m2max_concurrent.json",
+      "description": "v0.1.41 pure-Rust dual-host m2max concurrent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m2max_ttft_harnesses.json",
+      "description": "v0.1.41 pure-Rust dual-host m2max ttft_harnesses suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m2max_evonwork_lts.json",
+      "description": "v0.1.41 live EvonWork issues #30..#34/#41..#46 + SGA/PGA/packs verification JSON (m2max)"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m2max_diag_overhead_s1.json",
+      "description": "v0.1.41 m2max 1-slot 10 Hz /nano/diagnostics AB/BA overhead (-0.280%, <=1.0% PASS)"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m2max_diag_overhead_s4.json",
+      "description": "v0.1.41 m2max 4-slot 10 Hz /nano/diagnostics AB/BA overhead (-0.328%, <=1.0% PASS)"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m1pro16g_cold32k.json",
+      "description": "v0.1.41 pure-Rust dual-host m1pro16g cold32k suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m1pro16g_e2e.json",
+      "description": "v0.1.41 pure-Rust dual-host m1pro16g e2e suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m1pro16g_pi_agent.json",
+      "description": "v0.1.41 pure-Rust dual-host m1pro16g pi_agent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m1pro16g_profile.json",
+      "description": "v0.1.41 pure-Rust dual-host m1pro16g profile suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m1pro16g_longctx_64k.json",
+      "description": "v0.1.41 pure-Rust dual-host m1pro16g longctx_64k suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m1pro16g_concurrent.json",
+      "description": "v0.1.41 pure-Rust dual-host m1pro16g concurrent suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m1pro16g_ttft_harnesses.json",
+      "description": "v0.1.41 pure-Rust dual-host m1pro16g ttft_harnesses suite JSON"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m1pro16g_evonwork_lts.json",
+      "description": "v0.1.41 live EvonWork issues #30..#34/#41..#46 + SGA/PGA/packs verification JSON (m1pro16g)"
+    },
+    {
+      "path": "experiments/data/v0_1_41_m1pro16g_diag_overhead_s1.json",
+      "description": "v0.1.41 m1pro16g 1-slot 10 Hz /nano/diagnostics AB/BA overhead (-0.055%, <=1.0% PASS)"
+    },
+    {
+      "path": "experiments/data/v0_1_41_issue46_visible_text_dual_host.json",
+      "description": "v0.1.41 #46 40-tool fresh-scope dual-host first_token_ms and first_visible_text_ms JSON"
     }
   ],
-  "version": "0.1.40",
-  "lts_branch": "lts/v0.1.40",
-  "lts_tag": "v0.1.40-lts",
+  "version": "0.1.41",
+  "lts_branch": "lts/v0.1.41",
+  "lts_tag": "v0.1.41-lts",
   "lts_baseline_tag": "v0.1.23-lts",
   "contract_version": "evonwork-v1"
 }
