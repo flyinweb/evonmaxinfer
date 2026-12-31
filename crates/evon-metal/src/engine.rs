@@ -1712,116 +1712,180 @@ mod macos {
                 );
                 enc.end_encoding();
 
-                // Sync blk.40 MTP KV cache in the same chunk command buffer using <= BATCH_MAX steps.
+                // Sync blk.40 MTP KV cache in the same chunk command buffer.
+                // v0.1.39 (`FRN-053`): single-pass zero-extra-VRAM aliased sync (5-GEMM eh_proj
+                // + mode=2 hc_attn_down) when m_len/nb >= BATCH_MAX; legacy <= BATCH_MAX loop for tail.
                 if sync_mtp && off == 0 && nb >= 2 {
                     let m_len = nb - 1;
                     self.mtp_batch.write_token_ids_slot(slot, &chunk[1..nb]);
-                    let mut m_off = 0usize;
-                    while m_off < m_len {
-                        let step = (m_len - m_off).min(BATCH_MAX);
-                        let blit = cb.new_blit_command_encoder();
-                        blit.copy_from_buffer(
-                            &self.batch.h_out_ring,
-                            (m_off * 8192 * 4) as u64,
-                            &self.mtp_batch.h_in_batch,
-                            0,
-                            (step * 8192 * 4) as u64,
-                        );
-                        blit.end_encoding();
+                    if self.batch.batch_cap > BATCH_MAX && m_len >= BATCH_MAX {
                         let enc_m = cb.compute_command_encoder_with_dispatch_type(
                             MTLDispatchType::Concurrent,
                         );
-                        self.mtp_state.encode_mtp_batch(
+                        self.mtp_state.encode_mtp_kv_sync_aliased(
                             &self.ctx,
                             enc_m,
-                            &self.mtp_batch,
+                            &self.batch,
                             &self.weights_buf,
                             &self.mtp_offsets,
                             &self.head,
-                            (self.mtp_batch.token_ids_buf(slot), (m_off * 4) as u64),
-                            (&self.mtp_batch.h_in_batch, 0),
-                            (&self.mtp_batch.argmax_out, 0),
-                            step,
-                            m_off as u32,
+                            (self.mtp_batch.token_ids_buf(slot), 0),
+                            (&self.batch.h_out_ring, 0),
+                            m_len,
+                            0,
                             self.meta.rope_sections,
                             self.meta.rope_freq_base,
-                            self.meta.indexer_top_k as u32,
                             self.meta.indexer_kpool as u32,
-                            self.meta.n_expert as u32,
-                            self.meta.n_expert_used as u32,
-                            self.meta.n_ff_exp as u32,
                             self.meta.rms_eps,
-                            0,
-                            false,
-                            self.meta.n_vocab,
                         );
                         enc_m.end_encoding();
-                        m_off += step;
+                    } else {
+                        let mut m_off = 0usize;
+                        while m_off < m_len {
+                            let step = (m_len - m_off).min(BATCH_MAX);
+                            let blit = cb.new_blit_command_encoder();
+                            blit.copy_from_buffer(
+                                &self.batch.h_out_ring,
+                                (m_off * 8192 * 4) as u64,
+                                &self.mtp_batch.h_in_batch,
+                                0,
+                                (step * 8192 * 4) as u64,
+                            );
+                            blit.end_encoding();
+                            let enc_m = cb.compute_command_encoder_with_dispatch_type(
+                                MTLDispatchType::Concurrent,
+                            );
+                            self.mtp_state.encode_mtp_batch(
+                                &self.ctx,
+                                enc_m,
+                                &self.mtp_batch,
+                                &self.weights_buf,
+                                &self.mtp_offsets,
+                                &self.head,
+                                (self.mtp_batch.token_ids_buf(slot), (m_off * 4) as u64),
+                                (&self.mtp_batch.h_in_batch, 0),
+                                (&self.mtp_batch.argmax_out, 0),
+                                step,
+                                m_off as u32,
+                                self.meta.rope_sections,
+                                self.meta.rope_freq_base,
+                                self.meta.indexer_top_k as u32,
+                                self.meta.indexer_kpool as u32,
+                                self.meta.n_expert as u32,
+                                self.meta.n_expert_used as u32,
+                                self.meta.n_ff_exp as u32,
+                                self.meta.rms_eps,
+                                0,
+                                false,
+                                self.meta.n_vocab,
+                            );
+                            enc_m.end_encoding();
+                            m_off += step;
+                        }
                     }
                     self.mtp_pos = m_len;
                     self.mtp_dirty_tokens = self.mtp_dirty_tokens.max(self.mtp_pos);
                 } else if sync_mtp && off > 0 {
                     self.mtp_batch.write_token_ids_slot(slot, chunk);
-                    let mut m_off = 0usize;
-                    while m_off < nb {
-                        let step = (nb - m_off).min(BATCH_MAX);
+                    if self.batch.batch_cap > BATCH_MAX && nb >= BATCH_MAX {
                         let blit = cb.new_blit_command_encoder();
-                        if m_off == 0 {
-                            blit.copy_from_buffer(
-                                &self.batch.h_out_ring,
-                                (cap * 8192 * 4) as u64,
-                                &self.mtp_batch.h_in_batch,
-                                0,
-                                8192 * 4,
-                            );
-                            if step > 1 {
-                                blit.copy_from_buffer(
-                                    &self.batch.h_out_ring,
-                                    0,
-                                    &self.mtp_batch.h_in_batch,
-                                    8192 * 4,
-                                    ((step - 1) * 8192 * 4) as u64,
-                                );
-                            }
-                        } else {
-                            blit.copy_from_buffer(
-                                &self.batch.h_out_ring,
-                                ((m_off - 1) * 8192 * 4) as u64,
-                                &self.mtp_batch.h_in_batch,
-                                0,
-                                (step * 8192 * 4) as u64,
-                            );
-                        }
+                        blit.copy_from_buffer(
+                            &self.batch.h_out_ring,
+                            (cap * 8192 * 4) as u64,
+                            &self.batch.xn,
+                            0,
+                            8192 * 4,
+                        );
+                        blit.copy_from_buffer(
+                            &self.batch.h_out_ring,
+                            0,
+                            &self.batch.xn,
+                            8192 * 4,
+                            ((nb - 1) * 8192 * 4) as u64,
+                        );
                         blit.end_encoding();
                         let enc_m = cb.compute_command_encoder_with_dispatch_type(
                             MTLDispatchType::Concurrent,
                         );
-                        self.mtp_state.encode_mtp_batch(
+                        self.mtp_state.encode_mtp_kv_sync_aliased(
                             &self.ctx,
                             enc_m,
-                            &self.mtp_batch,
+                            &self.batch,
                             &self.weights_buf,
                             &self.mtp_offsets,
                             &self.head,
-                            (self.mtp_batch.token_ids_buf(slot), (m_off * 4) as u64),
-                            (&self.mtp_batch.h_in_batch, 0),
-                            (&self.mtp_batch.argmax_out, 0),
-                            step,
-                            (off - 1 + m_off) as u32,
+                            (self.mtp_batch.token_ids_buf(slot), 0),
+                            (&self.batch.xn, 0),
+                            nb,
+                            (off - 1) as u32,
                             self.meta.rope_sections,
                             self.meta.rope_freq_base,
-                            self.meta.indexer_top_k as u32,
                             self.meta.indexer_kpool as u32,
-                            self.meta.n_expert as u32,
-                            self.meta.n_expert_used as u32,
-                            self.meta.n_ff_exp as u32,
                             self.meta.rms_eps,
-                            0,
-                            false,
-                            self.meta.n_vocab,
                         );
                         enc_m.end_encoding();
-                        m_off += step;
+                    } else {
+                        let mut m_off = 0usize;
+                        while m_off < nb {
+                            let step = (nb - m_off).min(BATCH_MAX);
+                            let blit = cb.new_blit_command_encoder();
+                            if m_off == 0 {
+                                blit.copy_from_buffer(
+                                    &self.batch.h_out_ring,
+                                    (cap * 8192 * 4) as u64,
+                                    &self.mtp_batch.h_in_batch,
+                                    0,
+                                    8192 * 4,
+                                );
+                                if step > 1 {
+                                    blit.copy_from_buffer(
+                                        &self.batch.h_out_ring,
+                                        0,
+                                        &self.mtp_batch.h_in_batch,
+                                        8192 * 4,
+                                        ((step - 1) * 8192 * 4) as u64,
+                                    );
+                                }
+                            } else {
+                                blit.copy_from_buffer(
+                                    &self.batch.h_out_ring,
+                                    ((m_off - 1) * 8192 * 4) as u64,
+                                    &self.mtp_batch.h_in_batch,
+                                    0,
+                                    (step * 8192 * 4) as u64,
+                                );
+                            }
+                            blit.end_encoding();
+                            let enc_m = cb.compute_command_encoder_with_dispatch_type(
+                                MTLDispatchType::Concurrent,
+                            );
+                            self.mtp_state.encode_mtp_batch(
+                                &self.ctx,
+                                enc_m,
+                                &self.mtp_batch,
+                                &self.weights_buf,
+                                &self.mtp_offsets,
+                                &self.head,
+                                (self.mtp_batch.token_ids_buf(slot), (m_off * 4) as u64),
+                                (&self.mtp_batch.h_in_batch, 0),
+                                (&self.mtp_batch.argmax_out, 0),
+                                step,
+                                (off - 1 + m_off) as u32,
+                                self.meta.rope_sections,
+                                self.meta.rope_freq_base,
+                                self.meta.indexer_top_k as u32,
+                                self.meta.indexer_kpool as u32,
+                                self.meta.n_expert as u32,
+                                self.meta.n_expert_used as u32,
+                                self.meta.n_ff_exp as u32,
+                                self.meta.rms_eps,
+                                0,
+                                false,
+                                self.meta.n_vocab,
+                            );
+                            enc_m.end_encoding();
+                            m_off += step;
+                        }
                     }
                     self.mtp_pos = off - 1 + nb;
                     self.mtp_dirty_tokens = self.mtp_dirty_tokens.max(self.mtp_pos);

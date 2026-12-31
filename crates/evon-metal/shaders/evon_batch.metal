@@ -6655,3 +6655,137 @@ kernel void kernel_evon_mm_k_h16_sram_64x64_s8_t(
 }
 template [[host_name("kernel_evon_mm_q4_k_h16_sram_64x64_s8")]] kernel void kernel_evon_mm_k_h16_sram_64x64_s8_t<false>(constant EvbMmArgs&, device const uchar*, device const half*, device float*, uint2, uint, uint, uint);
 template [[host_name("kernel_evon_mm_q5_k_h16_sram_64x64_s8")]] kernel void kernel_evon_mm_k_h16_sram_64x64_s8_t<true>(constant EvbMmArgs&, device const uchar*, device const half*, device float*, uint2, uint, uint, uint);
+
+// ===========================================================================
+// v0.1.39 (FRN-053): Strided F16-Panel GEMM for blk.40 MTP KV-Sync
+//   - mode=0: zero-init -> FP32 y_out (e_norm half of 5-GEMM eh_proj)
+//   - mode=1: pre-loop acc seed from y_init -> FP32 y_out (4x h_s, diff_bits==0 vs 32x128)
+//   - mode=2: zero-init -> half(silu(v * 0.25f)) (256x8192 blk.40 hc_attn_down -> lo_f16)
+//   - 10,240 B TG SRAM, max_tg=896 on M2 Max / M1 Pro (256 threads = 2x4 SGs)
+// ===========================================================================
+struct EvbEhF16Args {
+    uint n_tok;
+    uint k;
+    uint n;
+    uint w_stride;
+    uint w_col_off;
+    uint x_stride;
+    uint x_col_off;
+    uint y_stride;
+    uint y_col_off;
+    uint mode;
+};
+
+kernel void kernel_evon_eh_f16_ws_64x64_k32(
+        constant EvbEhF16Args &args [[buffer(0)]],
+        device const half *w        [[buffer(1)]],
+        device const half *x        [[buffer(2)]],
+        device const float *y_init  [[buffer(3)]],
+        device float *y_out         [[buffer(4)]],
+        uint2 tg   [[threadgroup_position_in_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint sg    [[simdgroup_index_in_threadgroup]],
+        uint lane  [[thread_index_in_simdgroup]]) {
+    constexpr uint STR = 40u;
+    const uint row_base = tg.x * 64u, b_base = tg.y * 64u;
+    if (row_base >= args.n || b_base >= args.n_tok) return;
+    const uint K = args.k, N = args.n, WS = args.w_stride, XS = args.x_stride, YS = args.y_stride;
+    const uint sg_n = sg >> 2u;
+    const uint sg_m = sg & 3u;
+
+    threadgroup half tg_w[64u * STR];
+    threadgroup half tg_x[64u * STR];
+
+    simdgroup_matrix<float, 8, 8> acc[4][2];
+    if (args.mode == 1u) {
+        threadgroup float *my_o = ((threadgroup float *)tg_w) + sg * 64u;
+        const uint b_end = min(b_base + 64u, args.n_tok);
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint rb0 = row_base + (sg_n * 4u + i) * 8u;
+            #pragma unroll
+            for (uint j = 0u; j < 2u; ++j) {
+                const uint bb0 = b_base + (sg_m * 2u + j) * 8u;
+                for (uint idx = lane; idx < 64u; idx += 32u) {
+                    const uint r = idx >> 3u, c = idx & 7u;
+                    const uint gb = bb0 + c, gr = rb0 + r;
+                    my_o[idx] = (gb < b_end && gr < N) ? y_init[ulong(gb) * ulong(N) + gr] : 0.0f;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_load(acc[i][j], my_o, 8u);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            acc[i][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc[i][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    const uint lr = tid >> 2u;
+    const uint lc8 = (tid & 3u) << 3u;
+    const uint r_gl = min(row_base + lr, N - 1u);
+    const uint b_gl = min(b_base + lr, args.n_tok - 1u);
+    const bool vr = (row_base + lr) < N;
+    const bool vb = (b_base + lr) < args.n_tok;
+    device const half *wp = w + ulong(r_gl) * ulong(WS) + ulong(args.w_col_off + lc8);
+    device const half *xp = x + ulong(b_gl) * ulong(XS) + ulong(args.x_col_off + lc8);
+    threadgroup uint4 *tw = (threadgroup uint4 *)(tg_w + lr * STR + lc8);
+    threadgroup uint4 *tx = (threadgroup uint4 *)(tg_x + lr * STR + lc8);
+
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        *tw = vr ? *(device const uint4 *)(wp + k0) : uint4(0u);
+        *tx = vb ? *(device const uint4 *)(xp + k0) : uint4(0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_matrix<half, 8, 8> mw[4], mx[2];
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i)
+                simdgroup_load(mw[i], tg_w + (sg_n * 4u + i) * 8u * STR + ks, STR, ulong2(0), false);
+            #pragma unroll
+            for (uint j = 0u; j < 2u; ++j)
+                simdgroup_load(mx[j], tg_x + (sg_m * 2u + j) * 8u * STR + ks, STR, ulong2(0), true);
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                simdgroup_multiply_accumulate(acc[i][0], mw[i], mx[0], acc[i][0]);
+                simdgroup_multiply_accumulate(acc[i][1], mw[i], mx[1], acc[i][1]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint sg_r = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);
+    const uint sg_c = ((lane >> 1u) & 4u) | ((lane & 1u) << 1u);
+    if (args.mode == 2u) {
+        device half *yh = (device half *)y_out;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint gr = row_base + (sg_n * 4u + i) * 8u + sg_r;
+            if (gr >= N) continue;
+            #pragma unroll
+            for (uint j = 0u; j < 2u; ++j) {
+                const uint b0 = b_base + (sg_m * 2u + j) * 8u + sg_c, b1 = b0 + 1u;
+                const auto t = acc[i][j].thread_elements();
+                if (b0 < args.n_tok) yh[ulong(b0) * ulong(YS) + args.y_col_off + gr] = half(evb_silu(t[0] * 0.25f));
+                if (b1 < args.n_tok) yh[ulong(b1) * ulong(YS) + args.y_col_off + gr] = half(evb_silu(t[1] * 0.25f));
+            }
+        }
+    } else {
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint gr = row_base + (sg_n * 4u + i) * 8u + sg_r;
+            if (gr >= N) continue;
+            #pragma unroll
+            for (uint j = 0u; j < 2u; ++j) {
+                const uint b0 = b_base + (sg_m * 2u + j) * 8u + sg_c, b1 = b0 + 1u;
+                const auto t = acc[i][j].thread_elements();
+                if (b0 < args.n_tok) y_out[ulong(b0) * ulong(YS) + args.y_col_off + gr] = t[0];
+                if (b1 < args.n_tok) y_out[ulong(b1) * ulong(YS) + args.y_col_off + gr] = t[1];
+            }
+        }
+    }
+}

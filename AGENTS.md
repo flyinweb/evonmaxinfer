@@ -16,8 +16,9 @@ Every change **must** preserve these hard invariants on both hosts:
 | Native `pi-agent` & 64K needle | `12/12` `pi-agent` (`730/851` MTP, `prefix_cache parity=true`), `64K` `PASS 91847` (`mtp=4/4`) | `eval_pi_agent_native`, `eval_longctx_64k` |
 | Batch-max MMA tail invariant (`LAW-056`) | Gate MoE MMA strictly on `n_tok == BATCH_MAX` (`128`), never `n_tok >= 64` | `eval_pi_agent_native` (`prefix_cache_multiturn`) |
 | Turn-1 warm harness TTFT | `12/12 < 2,000 ms`, `diff_bits == 0`, tenant isolation `PASS` | `bench_ttft_harnesses` |
-| True-cold 32K guardrail | `<= 86.0 s` M1 Pro (`81.65 / 82.27 s`), `<= 44.0 s` M2 Max (`35.11 / 37.27 s`), `grade=True` | `bench_cold_32k.py` |
+| True-cold 32K guardrail | `<= 86.0 s` M1 Pro (`80.88 / 81.61 s`), `<= 44.0 s` M2 Max (`39.86 / 42.50 s` daytime; quiet-host `35.11 / 37.27 s`), `grade=True` | `bench_cold_32k.py` |
 | Frozen `evonwork-v1` contract | `5/5 PASS` (CLI, `/health`, SSE, strict JSON Schema, `weights-manifest.json`, decode provenance, `EVONSNAP` v2 resilience) | `cargo test -p evon-server --test lts_evonwork_contract` |
+| Issue-driven LTS rule (`PRIN-ISSUE-LTS`) | Issue-resolving releases auto-cut synchronized `lts/vX.Y.Z` + `vX.Y.Z-lts` without mutating prior `*-lts` tags; `0`-issue SOTA iterations ship on `main` only | Release workflow + Blind Tribunal Gate B |
 | Coding sampling preset | `presence_penalty == 0.0` | `evon_sampler::CodingAgentSamplingPreset` |
 | Release doc parity (`PRIN-DOC-SYNC`) | Every release syncs all docs, manifests & links; `0` stale claims / `0` personal home paths | Global-review audit before tagging/pushing `vX.Y.Z` |
 | Zero warnings | `metal -std=metal3.2 -Wall -Wextra -Werror`, `clippy -D warnings`, `rustdoc -D warnings` | `.github/workflows/ci.yml` + `Makefile` |
@@ -69,16 +70,16 @@ docs/
 ├── TTFT_FRAMEWORK.md  # Open <2s cold-session TTFT framework design & extension guide
 └── CICD_MIGRATION.md  # Self-hosted M2 Max macOS + Linux Tart VM runner setup & security hardening
 experiments/
-├── manifest.json  # Machine-readable index of dual-host v0.1.38 metrics, gates, and JSON artifacts
+├── manifest.json  # Machine-readable index of dual-host v0.1.39 metrics, gates, and JSON artifacts
 ├── data/          # Sanitized reproducible benchmark & qualification JSON/JSONL records
 ├── scripts/       # Historical Wave 0–9 Python evaluation & parity scripts (preserved for archive)
-└── REPORT.md      # Pure-Rust dual-host v0.1.38 report + Historical Waves 0–9 M1 Max archive
+└── REPORT.md      # Pure-Rust dual-host v0.1.39 report + Historical Waves 0–9 M1 Max archive
 ```
 
 ## How to Add or Modify a Metal Kernel (Required Checklist)
 
 1. Keep exact CPU reference math in `crates/evon-core/src/ops.rs` (or `iq.rs`/`qwen4.rs`).
-2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/` (`BATCH_MAX=128`, `PREFILL_BATCH_MAX=2048`, `QSA_CHUNK_MAX=64`, `236` live PSOs as of `v0.1.38`: `Batch=99, Moe=59, QsaPle=56, Mega=11, Persistent=3, Context=8`; preserve `ChipProfile::{M2Max38c, M1Pro14c}` specialization and gate single-slot `h16` prefill strictly on `batch.batch_cap > BATCH_MAX && n_tok >= BATCH_MAX`).
+2. Add or edit the `.metal` kernel in `crates/evon-metal/shaders/` (`BATCH_MAX=128`, `PREFILL_BATCH_MAX=2048`, `QSA_CHUNK_MAX=64`, `237` live PSOs as of `v0.1.39`: `Batch=100, Moe=59, QsaPle=56, Mega=11, Persistent=3, Context=8`; preserve `ChipProfile::{M2Max38c, M1Pro14c}` specialization and gate single-slot `h16` prefill strictly on `batch.batch_cap > BATCH_MAX && n_tok >= BATCH_MAX`).
    - `FRN-049` / `LAW-062`: `EngramPleCache` uses an `O(1)` flat-slab intrusive doubly-linked-list LRU + `HashMap<u32, u32>` capped at `917,504` rows (`hashbrown 1M` bucket ceiling) with `QD=8` parallel deduplicated `pread` (`misses >= 8`, deterministic sequential-order LRU commit) and `F_NOCACHE` kept OFF in production. Static `<think>` MTP width caps (`FRN-047`, skipped `v0.1.34`, `LAW-061`) are proven dead ends vs live AIMD `adaptive_k5`.
    - `FRN-046` / `LAW-060`: Greedy constrained decoding (`json_schema`, `json_object`, `ban_tool_calls`, `temperature <= 0.0`) runs unified `blk.40` MTP (`k=5`, adaptive) + spaced/compact FSM syntax drafting + `O(1)` GPU-argmax fast path (`logits_slot_slice`, `100% LAW-010` exact parity); stochastic (`temperature > 0.0`) and `force_target_only: true` stay `target_only`. Naive prompt-lookup Dual SAM (`min_match ∈ {2,3,6,8}`) is a proven dead end (`LAW-060`: `65.3%–80.9%` vs `85.8%` native `blk.40` MTP).
    - `LAW-053` / `LAW-056`: `IQ2_XXS` `32x8` single-buffered 16B-aligned `float4` MoE MMA (`c>=6`) runs strictly on full `n_tok == BATCH_MAX` (`128`) chunks (never `n_tok >= 64` so partial tails stay `0.000e0` scalar-exact across prefix-cache splits).

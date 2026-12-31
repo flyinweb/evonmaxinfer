@@ -238,6 +238,21 @@ mod macos {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    pub struct EvbEhF16Args {
+        pub n_tok: u32,
+        pub k: u32,
+        pub n: u32,
+        pub w_stride: u32,
+        pub w_col_off: u32,
+        pub x_stride: u32,
+        pub x_col_off: u32,
+        pub y_stride: u32,
+        pub y_col_off: u32,
+        pub mode: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     pub struct EvbArgmaxPartArgs {
         pub n_tok: u32,
         pub n_vocab: u32,
@@ -342,6 +357,7 @@ mod macos {
         pub mm_f16_sram_64x64_s8_k32: ComputePipelineState,
         pub mm_q4_k_h16_sram_64x64_s8: ComputePipelineState,
         pub mm_q5_k_h16_sram_64x64_s8: ComputePipelineState,
+        pub eh_f16_ws_64x64_k32: ComputePipelineState,
     }
 
     impl BatchPipelines {
@@ -466,6 +482,7 @@ mod macos {
                 mm_f16_sram_64x64_s8_k32: p("kernel_evon_mm_f16_sram_64x64_s8_k32")?,
                 mm_q4_k_h16_sram_64x64_s8: p("kernel_evon_mm_q4_k_h16_sram_64x64_s8")?,
                 mm_q5_k_h16_sram_64x64_s8: p("kernel_evon_mm_q5_k_h16_sram_64x64_s8")?,
+                eh_f16_ws_64x64_k32: p("kernel_evon_eh_f16_ws_64x64_k32")?,
             })
         }
 
@@ -1344,7 +1361,11 @@ mod macos {
                 } else {
                     0
                 };
-            let pso = if args.n_tok >= 512 {
+            let tgx_min = match self.chip_profile {
+                crate::ChipProfile::M1Pro14c => 256,
+                _ => 512,
+            };
+            let pso = if args.n_tok >= tgx_min {
                 &self.hc_down_q8_0_h16_tgx_32x64
             } else {
                 &self.hc_down_q8_0_h16_32x64
@@ -1568,10 +1589,12 @@ mod macos {
             w: (&BufferRef, u64),
             x_f16: (&BufferRef, u64),
             y: (&BufferRef, u64),
-            panel: Option<&Buffer>,
+            panel: Option<(&BufferRef, u64, u64)>,
         ) {
-            if n_tok >= 256 && n >= 512 && k.is_multiple_of(256) {
-                if let Some(w_panel) = panel.filter(|p| (n as u64) * (k as u64) * 2 <= p.length()) {
+            if n_tok >= 128 && n >= 512 && k.is_multiple_of(256) {
+                if let Some((w_panel, p_off, _p_cap)) =
+                    panel.filter(|(_, _, cap)| (n as u64) * (k as u64) * 2 <= *cap)
+                {
                     let kn: [u32; 2] = [k, n];
                     let deq_pso = if is_q5k {
                         &self.deq_q5_k_f16
@@ -1581,7 +1604,7 @@ mod macos {
                     enc.set_compute_pipeline_state(deq_pso);
                     enc.set_bytes(0, 8, kn.as_ptr().cast());
                     enc.set_buffer(1, Some(w.0), w.1);
-                    enc.set_buffer(2, Some(w_panel), 0);
+                    enc.set_buffer(2, Some(w_panel), p_off);
                     enc.dispatch_threads(
                         MTLSize::new(u64::from((k / 256) * 32), u64::from(n), 1),
                         MTLSize::new(32, 8, 1),
@@ -1599,7 +1622,7 @@ mod macos {
                         mem::size_of::<EvbMmArgs>() as u64,
                         (&args as *const EvbMmArgs).cast(),
                     );
-                    enc.set_buffer(1, Some(w_panel), 0);
+                    enc.set_buffer(1, Some(w_panel), p_off);
                     enc.set_buffer(2, Some(x_f16.0), x_f16.1);
                     enc.set_buffer(3, Some(y.0), y.1);
                     enc.dispatch_thread_groups(
@@ -1611,6 +1634,8 @@ mod macos {
                     enc.memory_barrier_with_resources(&[w_panel]);
                     return;
                 }
+            }
+            if n_tok >= 256 && n >= 512 && k.is_multiple_of(256) {
                 let pso = if is_q5k {
                     &self.mm_q5_k_h16_sram_64x64_s8
                 } else {
@@ -1634,7 +1659,7 @@ mod macos {
             w: (&BufferRef, u64),
             x_f16: (&BufferRef, u64),
             y: (&BufferRef, u64),
-            panel: Option<&Buffer>,
+            panel: Option<(&BufferRef, u64, u64)>,
         ) {
             self.encode_mm_k_f16_panel(enc, false, n_tok, k, n, w, x_f16, y, panel);
         }
@@ -1649,7 +1674,7 @@ mod macos {
             w: (&BufferRef, u64),
             x_f16: (&BufferRef, u64),
             y: (&BufferRef, u64),
-            panel: Option<&Buffer>,
+            panel: Option<(&BufferRef, u64, u64)>,
         ) {
             self.encode_mm_k_f16_panel(enc, true, n_tok, k, n, w, x_f16, y, panel);
         }
@@ -1845,6 +1870,95 @@ mod macos {
                 ),
                 MTLSize::new(256, 1, 1),
             );
+        }
+
+        /// v0.1.39 (`FRN-053`): Strided F16-panel `64x64_s8_k32` GEMM for `blk.40` MTP KV-sync.
+        ///
+        /// - `mode == 0`: zero-init FP32 output (`e_norm` half of 5-GEMM `eh_proj`).
+        /// - `mode == 1`: pre-loop `acc` seed from `y_init` (`4× h_s`, `diff_bits == 0` vs `32x128`).
+        /// - `mode == 2`: zero-init -> `half(silu(v * 0.25))` (`256×8192` `hc_attn_down -> lo_f16`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_eh_f16_ws_64x64_k32(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            args: &EvbEhF16Args,
+            w_f16: (&BufferRef, u64),
+            x_f16: (&BufferRef, u64),
+            y_init: (&BufferRef, u64),
+            y_out: (&BufferRef, u64),
+        ) {
+            enc.set_compute_pipeline_state(&self.eh_f16_ws_64x64_k32);
+            enc.set_bytes(
+                0,
+                mem::size_of::<EvbEhF16Args>() as u64,
+                (args as *const EvbEhF16Args).cast(),
+            );
+            enc.set_buffer(1, Some(w_f16.0), w_f16.1);
+            enc.set_buffer(2, Some(x_f16.0), x_f16.1);
+            enc.set_buffer(3, Some(y_init.0), y_init.1);
+            enc.set_buffer(4, Some(y_out.0), y_out.1);
+            enc.dispatch_thread_groups(
+                MTLSize::new(
+                    u64::from(args.n.div_ceil(64)),
+                    u64::from(args.n_tok.div_ceil(64)),
+                    1,
+                ),
+                MTLSize::new(256, 1, 1),
+            );
+        }
+
+        /// v0.1.39 (`FRN-053`): Bit-exact 5-GEMM `f16_panel` `blk.40` `eh_proj` (`8 -> 5` halves,
+        /// `diff_bits == 0` vs `mtp_eh_proj_h16_32x128`, `-49.4%` M2 Max / `-48.6%` M1 Pro).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_mtp_eh_proj_5gemm_panel(
+            &self,
+            enc: &ComputeCommandEncoderRef,
+            n_tok: u32,
+            w_eh: (&BufferRef, u64),
+            w_panel: (&BufferRef, u64),
+            eh_f16: (&BufferRef, u64),
+            e_out: (&BufferRef, u64),
+            res_hc_out: (&BufferRef, u64),
+        ) {
+            let kn: [u32; 2] = [4096, 2048];
+            enc.set_compute_pipeline_state(&self.deq_q4_k_f16);
+            enc.set_bytes(0, 8, kn.as_ptr().cast());
+            enc.set_buffer(1, Some(w_eh.0), w_eh.1);
+            enc.set_buffer(2, Some(w_panel.0), w_panel.1);
+            enc.dispatch_threads(
+                MTLSize::new(u64::from((4096u32 / 256) * 32), 2048, 1),
+                MTLSize::new(32, 8, 1),
+            );
+            enc.memory_barrier_with_resources(&[w_panel.0]);
+            let a_e = EvbEhF16Args {
+                n_tok,
+                k: 2048,
+                n: 2048,
+                w_stride: 4096,
+                w_col_off: 0,
+                x_stride: 10_240,
+                x_col_off: 0,
+                y_stride: 2048,
+                y_col_off: 0,
+                mode: 0,
+            };
+            self.encode_eh_f16_ws_64x64_k32(enc, &a_e, w_panel, eh_f16, e_out, e_out);
+            enc.memory_barrier_with_resources(&[e_out.0]);
+            for s in 0u32..4 {
+                let a_h = EvbEhF16Args {
+                    n_tok,
+                    k: 2048,
+                    n: 2048,
+                    w_stride: 4096,
+                    w_col_off: 2048,
+                    x_stride: 10_240,
+                    x_col_off: (1 + s) * 2048,
+                    y_stride: 8192,
+                    y_col_off: s * 2048,
+                    mode: 1,
+                };
+                self.encode_eh_f16_ws_64x64_k32(enc, &a_h, w_panel, eh_f16, e_out, res_hc_out);
+            }
         }
     }
 
@@ -2727,6 +2841,17 @@ mod macos {
             let use_h16_dense = batch.batch_cap > BATCH_MAX && n_tok >= BATCH_MAX;
             let use_h16_qsa = batch.batch_cap > BATCH_MAX && n_tok >= BATCH_MAX;
             let moe_h16_mode = crate::moe::moe_h16_mode(ctx.chip_profile());
+            // v0.1.39 (`FRN-053`): Zero-extra-VRAM F16 panel for B=128..2048 on M1 Pro (`w_panel_f16`)
+            // and for B=128 only on M2 Max (`batch.xn[16..64 MiB)` is 100% idle during all 4 GDN/QSA projections).
+            let dense_panel: Option<(&BufferRef, u64, u64)> = if let Some(ref p) = batch.w_panel_f16
+            {
+                Some((p.as_ref(), 0, p.length()))
+            } else if n_tok == BATCH_MAX && batch.xn.length() >= 64 * 1024 * 1024 {
+                debug_assert!((n_tok as u64) * 8192 * 4 <= 16 * 1024 * 1024);
+                Some((batch.xn.as_ref(), 16 * 1024 * 1024, 48 * 1024 * 1024))
+            } else {
+                None
+            };
 
             for (il, desc) in layer_descs.iter().enumerate() {
                 let is_ple = ple.is_some_and(|p| p.layer_idx == il);
@@ -3014,7 +3139,7 @@ mod macos {
                                 weights.weight_slice(desc.attn_qkv_gate_off),
                                 batch.gdn_mixed_f16(),
                                 batch.qkvz(),
-                                batch.w_panel_f16.as_ref(),
+                                dense_panel,
                             );
                             bt.encode_mm_q8_0_h16_dx(
                                 enc,
@@ -3099,7 +3224,7 @@ mod macos {
                                 weights.weight_slice(desc.ssm_out_off),
                                 batch.gdn_out_f16(),
                                 (&batch.blk_out, 0),
-                                batch.w_panel_f16.as_ref(),
+                                dense_panel,
                             );
                         } else {
                             bt.encode_mm(
@@ -3261,7 +3386,7 @@ mod macos {
                                 weights.weight_slice(q.attn_q_off),
                                 batch.qsa_mixed_f16(),
                                 batch.q_full(),
-                                batch.w_panel_f16.as_ref(),
+                                dense_panel,
                             );
                         } else if n_tok <= 3 || n_tok >= 9 {
                             bt.encode_mm(
@@ -3767,7 +3892,7 @@ mod macos {
                             weights.weight_slice(q.attn_out_off),
                             batch.qsa_attn_gated_f16(),
                             (&batch.blk_out, 0),
-                            batch.w_panel_f16.as_ref(),
+                            dense_panel,
                         );
                     } else {
                         bt.encode_mm(
@@ -4588,6 +4713,285 @@ mod macos {
     }
 
     impl MtpMetalState {
+        /// Encodes zero-extra-VRAM single-pass `blk.40` MTP KV-sync (`!compute_last_logits`)
+        /// aliased safely inside `Qwen4BatchScratch` (`W-A1-01`).
+        ///
+        /// Combines bit-exact 5-GEMM `f16_panel` `eh_proj` (`-49.4%` M2 Max / `-48.6%` M1 Pro,
+        /// `diff_bits == 0` vs `32x128`) and fused `mode=2` `hc_attn_down` (`256×8192 -> lo_f16`,
+        /// `-94.7%` M2 Max / `-88.7%` M1 Pro) for `-59.4%` / `-58.1%` faster `blk.40` sync with
+        /// `kv_diff == 0 / pool_diff == 0 / ring_diff == 0` across any `n_tok >= 128` chunking.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_mtp_kv_sync_aliased(
+            &mut self,
+            ctx: &EvonMetalContext,
+            enc: &ComputeCommandEncoderRef,
+            batch: &Qwen4BatchScratch,
+            weights: &(impl crate::WeightSource + ?Sized),
+            mtp: &MtpLayerOffsets,
+            head: &ModelHeadOffsets,
+            token_ids: (&BufferRef, u64),
+            h_in: (&BufferRef, u64),
+            n_tok: usize,
+            mtp_pos: u32,
+            rope_sections: [i32; 4],
+            rope_freq_base: f32,
+            kpool: u32,
+            rms_eps: f32,
+        ) {
+            let align256 = |x: u64| -> u64 { (x + 255) & !255 };
+            assert!(
+                batch.batch_cap > BATCH_MAX && (BATCH_MAX..=batch.batch_cap).contains(&n_tok),
+                "encode_mtp_kv_sync_aliased requires batch_cap > {BATCH_MAX} and {BATCH_MAX} <= n_tok <= batch_cap (got cap={}, n_tok={n_tok})",
+                batch.batch_cap
+            );
+            let bt = ctx.batch();
+            let qsa_ple = ctx.qsa_ple();
+            let moe = ctx.moe();
+            let nt = n_tok as u32;
+            let n64 = n_tok as u64;
+            let pa = batch.phase_arena.as_ref();
+
+            // Phase 1: eh_norm -> eh_buf[0..] -> cast -> eh_f16[eh_buf_end..]
+            let eh_buf_bytes = n64 * 10_240 * 4;
+            let eh_buf_end = align256(eh_buf_bytes);
+            let eh_f16_bytes = n64 * 10_240 * 2;
+            debug_assert!(eh_buf_end + eh_f16_bytes <= pa.length());
+            debug_assert!(n64 * 8192 * 4 <= batch.res_hc.length());
+            bt.encode_mtp_eh_norm_batch(
+                enc,
+                &EvbMtpEhArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    rms_eps,
+                },
+                token_ids,
+                weights.weight_slice(head.token_embd_off),
+                weights.weight_slice(mtp.nextn_enorm_off),
+                h_in,
+                weights.weight_slice(mtp.nextn_hnorm_off),
+                (pa, 0),
+            );
+            enc.memory_barrier_with_resources(&[pa]);
+            moe.encode_cast_f32_to_f16(enc, nt * 10_240, (pa, 0), (pa, eh_buf_end));
+            enc.memory_barrier_with_resources(&[pa]);
+
+            // Phase 2: 5-GEMM f16_panel eh_proj (diff_bits == 0 vs mtp_eh_proj_h16_32x128).
+            // Falls back to zero-panel 32x128 only when w_panel_f16 is None and eh_buf_end < 16 MiB + e_out.
+            let e_out_bytes = n64 * 2048 * 4;
+            let w_eh_panel_bytes = 2048u64 * 4096 * 2; // 16.00 MiB
+            if let Some(ref p) = batch.w_panel_f16 {
+                debug_assert!(w_eh_panel_bytes <= p.length() && e_out_bytes <= eh_buf_end);
+                bt.encode_mtp_eh_proj_5gemm_panel(
+                    enc,
+                    nt,
+                    weights.weight_slice(mtp.nextn_eh_proj_off),
+                    (p.as_ref(), 0),
+                    (pa, eh_buf_end),
+                    (pa, 0),
+                    (&batch.res_hc, 0),
+                );
+            } else if eh_buf_end >= w_eh_panel_bytes + align256(e_out_bytes) {
+                bt.encode_mtp_eh_proj_5gemm_panel(
+                    enc,
+                    nt,
+                    weights.weight_slice(mtp.nextn_eh_proj_off),
+                    (pa, 0),
+                    (pa, eh_buf_end),
+                    (pa, w_eh_panel_bytes),
+                    (&batch.res_hc, 0),
+                );
+            } else {
+                bt.encode_mtp_eh_proj_h16_dx(
+                    enc,
+                    &EvbMtpEhArgs {
+                        n_tok: nt,
+                        n_embd: 2048,
+                        hc_mult: 4,
+                        rms_eps,
+                    },
+                    weights.weight_slice(mtp.nextn_eh_proj_off),
+                    (pa, eh_buf_end),
+                    (&batch.res_hc, 0),
+                );
+            }
+            enc.memory_barrier_with_resources(&[&batch.res_hc]);
+
+            // Phase 3: Sequential non-overlapping phase_arena layout (<= 54 MiB @ B=2048 << 145 MiB).
+            let hcd_panel_bytes = 256u64 * 8192 * 2; // 4.00 MiB
+            let (w_hcd_buf, w_hcd_off, xn_f16_off) = if let Some(ref p) = batch.w_panel_f16 {
+                debug_assert!(hcd_panel_bytes <= p.length());
+                (p.as_ref(), 0u64, 0u64)
+            } else {
+                (pa, 0u64, hcd_panel_bytes)
+            };
+            let lo_f16_off = xn_f16_off + align256(n64 * 8192 * 2);
+            let mixed_f16_off = lo_f16_off + align256(n64 * 256 * 2);
+            let k_off = mixed_f16_off + align256(n64 * 2048 * 2);
+            let v_off = k_off + align256(n64 * 512 * 4);
+            let idxk_off = v_off + align256(n64 * 512 * 4);
+            let dummy_off = idxk_off + align256(n64 * 128 * 4);
+            debug_assert!(dummy_off + 16 <= pa.length());
+            debug_assert!(n64 * 8192 * 4 <= batch.xn.length());
+            debug_assert!(n64 * 2048 * 4 <= batch.mixed.length());
+
+            bt.encode_hc_norm_h16_batch(
+                enc,
+                &EvbHcNormArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    save_h_out: 0,
+                    skip_norm: 0,
+                    rms_eps,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                (&batch.res_hc, 0),
+                weights.weight_slice(mtp.hc_attn_norm_off),
+                (&batch.xn, 0),
+                (pa, xn_f16_off),
+            );
+            enc.memory_barrier_with_resources(&[&batch.xn, pa]);
+
+            // Fused mode=2 hc_attn_down: dequant first 256 rows (skip dead 4 inject rows in !compute_last_logits)
+            let kn_hcd: [u32; 2] = [8192, 256];
+            enc.set_compute_pipeline_state(&bt.deq_q4_k_f16);
+            enc.set_bytes(0, 8, kn_hcd.as_ptr().cast());
+            let ws_hcd = weights.weight_slice(mtp.hc_attn_down_off);
+            enc.set_buffer(1, Some(ws_hcd.0), ws_hcd.1);
+            enc.set_buffer(2, Some(w_hcd_buf), w_hcd_off);
+            enc.dispatch_threads(
+                MTLSize::new(u64::from((8192u32 / 256) * 32), 256, 1),
+                MTLSize::new(32, 8, 1),
+            );
+            enc.memory_barrier_with_resources(&[w_hcd_buf]);
+            let a_hcd = EvbEhF16Args {
+                n_tok: nt,
+                k: 8192,
+                n: 256,
+                w_stride: 8192,
+                w_col_off: 0,
+                x_stride: 8192,
+                x_col_off: 0,
+                y_stride: 256,
+                y_col_off: 0,
+                mode: 2,
+            };
+            bt.encode_eh_f16_ws_64x64_k32(
+                enc,
+                &a_hcd,
+                (w_hcd_buf, w_hcd_off),
+                (pa, xn_f16_off),
+                (pa, lo_f16_off),
+                (pa, lo_f16_off),
+            );
+            enc.memory_barrier_with_resources(&[pa]);
+
+            bt.encode_hc_up_mix_q4_k_h16_dx(
+                enc,
+                &EvbHcUpArgs {
+                    n_tok: nt,
+                    n_embd: 2048,
+                    hc_mult: 4,
+                    hc_lr: 256,
+                    inv_hc: 0.25,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                },
+                weights.weight_slice(mtp.hc_attn_up_off),
+                (pa, lo_f16_off),
+                (&batch.xn, 0),
+                (&batch.mixed, 0),
+                (pa, mixed_f16_off),
+            );
+            enc.memory_barrier_with_resources(&[&batch.mixed, pa]);
+
+            bt.encode_mm(
+                enc,
+                &bt.mm_bf16_f32,
+                false,
+                nt,
+                2048,
+                128,
+                weights.weight_slice(mtp.idx_k_off),
+                (&batch.mixed, 0),
+                (pa, idxk_off),
+            );
+            bt.encode_mm_q4_k_h16_dx(
+                enc,
+                nt,
+                2048,
+                512,
+                weights.weight_slice(mtp.attn_k_off),
+                (pa, mixed_f16_off),
+                (pa, k_off),
+            );
+            bt.encode_mm_q4_k_h16_dx(
+                enc,
+                nt,
+                2048,
+                512,
+                weights.weight_slice(mtp.attn_v_off),
+                (pa, mixed_f16_off),
+                (pa, v_off),
+            );
+            enc.memory_barrier_with_resources(&[pa]);
+
+            let prep_args = crate::QsaPrepBatchArgs {
+                seq_pos0: mtp_pos,
+                n_tok: nt,
+                max_ctx: self.max_ctx as u32,
+                n_head: 16,
+                n_head_kv: 2,
+                head_dim: 256,
+                n_idx_head: 4,
+                idx_dim: 128,
+                kpool,
+                n_rot: 64,
+                kv_mode: self.kv_mode as u32,
+                rope_freq_base,
+                rms_eps,
+                _pad0: 1,
+                _pad1: 0,
+                _pad2: 0,
+                sections: rope_sections,
+            };
+            qsa_ple.encode_qsa_prep_batch(
+                enc,
+                &prep_args,
+                (pa, dummy_off),
+                (pa, k_off),
+                (pa, v_off),
+                (pa, dummy_off),
+                (pa, idxk_off),
+                (&self.idx_k_ring, 0),
+                weights.weight_slice(mtp.q_norm_off),
+                weights.weight_slice(mtp.k_norm_off),
+                weights.weight_slice(mtp.idx_q_norm_off),
+                weights.weight_slice(mtp.idx_k_norm_off),
+                (pa, dummy_off),
+                (pa, dummy_off),
+                (pa, dummy_off),
+                (&self.kv_k, 0),
+                (&self.kv_v, 0),
+                (&self.idx_k_pooled, 0),
+            );
+            enc.memory_barrier_with_resources(&[
+                &self.kv_k,
+                &self.kv_v,
+                &self.idx_k_pooled,
+                &self.idx_k_ring,
+            ]);
+            qsa_ple.encode_qsa_ring_update_batch(
+                enc,
+                &prep_args,
+                (pa, idxk_off),
+                (&self.idx_k_ring, 0),
+            );
+        }
+
         /// Encodes batched `blk.40` MTP draft steps (`1 <= n_tok <= 8`) for prefill sync or
         /// speculative draft chaining.
         #[allow(clippy::too_many_arguments)]
@@ -10330,7 +10734,7 @@ mod tests {
                         (&w_buf, 0),
                         (&x_f16, 0),
                         (&y_new, 0),
-                        Some(&w_panel),
+                        Some((w_panel.as_ref(), 0, w_panel.length())),
                     );
                 } else {
                     bt.encode_mm_q4_k_h16_dx(enc, nt, k, n, (&w_buf, 0), (&x_f16, 0), (&y_ref, 0));
@@ -10342,7 +10746,7 @@ mod tests {
                         (&w_buf, 0),
                         (&x_f16, 0),
                         (&y_new, 0),
-                        Some(&w_panel),
+                        Some((w_panel.as_ref(), 0, w_panel.length())),
                     );
                 }
                 enc.end_encoding();
@@ -10408,5 +10812,274 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn v0139_eh_f16_5gemm_bit_exact_and_mtp_sync_parity() {
+        let Some(ctx) = crate::EvonMetalContext::new().ok() else {
+            return;
+        };
+        let dev = ctx.device();
+        let bt = ctx.batch();
+        let opts = MTLResourceOptions::StorageModeShared;
+
+        // 1. Occupancy guard
+        let max_tg = bt.eh_f16_ws_64x64_k32.max_total_threads_per_threadgroup();
+        assert!(max_tg >= 512, "eh_f16_ws_64x64_k32 max_tg={max_tg} < 512");
+
+        // 2. 5-GEMM eh_proj bit-exactness vs mtp_eh_proj_h16_32x128 at B=128 and B=255
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_f = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let mut w_eh = vec![0u8; 2048 * 16 * 144];
+        for blk in w_eh.chunks_exact_mut(144) {
+            blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+            blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
+            blk[4..16].fill(0x15);
+            for b in &mut blk[16..144] {
+                *b = (next_f().abs() * 255.0) as u8;
+            }
+        }
+        let w_eh_buf = dev.new_buffer_with_data(w_eh.as_ptr().cast(), w_eh.len() as u64, opts);
+        let w_panel = dev.new_buffer(2048 * 4096 * 2, opts);
+        for nt in [128u32, 255u32] {
+            let eh_host: Vec<u16> = (0..(nt as usize) * 10_240)
+                .map(|_| evon_core::ops::f32_to_f16(next_f() * 0.4))
+                .collect();
+            let eh_f16 =
+                dev.new_buffer_with_data(eh_host.as_ptr().cast(), (eh_host.len() * 2) as u64, opts);
+            let e_out = dev.new_buffer((nt as u64) * 2048 * 4, opts);
+            let y_ref = dev.new_buffer((nt as u64) * 8192 * 4, opts);
+            let y_cand = dev.new_buffer((nt as u64) * 8192 * 4, opts);
+            let ea = EvbMtpEhArgs {
+                n_tok: nt,
+                n_embd: 2048,
+                hc_mult: 4,
+                rms_eps: 1e-6,
+            };
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            bt.encode_mtp_eh_proj_h16_dx(enc, &ea, (&w_eh_buf, 0), (&eh_f16, 0), (&y_ref, 0));
+            bt.encode_mtp_eh_proj_5gemm_panel(
+                enc,
+                nt,
+                (&w_eh_buf, 0),
+                (&w_panel, 0),
+                (&eh_f16, 0),
+                (&e_out, 0),
+                (&y_cand, 0),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let mut db = 0usize;
+            unsafe {
+                let a = y_ref.contents().cast::<f32>();
+                let b = y_cand.contents().cast::<f32>();
+                for i in 0..(nt as usize) * 8192 {
+                    if (*a.add(i)).to_bits() != (*b.add(i)).to_bits() {
+                        db += 1;
+                    }
+                }
+            }
+            assert_eq!(db, 0, "5-GEMM eh_proj nt={nt}: diff_bits={db} != 0");
+        }
+
+        // 3. Offset-panel B=128 dense Q4_K (simulating M2Max batch.xn[16..64 MiB)) diff_bits == 0
+        {
+            let (nt, k, n) = (128u32, 2048u32, 512u32);
+            let x_host: Vec<u16> = (0..(nt * k) as usize)
+                .map(|_| evon_core::ops::f32_to_f16(next_f() * 0.5))
+                .collect();
+            let x_f16 =
+                dev.new_buffer_with_data(x_host.as_ptr().cast(), (x_host.len() * 2) as u64, opts);
+            let xn_sim = dev.new_buffer(20 * 1024 * 1024, opts);
+            let y_ref = dev.new_buffer((nt * n * 4) as u64, opts);
+            let y_cand = dev.new_buffer((nt * n * 4) as u64, opts);
+            let cb = ctx.queue().new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            bt.encode_mm_q4_k_h16_dx(enc, nt, k, n, (&w_eh_buf, 0), (&x_f16, 0), (&y_ref, 0));
+            bt.encode_mm_q4_k_f16_panel(
+                enc,
+                nt,
+                k,
+                n,
+                (&w_eh_buf, 0),
+                (&x_f16, 0),
+                (&y_cand, 0),
+                Some((xn_sim.as_ref(), 16 * 1024 * 1024, 4 * 1024 * 1024)),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let mut db = 0usize;
+            unsafe {
+                let a = y_ref.contents().cast::<f32>();
+                let b = y_cand.contents().cast::<f32>();
+                for i in 0..(nt * n) as usize {
+                    if (*a.add(i)).to_bits() != (*b.add(i)).to_bits() {
+                        db += 1;
+                    }
+                }
+            }
+            assert_eq!(db, 0, "offset-panel B=128 diff_bits={db} != 0");
+        }
+
+        // 4. encode_mtp_kv_sync_aliased chunk-invariance: 1x256 == 2x128 (kv/pool/ring diff_bytes == 0)
+        struct TestWeights {
+            buf: metal::Buffer,
+        }
+        impl crate::WeightSource for TestWeights {
+            fn weight_slice(&self, file_offset: u64) -> (&metal::BufferRef, u64) {
+                (self.buf.as_ref(), file_offset)
+            }
+        }
+        // Layout:
+        //   0x0000_0000: tok_embd (IQ4_NL 128 rows x 64 blk x 18 B = 147,456 B)
+        //   0x0004_0000: norms (F32 8192 elems = 32 KiB, filled with 1.0f)
+        //   0x0005_0000: q4k weights (max 2048 x 32 blk x 144 B = 9.44 MiB, reused for eh_proj/hc_down/hc_up/attn_k/attn_v)
+        //   0x00A0_0000: idx_k BF16 (128 x 2048 x 2 = 512 KiB)
+        let mut tw_host = vec![0u8; 0x00B0_0000];
+        for i in 0..8192usize {
+            let off = 0x0004_0000 + i * 4;
+            tw_host[off..off + 4].copy_from_slice(&1.0f32.to_le_bytes());
+        }
+        let q4k_off = 0x0005_0000usize;
+        tw_host[q4k_off..q4k_off + w_eh.len()].copy_from_slice(&w_eh);
+        // Copy extra blocks up to 9.44 MiB for hc_attn_down (256 x 8192 = 256 x 32 x 144 = 1.18 MiB)
+        // & hc_attn_up (8192 x 256 = 8192 x 1 x 144 = 1.18 MiB) & attn_k/v (512 x 2048 = 0.59 MiB)
+        for blk in tw_host[q4k_off..0x00A0_0000].chunks_exact_mut(144) {
+            blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+            blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
+            blk[4..16].fill(0x15);
+        }
+        for i in 0..(128 * 2048) {
+            let off = 0x00A0_0000 + i * 2;
+            tw_host[off..off + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+        }
+        let tw = TestWeights {
+            buf: dev.new_buffer_with_data(tw_host.as_ptr().cast(), tw_host.len() as u64, opts),
+        };
+        let mtp_off = crate::MtpLayerOffsets {
+            nextn_enorm_off: 0x0004_0000,
+            nextn_hnorm_off: 0x0004_0000,
+            nextn_eh_proj_off: q4k_off as u64,
+            hc_attn_norm_off: 0x0004_0000,
+            hc_attn_down_off: q4k_off as u64,
+            hc_attn_up_off: q4k_off as u64,
+            attn_q_off: q4k_off as u64,
+            attn_k_off: q4k_off as u64,
+            attn_v_off: q4k_off as u64,
+            attn_out_off: q4k_off as u64,
+            q_norm_off: 0x0004_0000,
+            k_norm_off: 0x0004_0000,
+            idx_q_off: 0x00A0_0000,
+            idx_k_off: 0x00A0_0000,
+            idx_q_norm_off: 0x0004_0000,
+            idx_k_norm_off: 0x0004_0000,
+            hc_ffn_norm_off: 0x0004_0000,
+            hc_ffn_down_off: q4k_off as u64,
+            hc_ffn_up_off: q4k_off as u64,
+            ffn_gate_inp_off: 0x0004_0000,
+            ffn_gate_exps_off: q4k_off as u64,
+            ffn_up_exps_off: q4k_off as u64,
+            ffn_down_exps_off: q4k_off as u64,
+            ffn_gate_inp_shexp_off: 0x0004_0000,
+            ffn_gate_shexp_off: q4k_off as u64,
+            ffn_up_shexp_off: q4k_off as u64,
+            ffn_down_shexp_off: q4k_off as u64,
+            hc_head_norm_off: 0x0004_0000,
+            hc_head_down_off: q4k_off as u64,
+            hc_head_up_off: q4k_off as u64,
+            moe_gu_exp_bytes: 0,
+            moe_dn_exp_bytes: 0,
+        };
+        let head = crate::ModelHeadOffsets {
+            token_embd_off: 0,
+            output_hc_norm_off: 0x0004_0000,
+            output_hc_down_off: q4k_off as u64,
+            output_hc_up_off: q4k_off as u64,
+            output_weight_off: q4k_off as u64,
+        };
+        let batch = Qwen4BatchScratch::new(dev, 1, 1, 512, 128, 256);
+        let toks: Vec<u32> = (0..256u32).map(|i| i % 64).collect();
+        batch.write_token_ids(&toks);
+        unsafe {
+            let p = batch.h_out_ring.contents().cast::<f32>();
+            for i in 0..256 * 8192 {
+                *p.add(i) = next_f() * 0.25;
+            }
+        }
+        let mut s_1x256 =
+            crate::MtpMetalState::new(dev, 512, evon_core::QsaKvMode::HadamardQ4_0, 128);
+        let mut s_2x128 =
+            crate::MtpMetalState::new(dev, 512, evon_core::QsaKvMode::HadamardQ4_0, 128);
+        let cb = ctx.queue().new_command_buffer();
+        let e1 = cb.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
+        s_1x256.encode_mtp_kv_sync_aliased(
+            &ctx,
+            e1,
+            &batch,
+            &tw,
+            &mtp_off,
+            &head,
+            (&batch.token_ids, 0),
+            (&batch.h_out_ring, 0),
+            256,
+            0,
+            [11, 11, 10, 0],
+            1e6,
+            4,
+            1e-6,
+        );
+        e1.end_encoding();
+        for chunk in 0..2usize {
+            let e2 =
+                cb.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
+            s_2x128.encode_mtp_kv_sync_aliased(
+                &ctx,
+                e2,
+                &batch,
+                &tw,
+                &mtp_off,
+                &head,
+                (&batch.token_ids, (chunk * 128 * 4) as u64),
+                (&batch.h_out_ring, (chunk * 128 * 8192 * 4) as u64),
+                128,
+                (chunk * 128) as u32,
+                [11, 11, 10, 0],
+                1e6,
+                4,
+                1e-6,
+            );
+            e2.end_encoding();
+        }
+        cb.commit();
+        cb.wait_until_completed();
+        let diff_buf = |a: &metal::BufferRef, b: &metal::BufferRef| -> usize {
+            let n = a.length().min(b.length()) as usize;
+            unsafe {
+                let pa = std::slice::from_raw_parts(a.contents().cast::<u8>(), n);
+                let pb = std::slice::from_raw_parts(b.contents().cast::<u8>(), n);
+                pa.iter().zip(pb.iter()).filter(|(x, y)| x != y).count()
+            }
+        };
+        assert_eq!(diff_buf(&s_1x256.kv_k, &s_2x128.kv_k), 0, "kv_k mismatch");
+        assert_eq!(diff_buf(&s_1x256.kv_v, &s_2x128.kv_v), 0, "kv_v mismatch");
+        assert_eq!(
+            diff_buf(&s_1x256.idx_k_pooled, &s_2x128.idx_k_pooled),
+            0,
+            "idx_k_pooled mismatch"
+        );
+        assert_eq!(
+            diff_buf(&s_1x256.idx_k_ring, &s_2x128.idx_k_ring),
+            0,
+            "idx_k_ring mismatch"
+        );
     }
 }
